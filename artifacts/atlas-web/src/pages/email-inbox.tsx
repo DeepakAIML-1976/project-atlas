@@ -112,13 +112,20 @@ export function EmailInbox() {
         throw new Error(data?.error || 'Direct sync failed.');
       }
 
-      const scanned = data.scanned ?? data.count ?? 0;
-      const ingested = data.ingested ?? (data.count !== undefined ? data.count : 0);
-      const drafted = data.drafted ?? 0;
-      alert(`Outlook Ingestion Complete!\n\nDirectly synced with authenticated credentials for ${activeEmail}.\nScanned: ${scanned} email(s) | Ingested: ${ingested}${drafted > 0 ? ` | Generated ${drafted} draft(s)` : ''}.`);
-      queryClient.invalidateQueries({ queryKey: ['/api/atlas/email-drafts'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/atlas/sent-emails'] });
-      queryClient.invalidateQueries({ queryKey: ['/api/atlas/authorization-inbox'] });
+      await queryClient.invalidateQueries({ queryKey: ['/api/atlas/email-drafts'] });
+      await queryClient.invalidateQueries({ queryKey: ['/api/atlas/sent-emails'] });
+      await queryClient.invalidateQueries({ queryKey: ['/api/atlas/authorization-inbox'] });
+
+      if (data.alertMessage) {
+        alert(`Outlook Application Status Notice:\n\n${data.alertMessage}\n\nCurrently synced in cloud database: ${data.inboxCount ?? 0} Received Email(s) & ${data.sentCount ?? 0} Sent Email(s).`);
+      } else if (data.isCloud) {
+        alert(`Desktop Outlook Companion Sync Active!\n\nMailbox (${activeEmail}) refreshed from cloud database:\n• Received Emails: ${data.inboxCount ?? 0}\n• Sent Items (Layer 2 Context): ${data.sentCount ?? 0}\n\nAll incoming emails, colleague replies, and Sent Items from your running Outlook desktop app sync continuously.`);
+      } else {
+        const scanned = data.scanned ?? data.count ?? 0;
+        const ingested = data.ingested ?? (data.count !== undefined ? data.count : 0);
+        const drafted = data.drafted ?? 0;
+        alert(`Outlook Ingestion Complete!\n\nDirectly synced with authenticated credentials for ${activeEmail}.\nScanned: ${scanned} email(s) | Ingested: ${ingested}${drafted > 0 ? ` | Generated ${drafted} draft(s)` : ''}.`);
+      }
     } catch (err: any) {
       // ONLY ask for more info if it does not ingest correctly!
       setAuthEmail(activeEmail);
@@ -836,7 +843,7 @@ export function EmailInbox() {
               e.preventDefault();
               try {
                 setIsSyncing(true);
-                const res = await fetch('/api/atlas/integrations/outlook/sync', {
+                const data = await apiFetch<any>('/api/atlas/integrations/outlook/sync', {
                   method: 'POST',
                   headers: {
                     'Content-Type': 'application/json',
@@ -852,19 +859,21 @@ export function EmailInbox() {
                     generateDraft: autoDraftOnSync,
                   }),
                 });
-                const data = await res.json();
-                if (!res.ok || !data.success) {
-                  alert(`Outlook Sync Notice:\n\n${data.error || 'Failed to sync with live Outlook.'}`);
+                if (!data || !data.success) {
+                  alert(`Outlook Sync Notice:\n\n${data?.error || 'Failed to sync with live Outlook.'}`);
                 } else {
-                  const scanned = data.scanned ?? data.count ?? 0;
+                  const scanned = data.scanned ?? data.inboxCount ?? data.count ?? 0;
                   const drafted = data.drafted ?? 0;
                   const ingested = data.ingested ?? (data.count !== undefined ? data.count : 0);
-                  if (autoDraftOnSync) {
+                  if (data.alertMessage) {
+                    alert(`Outlook Status Notice:\n\n${data.alertMessage}`);
+                  } else if (autoDraftOnSync) {
                     alert(`Outlook Sync Complete!\n\nScanned ${scanned} email(s) for ${authEmail}.\nIngested and generated ${drafted} new pending AI draft(s).`);
                   } else {
-                    alert(`Outlook Sync Complete!\n\nScanned ${scanned} email(s) for ${authEmail}.\nIngested ${ingested} email(s) successfully into your inbox.\nYou can now select which emails require an AI drafted reply.`);
+                    alert(`Outlook Sync Complete!\n\nScanned ${scanned} email(s) for ${authEmail}.\nIngested ${ingested} new email(s) into your inbox.`);
                   }
                   queryClient.invalidateQueries({ queryKey: ['/api/atlas/email-drafts'] });
+                  queryClient.invalidateQueries({ queryKey: ['/api/atlas/sent-emails'] });
                   queryClient.invalidateQueries({ queryKey: ['/api/atlas/authorization-inbox'] });
                   setIsAuthModalOpen(false);
                 }

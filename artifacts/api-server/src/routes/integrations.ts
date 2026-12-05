@@ -196,29 +196,67 @@ router.post("/atlas/integrations/outlook/sync", async (req, res): Promise<void> 
   const msGraph = getMSGraphConfig();
   const graphConfigured = Boolean(msGraph.accessToken || (msGraph.clientId && msGraph.clientSecret));
 
-  // Preferred in cloud / Render: Microsoft Graph when the tenant has granted app access
+  // Preferred in cloud / Render when the tenant has granted app access:
   if (graphConfigured) {
     const result = await fetchLiveOutlookEmails(ctx.workspaceId, ctx.userId, targetEmail, generateDraft);
-    if (result.success || !result.requiresSetup) {
+    if (result.success) {
       res.json(result);
       return;
     }
   }
 
-  // Fallback: signed-in Outlook desktop app (no admin consent needed).
-  const desktop = await syncOutlookDesktop(ctx.workspaceId, ctx.userId, {
-    count,
-    sinceHours,
-    sinceDate,
-    unreadOnly,
-    targetEmail,
-    generateDraft,
-  });
-  if (!desktop.success) {
-    res.status(502).json(desktop);
+  // On Windows workstation: signed-in Outlook desktop app (no admin consent needed)
+  if (process.platform === "win32") {
+    const desktop = await syncOutlookDesktop(ctx.workspaceId, ctx.userId, {
+      count,
+      sinceHours,
+      sinceDate,
+      unreadOnly,
+      targetEmail,
+      generateDraft,
+    });
+    if (!desktop.success) {
+      res.status(502).json(desktop);
+      return;
+    }
+    res.json(desktop);
     return;
   }
-  res.json(desktop);
+
+  // Cloud / Render environment: verify workstation companion health and refresh cloud-synced mailbox records
+  try {
+    const { getClientAppHealth } = await import("../lib/integrations/appHealthService.js");
+    const health = await getClientAppHealth(ctx.workspaceId);
+    const { atlasEmailDraftsTable, atlasSentEmailsTable } = await import("@workspace/db");
+
+    const [inboxRows, sentRows] = await Promise.all([
+      db.select({ id: atlasEmailDraftsTable.id }).from(atlasEmailDraftsTable).where(eq(atlasEmailDraftsTable.workspaceId, ctx.workspaceId)),
+      db.select({ id: atlasSentEmailsTable.id }).from(atlasSentEmailsTable).where(eq(atlasSentEmailsTable.workspaceId, ctx.workspaceId)),
+    ]);
+
+    const inboxCount = inboxRows.length;
+    const sentCount = sentRows.length;
+    const alertMessage = !health.apps.outlook.running
+      ? `Microsoft Outlook (OUTLOOK.EXE) is currently closed on your Windows workstation. Please open Outlook (${targetEmail}) so the background workstation companion can sync new received and sent emails into your cloud inbox.`
+      : "";
+
+    res.json({
+      success: true,
+      isCloud: true,
+      scanned: inboxCount,
+      ingested: 0,
+      drafted: 0,
+      inboxCount,
+      sentCount,
+      alertMessage,
+      health,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to refresh cloud mailbox status.",
+    });
+  }
 });
 
 // Read-only previews of the signed-in Outlook desktop mailbox (nothing is stored or sent).

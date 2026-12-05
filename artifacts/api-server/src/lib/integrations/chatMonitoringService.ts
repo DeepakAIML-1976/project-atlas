@@ -281,18 +281,50 @@ export async function generateDraftForChatMessage(
   }
 
   try {
-    // Invoke Context Verification & Heuristics engine (4 pillars)
+    // Load complete chat thread turns across all dates/times (including subsequent colleague replies)
+    const threadPeers = await db
+      .select({
+        id: atlasChatDraftsTable.id,
+        senderName: atlasChatDraftsTable.senderName,
+        incomingMessage: atlasChatDraftsTable.incomingMessage,
+        createdAt: atlasChatDraftsTable.createdAt,
+      })
+      .from(atlasChatDraftsTable)
+      .where(
+        and(
+          eq(atlasChatDraftsTable.workspaceId, workspaceId),
+          eq(atlasChatDraftsTable.chatId, draft.chatId),
+        ),
+      );
+
+    const threadHistory = threadPeers
+      .filter((m) => m.id !== draft.id)
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime())
+      .slice(-20)
+      .map((m) => ({
+        sender:
+          new Date(m.createdAt).getTime() > new Date(draft.createdAt).getTime()
+            ? `${m.senderName} [Subsequent Reply]`
+            : m.senderName,
+        text: m.incomingMessage,
+      }));
+
+    // Invoke 9-Layer Context Verification & Resolution Engine across all dates and times
     const verification = await verifyContextAndResolve({
       workspaceId,
       senderName: draft.senderName,
       senderEmail: draft.senderEmail || undefined,
+      subject: draft.chatId,
       messageText: draft.incomingMessage,
       channel: draft.platform === "zoom" ? "meeting" : "teams_chat",
       chatId: draft.chatId,
+      excludeDraftId: draft.id,
+      referenceDate: draft.createdAt,
+      threadHistory,
     });
 
-    const reasoning = `Grounding: ${verification.category.toUpperCase()} query. Verified against 16 golden piping heuristics, ASME codes, and 5884 Alky Reactor context.`;
-    const confidence = verification.category === "technical_engineering" ? 0.95 : 0.88;
+    const reasoning = `Grounding (${verification.category.toUpperCase()}): ${verification.matchedContextSummary}`;
+    const confidence = verification.category === "technical_engineering" ? 0.95 : 0.90;
 
     const [updated] = await db
       .update(atlasChatDraftsTable)

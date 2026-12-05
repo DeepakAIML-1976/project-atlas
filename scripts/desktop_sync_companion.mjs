@@ -1,4 +1,4 @@
-import { execSync } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import { createRequire } from "module";
 import fs from "node:fs";
 import path from "node:path";
@@ -371,6 +371,200 @@ async function ingestCycle() {
   }
 }
 
+const PS_OUTLOOK_COMPANION_SCRIPT = `
+$ErrorActionPreference = "Stop"
+$targetAccount = "${TARGET_ACCOUNT}"
+$ol = New-Object -ComObject Outlook.Application
+$ns = $ol.GetNamespace("MAPI")
+
+$inbox = $null
+foreach ($f in $ns.Folders) {
+  $n = $f.Name
+  if ($n -notlike "*Online Archive*" -and $n -notlike "*Public Folders*" -and ($n -eq $targetAccount -or $n -like "*$targetAccount*" -or $targetAccount -like "*$n*")) {
+    try {
+      $tf = $f.Folders.Item("Inbox")
+      if ($tf) { $inbox = $tf; break }
+    } catch { }
+  }
+}
+if (-not $inbox) { $inbox = $ns.GetDefaultFolder(6) }
+
+$items = $inbox.Items
+$items.Sort("[ReceivedTime]", $true)
+$emailsList = New-Object System.Collections.ArrayList
+foreach ($m in $items) {
+  if ($emailsList.Count -ge 100) { break }
+  try {
+    if ($m.Class -ne 43) { continue }
+    $when = $m.ReceivedTime
+    $email = $m.SenderEmailAddress
+    if ($m.SenderEmailType -eq "EX") {
+      try { $email = $m.Sender.GetExchangeUser().PrimarySmtpAddress } catch { }
+    }
+    $body = if ($m.Body) { ($m.Body -replace "\\s+", " ").Trim() } else { "" }
+    if ($body.Length -gt 8000) { $body = $body.Substring(0, 8000) }
+    [void]$emailsList.Add([pscustomobject]@{
+      subject = [string]$m.Subject; senderName = [string]$m.SenderName; senderEmail = [string]$email
+      to = [string]$m.To; receivedAt = $when.ToString("o"); body = $body
+    })
+  } catch { }
+}
+
+$sentList = New-Object System.Collections.ArrayList
+try {
+  $sent = $ns.GetDefaultFolder(5)
+  if ($sent) {
+    $sentItems = $sent.Items
+    $sentItems.Sort("[SentOn]", $true)
+    foreach ($m in $sentItems) {
+      if ($sentList.Count -ge 100) { break }
+      try {
+        if ($m.Class -ne 43) { continue }
+        $when = $m.SentOn
+        $to = [string]$m.To
+        $body = if ($m.Body) { ($m.Body -replace "\\s+", " ").Trim() } else { "" }
+        if ($body.Length -gt 8000) { $body = $body.Substring(0, 8000) }
+        [void]$sentList.Add([pscustomobject]@{
+          subject = [string]$m.Subject; to = $to; sentAt = $when.ToString("o"); body = $body
+        })
+      } catch { }
+    }
+  }
+} catch { }
+
+$payload = [pscustomobject]@{
+  emails = @($emailsList)
+  sentEmails = @($sentList)
+}
+$json = ConvertTo-Json -InputObject $payload -Depth 5 -Compress
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Write-Output $json
+`;
+
+const AUTOMATED_SENDER_RE =
+  /no-?reply|do-?not-?reply|mailer-daemon|postmaster|servicedesk|marketing|mailers|newsletter|promo|e?news|offers|campaign|bounce|broadcast/i;
+
+let outlookSyncInProgress = false;
+
+// 3. Continuous Outlook Inbox & Sent Items Sync (Runs every 60 seconds when Outlook is open)
+async function outlookSyncCycle() {
+  if (outlookSyncInProgress) return;
+  const { ol } = checkTasks();
+  if (!ol) return;
+
+  outlookSyncInProgress = true;
+  const timestamp = new Date().toLocaleTimeString();
+  let client = null;
+
+  try {
+    const rawData = await new Promise((resolve, reject) => {
+      const encoded = Buffer.from(PS_OUTLOOK_COMPANION_SCRIPT, "utf16le").toString("base64");
+      const child = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+        { windowsHide: true },
+      );
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error("Outlook companion sync timed out"));
+      }, 45000);
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) return reject(new Error(stderr.trim().slice(0, 200)));
+        try {
+          resolve(JSON.parse(stdout.trim() || '{"emails":[],"sentEmails":[]}'));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+
+    const emails = rawData.emails || [];
+    const sentEmails = rawData.sentEmails || [];
+    client = await pool.connect();
+
+    const existingEmailsRes = await client.query(
+      "SELECT subject, sender, incoming_body FROM atlas_email_drafts WHERE workspace_id = $1",
+      [WORKSPACE_ID],
+    );
+    const existingEmailKeys = new Set(
+      existingEmailsRes.rows.map(
+        (r) =>
+          `${(r.subject || "").trim().toLowerCase()}:::${(r.sender || "").trim().toLowerCase()}:::${(r.incoming_body || "").trim().slice(0, 180).toLowerCase()}`,
+      ),
+    );
+
+    let newInbox = 0;
+    for (const mail of emails) {
+      const sender = mail.senderEmail ? `${mail.senderName} <${mail.senderEmail}>` : mail.senderName || "Unknown Sender";
+      const subject = mail.subject || "No Subject";
+      const cleanBody = (mail.body || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      const key = `${subject.trim().toLowerCase()}:::${sender.trim().toLowerCase()}:::${cleanBody.slice(0, 180).toLowerCase()}`;
+      if (existingEmailKeys.has(key)) continue;
+
+      const isProjectWorkflow =
+        /aconex|bpo-w-btap|5884|5533/i.test(sender) ||
+        /5884|5533|alky|reactor|piping|flare|iso|valve|rfi|hazard/i.test(subject);
+      if (!isProjectWorkflow && (AUTOMATED_SENDER_RE.test(sender) || AUTOMATED_SENDER_RE.test(mail.senderName || ""))) {
+        continue;
+      }
+
+      const createdAt = mail.receivedAt ? new Date(mail.receivedAt) : new Date();
+      await client.query(
+        `INSERT INTO atlas_email_drafts (id, workspace_id, sender, subject, incoming_body, twin_draft_response, status, created_at)
+         VALUES ($1, $2, $3, $4, $5, '', 'ingested', $6)`,
+        [crypto.randomUUID(), WORKSPACE_ID, sender, subject, cleanBody, createdAt],
+      );
+      existingEmailKeys.add(key);
+      newInbox++;
+    }
+
+    const existingSentRes = await client.query(
+      "SELECT subject, recipient, sent_at FROM atlas_sent_emails WHERE workspace_id = $1",
+      [WORKSPACE_ID],
+    );
+    const existingSentKeys = new Set(
+      existingSentRes.rows.map(
+        (r) =>
+          `${(r.subject || "").trim().toLowerCase()}:::${(r.recipient || "").trim().toLowerCase()}:::${r.sent_at ? new Date(r.sent_at).toISOString() : ""}`,
+      ),
+    );
+
+    let newSent = 0;
+    for (const mail of sentEmails) {
+      const recipient = mail.to || "Unknown Recipient";
+      const subject = mail.subject || "No Subject";
+      const sentAt = mail.sentAt ? new Date(mail.sentAt) : new Date();
+      const key = `${subject.trim().toLowerCase()}:::${recipient.trim().toLowerCase()}:::${sentAt.toISOString()}`;
+      if (existingSentKeys.has(key)) continue;
+
+      const cleanBody = (mail.body || "").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+      await client.query(
+        `INSERT INTO atlas_sent_emails (id, workspace_id, recipient, subject, sent_body, sent_at, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, NOW())`,
+        [crypto.randomUUID(), WORKSPACE_ID, recipient, subject, cleanBody, sentAt],
+      );
+      existingSentKeys.add(key);
+      newSent++;
+    }
+
+    if (newInbox > 0 || newSent > 0) {
+      console.log(`[${timestamp}] Outlook Companion Sync -> +${newInbox} Received Email(s), +${newSent} Sent Item(s).`);
+    }
+  } catch (err) {
+    console.warn(`[${timestamp}] Outlook companion sync notice:`, err?.message || err);
+  } finally {
+    if (client) {
+      try { client.release(); } catch {}
+    }
+    outlookSyncInProgress = false;
+  }
+}
+
 async function main() {
   console.log("===============================================================");
   console.log("   DIGITAL TWIN SUITE - CONTINUOUS DESKTOP SYNC COMPANION      ");
@@ -387,13 +581,19 @@ async function main() {
     heartbeatCycle().catch(console.error);
   }, 10000);
 
-  // Initial ingest cycle
+  // Initial ingest cycles
   ingestCycle().catch(console.error);
+  outlookSyncCycle().catch(console.error);
 
-  // Ingest loop every 30 seconds
+  // Teams & Zoom ingest loop every 30 seconds
   setInterval(() => {
     ingestCycle().catch(console.error);
   }, 30000);
+
+  // Outlook Inbox & Sent Items ingest loop every 60 seconds
+  setInterval(() => {
+    outlookSyncCycle().catch(console.error);
+  }, 60000);
 }
 
 main().catch(console.error);

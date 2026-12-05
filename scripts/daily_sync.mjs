@@ -72,7 +72,7 @@ $cutoff = [DateTime]::Parse($sinceDateStr)
 $emailsList = New-Object System.Collections.ArrayList
 
 foreach ($m in $items) {
-  if ($emailsList.Count -ge 150) { break }
+  if ($emailsList.Count -ge 300) { break }
   try {
     if ($m.Class -ne 43) { continue }
     $when = $m.ReceivedTime
@@ -82,7 +82,7 @@ foreach ($m in $items) {
       try { $email = $m.Sender.GetExchangeUser().PrimarySmtpAddress } catch { }
     }
     $body = if ($m.Body) { ($m.Body -replace "\\s+", " ").Trim() } else { "" }
-    if ($body.Length -gt 4000) { $body = $body.Substring(0, 4000) }
+    if ($body.Length -gt 8000) { $body = $body.Substring(0, 8000) }
     [void]$emailsList.Add([pscustomobject]@{
       subject = [string]$m.Subject; senderName = [string]$m.SenderName; senderEmail = [string]$email
       to = [string]$m.To; receivedAt = $when.ToString("o"); body = $body
@@ -151,13 +151,13 @@ try {
     $sentItems = $sent.Items
     $sentItems.Sort("[SentOn]", $true)
     foreach ($m in $sentItems) {
-      if ($sentList.Count -ge 150) { break }
+      if ($sentList.Count -ge 250) { break }
       try {
         if ($m.Class -ne 43) { continue }
         $when = $m.SentOn
         $to = [string]$m.To
         $body = if ($m.Body) { ($m.Body -replace "\\s+", " ").Trim() } else { "" }
-        if ($body.Length -gt 4000) { $body = $body.Substring(0, 4000) }
+        if ($body.Length -gt 8000) { $body = $body.Substring(0, 8000) }
         [void]$sentList.Add([pscustomobject]@{
           subject = [string]$m.Subject; to = $to; sentAt = $when.ToString("o"); body = $body
         })
@@ -279,20 +279,24 @@ async function executeSync() {
       console.warn("Could not record app health:", e.message);
     }
 
-    // 1. INGEST EMAILS (cleanly, without automated draft)
+    // 1. INGEST EMAILS (cleanly, without automated draft; deduplicate by subject + sender + body prefix so colleague follow-up replies on the same thread are ALWAYS captured!)
     const existingEmailsRes = await client.query(
       "SELECT subject, sender, incoming_body FROM atlas_email_drafts WHERE workspace_id = $1",
       [WORKSPACE_ID],
     );
     const existingEmailKeys = new Set(
-      existingEmailsRes.rows.map((r) => `${(r.subject || "").trim().toLowerCase()}:::${(r.sender || "").trim().toLowerCase()}`),
+      existingEmailsRes.rows.map(
+        (r) =>
+          `${(r.subject || "").trim().toLowerCase()}:::${(r.sender || "").trim().toLowerCase()}:::${(r.incoming_body || "").trim().slice(0, 180).toLowerCase()}`,
+      ),
     );
 
     let emailsInserted = 0;
     for (const mail of emails) {
       const sender = mail.senderEmail ? `${mail.senderName} <${mail.senderEmail}>` : mail.senderName || "Unknown Sender";
       const subject = mail.subject || "No Subject";
-      const key = `${subject.trim().toLowerCase()}:::${sender.trim().toLowerCase()}`;
+      const cleanedMailBody = cleanBody(mail.body);
+      const key = `${subject.trim().toLowerCase()}:::${sender.trim().toLowerCase()}:::${cleanedMailBody.trim().slice(0, 180).toLowerCase()}`;
 
       if (existingEmailKeys.has(key)) continue;
 
@@ -306,7 +310,7 @@ async function executeSync() {
       await client.query(
         `INSERT INTO atlas_email_drafts (id, workspace_id, sender, subject, incoming_body, twin_draft_response, status, created_at)
          VALUES ($1, $2, $3, $4, $5, '', 'ingested', $6)`,
-        [id, WORKSPACE_ID, sender, subject, cleanBody(mail.body), createdAt],
+        [id, WORKSPACE_ID, sender, subject, cleanedMailBody, createdAt],
       );
       existingEmailKeys.add(key);
       emailsInserted++;

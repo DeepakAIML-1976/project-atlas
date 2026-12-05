@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { and, eq } from "drizzle-orm";
-import { db, atlasEmailDraftsTable } from "@workspace/db";
+import { db, atlasEmailDraftsTable, atlasSentEmailsTable } from "@workspace/db";
 import { processIncomingEmail } from "../atlasEmailIngest";
 import { logger } from "../logger";
 
@@ -77,7 +77,7 @@ foreach ($m in $items) {
       try { $email = $m.Sender.GetExchangeUser().PrimarySmtpAddress } catch { }
     }
     $body = if ($m.Body) { ($m.Body -replace "\\s+", " ").Trim() } else { "" }
-    if ($body.Length -gt 4000) { $body = $body.Substring(0, 4000) }
+    if ($body.Length -gt 8000) { $body = $body.Substring(0, 8000) }
     [void]$out.Add([pscustomobject]@{
       subject = [string]$m.Subject; senderName = [string]$m.SenderName; senderEmail = [string]$email
       to = [string]$m.To; receivedAt = $when.ToString("o"); unread = [bool]$m.UnRead; body = $body
@@ -220,13 +220,50 @@ export async function syncOutlookDesktop(
     );
     result.scanned = inbox.length;
 
-    // Real examples of how Deepak writes, used to match tone in drafts.
+    // Read Sent Items for both Layer 2 Context Verification persistence AND style examples
     let styleExamples: string[] = [];
     try {
-      const sent = await readOutlookSent(5, 0, opts.targetEmail);
-      styleExamples = sent.map((s) => s.body).filter((b) => b.length > 40).map((b) => b.slice(0, 600));
+      const sent = await readOutlookSent(100, 0, opts.targetEmail);
+      styleExamples = sent
+        .map((s) => s.body)
+        .filter((b) => b.length > 40)
+        .slice(0, 5)
+        .map((b) => b.slice(0, 600));
+
+      const existingSent = await db
+        .select({
+          subject: atlasSentEmailsTable.subject,
+          recipient: atlasSentEmailsTable.recipient,
+          sentAt: atlasSentEmailsTable.sentAt,
+        })
+        .from(atlasSentEmailsTable)
+        .where(eq(atlasSentEmailsTable.workspaceId, workspaceId));
+
+      const existingSentKeys = new Set(
+        existingSent.map(
+          (r) =>
+            `${(r.subject || "").trim().toLowerCase()}:::${(r.recipient || "").trim().toLowerCase()}:::${r.sentAt ? new Date(r.sentAt).toISOString() : ""}`,
+        ),
+      );
+
+      for (const s of sent) {
+        const recipient = s.to || "Unknown Recipient";
+        const subject = s.subject || "No Subject";
+        const sentAt = s.receivedAt ? new Date(s.receivedAt) : new Date();
+        const key = `${subject.trim().toLowerCase()}:::${recipient.trim().toLowerCase()}:::${sentAt.toISOString()}`;
+        if (existingSentKeys.has(key)) continue;
+
+        await db.insert(atlasSentEmailsTable).values({
+          workspaceId,
+          recipient,
+          subject,
+          sentBody: s.body || "",
+          sentAt,
+        });
+        existingSentKeys.add(key);
+      }
     } catch (err: any) {
-      logger.warn({ err: err?.message }, "Could not load Sent Items for style context");
+      logger.warn({ err: err?.message }, "Could not sync Sent Items for Layer 2 context");
     }
 
     for (const mail of inbox) {
@@ -280,6 +317,7 @@ export async function syncOutlookDesktop(
           body,
           styleExamples,
           opts.generateDraft ?? false,
+          mail.receivedAt,
         );
         result.emails.push(draft);
         if (opts.generateDraft) {

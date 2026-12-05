@@ -1,4 +1,4 @@
-import { eq, or, and } from "drizzle-orm";
+import { eq, or, and, desc } from "drizzle-orm";
 import {
   db,
   atlasKnowledgeUnitsTable,
@@ -7,6 +7,7 @@ import {
   atlasChatDraftsTable,
   atlasMeetingTriggersTable,
   atlasMeetingsTable,
+  atlasMeetingContributionsTable,
   atlasLiveMeetingsTable,
   atlasSourcesTable,
   atlasActionsTable,
@@ -23,9 +24,12 @@ export interface VerificationQuery {
   senderName: string;
   senderEmail?: string;
   ownerEmail?: string;
+  subject?: string;
   messageText: string;
   channel: "teams_dm" | "teams_chat" | "teams_call" | "meeting" | "email";
   chatId?: string;
+  excludeDraftId?: string;
+  referenceDate?: Date | null;
   threadHistory?: Array<{ sender: string; text: string }>;
 }
 
@@ -44,131 +48,508 @@ export interface VerificationResult {
   matchedContextSummary: string;
 }
 
+export interface HierarchyQueryOptions {
+  subject?: string;
+  excludeDraftId?: string;
+  referenceDate?: Date | string | null;
+  chatId?: string;
+}
+
 export interface HierarchyEvidence {
-  tier1Emails: Array<{ id: string; subject: string; sender: string; body: string }>;
-  tier2SentEmails: Array<{ id: string; subject: string; recipient: string; body: string; sentAt?: Date | null }>;
-  tier2Teams: Array<{ id: string; sender: string; message: string; date: Date }>;
-  tier3Zoom: Array<{ id: string; sender: string; message: string; date: Date }>;
-  tier4Heuristics: Array<{ id: string; topic: string; heuristic: string }>;
-  tier5Sources: Array<{ id: string; title: string; kind: string; snippet: string }>;
-  tier6Meetings: Array<{ id: string; title: string; scheduledAt: Date | null; location: string | null }>;
-  tier7Decisions: Array<{ id: string; title: string; recommendation: string; status: string }>;
-  tier8DelegationRules: Array<{ id: string; domain: string; category: string; maxRiskLevel: string; requiresApproval: boolean }>;
+  tier1Emails: Array<{
+    id: string;
+    subject: string;
+    sender: string;
+    body: string;
+    createdAt?: Date | null;
+    isSameThread?: boolean;
+    temporalRelation?: "subsequent_reply" | "earlier_or_concurrent";
+    approvedReply?: string | null;
+  }>;
+  tier2SentEmails: Array<{
+    id: string;
+    subject: string;
+    recipient: string;
+    body: string;
+    sentAt?: Date | null;
+    isSameThread?: boolean;
+    temporalRelation?: "subsequent_reply" | "earlier_or_concurrent";
+  }>;
+  tier2Teams: Array<{
+    id: string;
+    sender: string;
+    message: string;
+    date: Date;
+    chatId?: string;
+    temporalRelation?: "subsequent_reply" | "earlier_or_concurrent";
+  }>;
+  tier3Zoom: Array<{
+    id: string;
+    sender: string;
+    message: string;
+    date: Date;
+    temporalRelation?: "subsequent_reply" | "earlier_or_concurrent";
+  }>;
+  tier4Heuristics: Array<{
+    id: string;
+    domain?: string;
+    topic: string;
+    heuristic: string;
+  }>;
+  matchedHeuristicsCount?: number;
+  tier5Sources: Array<{
+    id: string;
+    title: string;
+    kind: string;
+    snippet: string;
+    sourceDate?: Date | null;
+  }>;
+  tier6Meetings: Array<{
+    id: string;
+    title: string;
+    scheduledAt: Date | null;
+    location: string | null;
+    details?: string;
+  }>;
+  tier7Decisions: Array<{
+    id: string;
+    title: string;
+    domain?: string;
+    context?: string;
+    recommendation: string;
+    tradeOffs?: string | null;
+    status: string;
+    createdAt?: Date | null;
+  }>;
+  tier8DelegationRules: Array<{
+    id: string;
+    domain: string;
+    category: string;
+    maxRiskLevel: string;
+    requiresApproval: boolean;
+  }>;
+  totalContentMatches?: number;
+}
+
+const STOP_WORDS = new Set([
+  // Common English stop words
+  "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
+  "our", "out", "day", "get", "has", "him", "his", "how", "its", "may", "new", "now", "old",
+  "see", "two", "way", "who", "did", "let", "put", "say", "she", "too", "use", "with", "that",
+  "this", "from", "have", "will", "your", "they", "been", "were", "said", "each", "which",
+  "their", "time", "about", "would", "there", "could", "other", "into", "more", "some", "what",
+  "when", "make", "like", "just", "over", "such", "take", "than", "them", "well", "only",
+  "come", "made", "after", "back", "also", "many", "where", "most", "should", "through",
+  "before", "between", "under", "while", "during", "without", "again", "further", "then",
+  "once", "here", "both", "very", "same", "being", "does", "doing", "until", "because",
+  "against", "those", "these", "shall", "must", "need", "needs", "needed", "want", "know",
+  "think", "look", "looking", "going", "give", "given", "keep", "kept", "part", "used",
+  "using", "within", "along", "across", "around", "whether", "however", "therefore", "thus",
+  // Email / chat boilerplate & signature noise
+  "dear", "hello", "hey", "hi", "good", "morning", "afternoon", "evening", "regards", "best",
+  "kind", "warm", "sincerely", "thanks", "thank", "please", "kindly", "find", "attached",
+  "attachment", "attachments", "below", "above", "email", "emails", "mail", "message",
+  "messages", "sent", "from", "subject", "date", "mailto", "http", "https", "www", "com",
+  "org", "net", "kent", "kentplc", "kentech", "deepak", "paranjape", "sunil", "hiremath",
+  "engineer", "engineering", "senior", "specialist", "lead", "group", "dmcc", "plc",
+  "confidential", "confidentiality", "disclaimer", "intended", "recipient", "recipients",
+  "notify", "sender", "delete", "immediately", "virus", "outlook", "teams", "microsoft",
+  "zoom", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+  "january", "february", "march", "april", "june", "july", "august", "september", "october",
+  "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept",
+  "oct", "nov", "dec", "yesterday", "today", "tomorrow", "week", "month", "year", "team",
+  "colleague", "replied", "reply", "forward", "forwarded", "external", "caution", "note",
+  "update", "shared", "share", "sharing", "discuss", "discussion", "following", "per", "via",
+]);
+
+const DOMAIN_TWO_CHAR_CODES = new Set([
+  "rx", "ab", "cv", "hv", "fv", "pv", "tv", "lv", "psv", "prv", "bdv", "sdv", "esd",
+  "ga", "mr", "po", "wo", "tq", "nc", "ss", "cs", "lt", "hp", "lp", "mp",
+]);
+
+/**
+ * Strips RE:, FW:, Fwd:, [EXTERNAL], [EXT], etc. repeatedly to isolate the canonical thread subject.
+ */
+export function normalizeEmailSubject(subject?: string | null): string {
+  if (!subject) return "";
+  let s = subject.trim();
+  const prefixPattern =
+    /^(?:\s*(?:re|fw|fwd|aw|wg|sv|vs)\s*(?:\[\d+\])?\s*:\s*|\s*\[(?:external|ext|caution|warning|important|urgent|spam)[^\]]*\]\s*)+/i;
+  let prev = "";
+  while (s !== prev) {
+    prev = s;
+    s = s.replace(prefixPattern, "").trim();
+  }
+  return s.replace(/\s+/g, " ").toLowerCase();
+}
+
+function tokenizeSubjectMeaningful(normSubject: string): string[] {
+  if (!normSubject) return [];
+  return normSubject
+    .split(/[^a-z0-9.#%-]+/)
+    .map((t) => t.replace(/^[.-]+|[.-]+$/g, ""))
+    .filter((t) => {
+      if (!t) return false;
+      if (STOP_WORDS.has(t)) return false;
+      if (DOMAIN_TWO_CHAR_CODES.has(t)) return true;
+      return t.length >= 3;
+    });
 }
 
 /**
- * Gathers context across all 8 tiers in strict precedence order:
- * 1) Outlook Email
- * 2) Microsoft Teams
- * 3) Zoom
- * 4) Knowledge and Heuristics
- * 5) Sources & Project Documents
- * 6) Meetings Data
- * 7) Decisions
- * 8) Delegation Rules
+ * Determines whether two subjects belong to the exact same email thread or topic chain,
+ * irrespective of RE:/FW: prefixes or minor subject suffix additions.
+ */
+export function isSameThreadSubject(subjectA?: string | null, subjectB?: string | null): boolean {
+  const normA = normalizeEmailSubject(subjectA);
+  const normB = normalizeEmailSubject(subjectB);
+  if (!normA || !normB || normA.length < 4 || normB.length < 4) return false;
+
+  if (normA === normB) return true;
+
+  const shorter = normA.length <= normB.length ? normA : normB;
+  const longer = normA.length <= normB.length ? normB : normA;
+  if (shorter.length >= 10 && longer.includes(shorter)) {
+    return true;
+  }
+
+  const tokensA = Array.from(new Set(tokenizeSubjectMeaningful(normA)));
+  const tokensB = Array.from(new Set(tokenizeSubjectMeaningful(normB)));
+  if (tokensA.length >= 2 && tokensB.length >= 2) {
+    const setB = new Set(tokensB);
+    const shared = tokensA.filter((t) => setB.has(t)).length;
+    const minLen = Math.min(tokensA.length, tokensB.length);
+    if (minLen >= 3 && shared / minLen >= 0.75) return true;
+    if (minLen === 2 && shared === 2 && tokensA.length <= 3 && tokensB.length <= 3) return true;
+  }
+
+  return false;
+}
+
+export interface TopicSignals {
+  rawSubject: string;
+  normalizedSubject: string;
+  identifiers: string[];
+  subjectKeywords: string[];
+  subjectPhrases: string[];
+  bodyKeywords: string[];
+  allSearchTerms: string[];
+}
+
+function isCalendarYearOrNoiseNumber(token: string): boolean {
+  if (/^202\d$/.test(token) || /^19\d\d$/.test(token)) return true;
+  if (/^\d{1,2}:\d{2}$/.test(token)) return true;
+  if (/^0+$/.test(token)) return true;
+  return false;
+}
+
+/**
+ * Extracts rich, stop-word-free topic & engineering signals from subject + body.
+ */
+export function extractTopicSignals(subject: string, bodyText: string): TopicSignals {
+  const normalizedSubject = normalizeEmailSubject(subject);
+  const combinedRaw = `${subject || ""} ${bodyText || ""}`;
+  const lowerCombined = combinedRaw.toLowerCase();
+
+  // 1. High-value engineering identifiers: project numbers (4-6 digits), equipment/line/valve tags, code standards (B31.3, B16.5, MR0175, BOP-2X, 30%MR, RFI-04, etc.)
+  const identifierSet = new Set<string>();
+  const codeMatches = lowerCombined.match(/\b(?:[a-z]{1,6}[-_]\d{1,6}[a-z0-9\-_]*|\d{1,4}%\s*mr|b31\.\d+|b16\.\d+|api\s*\d{3,4}|mr0175|s\d{4,5}|\d{4,6})\b/gi) || [];
+  for (const m of codeMatches) {
+    const cleaned = m.toLowerCase().replace(/\s+/g, " ").trim();
+    if (cleaned.length >= 3 && !isCalendarYearOrNoiseNumber(cleaned)) {
+      identifierSet.add(cleaned);
+    }
+  }
+
+  // 2. Subject keywords & 2-word technical bigrams
+  const subjectTokens = tokenizeSubjectMeaningful(normalizedSubject);
+  const subjectKeywords = Array.from(new Set(subjectTokens));
+
+  const subjectPhrases: string[] = [];
+  for (let i = 0; i < subjectTokens.length - 1; i++) {
+    const phrase = `${subjectTokens[i]} ${subjectTokens[i + 1]}`;
+    if (phrase.length >= 7) {
+      subjectPhrases.push(phrase);
+    }
+  }
+
+  // 3. Body topic keywords (strip quoted header lines & signatures noise, deduplicate)
+  const lowerBody = (bodyText || "").toLowerCase();
+  const rawBodyTokens = lowerBody
+    .split(/[^a-z0-9.#%-]+/)
+    .map((t) => t.replace(/^[.-]+|[.-]+$/g, ""))
+    .filter((t) => {
+      if (!t) return false;
+      if (STOP_WORDS.has(t)) return false;
+      if (isCalendarYearOrNoiseNumber(t)) return false;
+      if (/^\d{1,2}$/.test(t)) return false;
+      if (DOMAIN_TWO_CHAR_CODES.has(t)) return true;
+      return t.length >= 3;
+    });
+
+  const subjectKwSet = new Set(subjectKeywords);
+  const bodyKeywords: string[] = [];
+  const seenBody = new Set<string>();
+  for (const tok of rawBodyTokens) {
+    if (seenBody.has(tok) || subjectKwSet.has(tok) || identifierSet.has(tok)) continue;
+    seenBody.add(tok);
+    bodyKeywords.push(tok);
+    if (bodyKeywords.length >= 60) break;
+  }
+
+  const identifiers = Array.from(identifierSet);
+  const allSearchTerms = Array.from(new Set([...identifiers, ...subjectPhrases, ...subjectKeywords, ...bodyKeywords]));
+
+  return {
+    rawSubject: subject || "",
+    normalizedSubject,
+    identifiers,
+    subjectKeywords,
+    subjectPhrases: Array.from(new Set(subjectPhrases)),
+    bodyKeywords,
+    allSearchTerms,
+  };
+}
+
+function containsTokenOrPhrase(haystack: string, term: string): boolean {
+  if (!haystack || !term) return false;
+  if (term.includes(" ") || /[^a-z0-9]/.test(term)) {
+    return haystack.includes(term);
+  }
+  // Word-boundary or prefix match (so "valve" matches "valves", "isolate" matches "isolation" via stem or exact word)
+  const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (term.length <= 3) {
+    return new RegExp(`\\b${escaped}\\b`, "i").test(haystack);
+  }
+  return new RegExp(`\\b${escaped}`, "i").test(haystack);
+}
+
+export interface RelevanceScore {
+  score: number;
+  isSameThread: boolean;
+  isRelevant: boolean;
+}
+
+/**
+ * Scores any workspace record (email, sent item, chat, heuristic, source, meeting, decision)
+ * against the extracted topic/subject signals, completely independent of date or time.
+ */
+export function scoreRecordRelevance(
+  titleOrSubject: string,
+  contentText: string,
+  signals: TopicSignals,
+): RelevanceScore {
+  const lowerTitle = (titleOrSubject || "").toLowerCase();
+  const lowerContent = (contentText || "").toLowerCase();
+
+  const isSameThread =
+    signals.normalizedSubject.length >= 4 &&
+    titleOrSubject.trim().length >= 4 &&
+    isSameThreadSubject(titleOrSubject, signals.rawSubject || signals.normalizedSubject);
+
+  let score = isSameThread ? 200 : 0;
+  let idHits = 0;
+  let phraseHits = 0;
+  let subjHitsInTitle = 0;
+  let subjHitsInBody = 0;
+  let bodyHitsInTitle = 0;
+  let bodyHitsInBody = 0;
+
+  for (const idTerm of signals.identifiers) {
+    if (containsTokenOrPhrase(lowerTitle, idTerm)) {
+      score += 15;
+      idHits++;
+    } else if (containsTokenOrPhrase(lowerContent, idTerm)) {
+      score += 10;
+      idHits++;
+    }
+  }
+
+  for (const phrase of signals.subjectPhrases) {
+    if (lowerTitle.includes(phrase)) {
+      score += 14;
+      phraseHits++;
+    } else if (lowerContent.includes(phrase)) {
+      score += 9;
+      phraseHits++;
+    }
+  }
+
+  for (const kw of signals.subjectKeywords) {
+    if (containsTokenOrPhrase(lowerTitle, kw)) {
+      score += 6;
+      subjHitsInTitle++;
+    } else if (containsTokenOrPhrase(lowerContent, kw)) {
+      score += 3;
+      subjHitsInBody++;
+    }
+  }
+
+  for (const kw of signals.bodyKeywords) {
+    if (containsTokenOrPhrase(lowerTitle, kw)) {
+      score += 3;
+      bodyHitsInTitle++;
+    } else if (containsTokenOrPhrase(lowerContent, kw)) {
+      score += 1;
+      bodyHitsInBody++;
+    }
+  }
+
+  const isRelevant =
+    isSameThread ||
+    idHits >= 1 ||
+    phraseHits >= 1 ||
+    subjHitsInTitle >= 1 ||
+    subjHitsInBody >= 2 ||
+    bodyHitsInTitle >= 1 ||
+    bodyHitsInBody >= 2 ||
+    score >= 5;
+
+  return { score, isSameThread, isRelevant };
+}
+
+/**
+ * Extracts high-signal passages from a document or email body so matched sections deep inside
+ * a long document or email chain are preserved rather than blindly truncated at 300 chars.
+ */
+export function extractContextualExcerpt(fullText: string, signals: TopicSignals, maxLen = 1200): string {
+  const cleaned = (fullText || "").trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+
+  const lower = cleaned.toLowerCase();
+  const priorityTerms = [...signals.identifiers, ...signals.subjectPhrases, ...signals.subjectKeywords, ...signals.bodyKeywords.slice(0, 15)];
+
+  // Always preserve the top of the message (where the newest email reply text lives!)
+  const headBudget = Math.min(Math.floor(maxLen * 0.55), 750);
+  const head = cleaned.slice(0, headBudget);
+
+  // Search for best match beyond headBudget
+  let bestIdx = -1;
+  for (const term of priorityTerms) {
+    if (!term) continue;
+    const idx = lower.indexOf(term.toLowerCase(), headBudget - 50);
+    if (idx !== -1) {
+      bestIdx = idx;
+      break;
+    }
+  }
+
+  if (bestIdx === -1) {
+    return cleaned.slice(0, maxLen) + (cleaned.length > maxLen ? " ..." : "");
+  }
+
+  const tailBudget = maxLen - headBudget - 10;
+  const winStart = Math.max(headBudget, bestIdx - Math.floor(tailBudget * 0.3));
+  const winEnd = Math.min(cleaned.length, winStart + tailBudget);
+  return `${head} ... ${cleaned.slice(winStart, winEnd)}${winEnd < cleaned.length ? " ..." : ""}`;
+}
+
+function resolveTemporalRelation(
+  itemDate?: Date | string | null,
+  referenceDate?: Date | string | null,
+): "subsequent_reply" | "earlier_or_concurrent" | undefined {
+  if (!itemDate || !referenceDate) return undefined;
+  const tItem = new Date(itemDate).getTime();
+  const tRef = new Date(referenceDate).getTime();
+  if (Number.isNaN(tItem) || Number.isNaN(tRef)) return undefined;
+  return tItem > tRef + 1000 ? "subsequent_reply" : "earlier_or_concurrent";
+}
+
+function formatIsoTimestamp(d?: Date | string | null): string {
+  if (!d) return "Date Unspecified";
+  const dt = new Date(d);
+  if (Number.isNaN(dt.getTime())) return "Date Unspecified";
+  return dt.toISOString().replace("T", " ").slice(0, 16) + " UTC";
+}
+
+/**
+ * Gathers complete, date-independent context across all 9 layers in strict precedence order:
+ * 1) Outlook Received Emails (including colleague replies & full thread history before OR after the email!)
+ * 2) Outlook Sent Items (outgoing replies, clarifications & commitments across all dates)
+ * 3) Microsoft Teams (all relevant chats & conversation turns across all dates)
+ * 4) Zoom (all meeting chat transcripts & live Q&A triggers across all dates)
+ * 5) Knowledge and Heuristics (workspace + Pillar 4 global SME rules)
+ * 6) Sources & Project Documents (full-document contextual excerpts irrespective of date)
+ * 7) Meetings Data (live meetings, documented briefings, notes, contributions & action items)
+ * 8) Decisions (all engineering decisions, trade-offs & recommendations)
+ * 9) Delegation Rules (governance & risk boundaries)
  */
 export async function gather8TierHierarchyContext(
   workspaceId: string,
   messageText: string,
   senderName: string,
   senderEmail?: string,
+  options?: HierarchyQueryOptions,
 ): Promise<HierarchyEvidence> {
-  const lowerMsg = messageText.toLowerCase();
-  const words = lowerMsg.split(/\s+/).filter((w) => w.length >= 3);
+  const subjectHint = options?.subject || "";
+  const excludeDraftId = options?.excludeDraftId;
+  const referenceDate = options?.referenceDate ?? null;
+  const signals = extractTopicSignals(subjectHint, messageText);
 
-  // 1. Tier 1: Outlook Email
-  const allEmails = await db
-    .select({
-      id: atlasEmailDraftsTable.id,
-      sender: atlasEmailDraftsTable.sender,
-      subject: atlasEmailDraftsTable.subject,
-      incomingBody: atlasEmailDraftsTable.incomingBody,
-    })
-    .from(atlasEmailDraftsTable)
-    .where(eq(atlasEmailDraftsTable.workspaceId, workspaceId))
-    .limit(300);
+  const senderFirstToken = (senderName || "")
+    .replace(/[<>"']/g, " ")
+    .trim()
+    .split(/\s+/)[0]
+    ?.toLowerCase() || "";
 
-  const tier1Emails = allEmails
-    .filter((e) => {
-      const s = `${e.subject} ${e.incomingBody} ${e.sender}`.toLowerCase();
-      const hasWordMatch = words.some((w) => s.includes(w));
-      const senderMatch = senderName.length > 2 && e.sender.toLowerCase().includes(senderName.toLowerCase().split(" ")[0]);
-      return hasWordMatch || senderMatch;
-    })
-    .slice(0, 5)
-    .map((e) => ({
-      id: e.id,
-      subject: e.subject,
-      sender: e.sender,
-      body: e.incomingBody.slice(0, 300),
-    }));
+  // Execute queries across all 9 layers in parallel without arbitrary date/row cutoffs
+  const [
+    allEmails,
+    allSent,
+    allChatDrafts,
+    allMeetingTriggers,
+    allHeuristics,
+    allSources,
+    liveMeetings,
+    generalMeetings,
+    meetingContribs,
+    meetingActions,
+    decisions,
+    delegationRules,
+  ] = await Promise.all([
+    db
+      .select({
+        id: atlasEmailDraftsTable.id,
+        sender: atlasEmailDraftsTable.sender,
+        subject: atlasEmailDraftsTable.subject,
+        incomingBody: atlasEmailDraftsTable.incomingBody,
+        twinDraftResponse: atlasEmailDraftsTable.twinDraftResponse,
+        status: atlasEmailDraftsTable.status,
+        createdAt: atlasEmailDraftsTable.createdAt,
+      })
+      .from(atlasEmailDraftsTable)
+      .where(eq(atlasEmailDraftsTable.workspaceId, workspaceId))
+      .orderBy(desc(atlasEmailDraftsTable.createdAt)),
 
-  // 1b. Tier 2: Outlook Sent Items (Deepak's Outgoing Responses, Clarifications & Voice)
-  const allSent = await db
-    .select({
-      id: atlasSentEmailsTable.id,
-      recipient: atlasSentEmailsTable.recipient,
-      subject: atlasSentEmailsTable.subject,
-      sentBody: atlasSentEmailsTable.sentBody,
-      sentAt: atlasSentEmailsTable.sentAt,
-    })
-    .from(atlasSentEmailsTable)
-    .where(eq(atlasSentEmailsTable.workspaceId, workspaceId))
-    .limit(300);
+    db
+      .select({
+        id: atlasSentEmailsTable.id,
+        recipient: atlasSentEmailsTable.recipient,
+        subject: atlasSentEmailsTable.subject,
+        sentBody: atlasSentEmailsTable.sentBody,
+        sentAt: atlasSentEmailsTable.sentAt,
+        createdAt: atlasSentEmailsTable.createdAt,
+      })
+      .from(atlasSentEmailsTable)
+      .where(eq(atlasSentEmailsTable.workspaceId, workspaceId))
+      .orderBy(desc(atlasSentEmailsTable.sentAt)),
 
-  const tier2SentEmails = allSent
-    .filter((e) => {
-      const s = `${e.subject} ${e.sentBody} ${e.recipient}`.toLowerCase();
-      const hasWordMatch = words.some((w) => s.includes(w));
-      const recipientMatch = senderName.length > 2 && e.recipient.toLowerCase().includes(senderName.toLowerCase().split(" ")[0]);
-      return hasWordMatch || recipientMatch;
-    })
-    .slice(0, 5)
-    .map((e) => ({
-      id: e.id,
-      subject: e.subject,
-      recipient: e.recipient,
-      body: e.sentBody.slice(0, 300),
-      sentAt: e.sentAt,
-    }));
-
-  // 2. Tier 3: Microsoft Teams
-  const teamsMessages = await db
-    .select({
-      id: atlasChatDraftsTable.id,
-      senderName: atlasChatDraftsTable.senderName,
-      incomingMessage: atlasChatDraftsTable.incomingMessage,
-      createdAt: atlasChatDraftsTable.createdAt,
-    })
-    .from(atlasChatDraftsTable)
-    .where(and(eq(atlasChatDraftsTable.workspaceId, workspaceId), eq(atlasChatDraftsTable.platform, "teams")))
-    .limit(100);
-
-  const tier2Teams = teamsMessages
-    .filter((t) => {
-      const s = `${t.senderName} ${t.incomingMessage}`.toLowerCase();
-      return words.some((w) => s.includes(w)) || (senderName && t.senderName.toLowerCase().includes(senderName.toLowerCase().split(" ")[0]));
-    })
-    .slice(0, 5)
-    .map((t) => ({
-      id: t.id,
-      sender: t.senderName,
-      message: t.incomingMessage.slice(0, 300),
-      date: t.createdAt,
-    }));
-
-  // 3. Tier 3: Zoom
-  const [zoomChats, meetingTriggers] = await Promise.all([
     db
       .select({
         id: atlasChatDraftsTable.id,
+        platform: atlasChatDraftsTable.platform,
+        chatId: atlasChatDraftsTable.chatId,
         senderName: atlasChatDraftsTable.senderName,
         incomingMessage: atlasChatDraftsTable.incomingMessage,
+        twinDraftResponse: atlasChatDraftsTable.twinDraftResponse,
+        status: atlasChatDraftsTable.status,
         createdAt: atlasChatDraftsTable.createdAt,
       })
       .from(atlasChatDraftsTable)
-      .where(and(eq(atlasChatDraftsTable.workspaceId, workspaceId), eq(atlasChatDraftsTable.platform, "zoom")))
-      .limit(100),
+      .where(eq(atlasChatDraftsTable.workspaceId, workspaceId))
+      .orderBy(desc(atlasChatDraftsTable.createdAt)),
+
     db
       .select({
         id: atlasMeetingTriggersTable.id,
@@ -179,164 +560,454 @@ export async function gather8TierHierarchyContext(
       })
       .from(atlasMeetingTriggersTable)
       .where(eq(atlasMeetingTriggersTable.workspaceId, workspaceId))
-      .limit(50),
-  ]);
+      .orderBy(desc(atlasMeetingTriggersTable.createdAt)),
 
-  const tier3Zoom: Array<{ id: string; sender: string; message: string; date: Date }> = [
-    ...zoomChats.map((z) => ({
-      id: z.id,
-      sender: z.senderName,
-      message: z.incomingMessage.slice(0, 300),
-      date: z.createdAt,
-    })),
-    ...meetingTriggers.map((t) => ({
-      id: t.id,
-      sender: t.speakerName || "Meeting Speaker",
-      message: `Q: ${t.questionAsked} -> Response: ${t.twinProposedResponse}`.slice(0, 300),
-      date: t.createdAt,
-    })),
-  ]
-    .filter((z) => {
-      const s = `${z.sender} ${z.message}`.toLowerCase();
-      return words.some((w) => s.includes(w));
-    })
-    .slice(0, 5);
+    db
+      .select({
+        id: atlasKnowledgeUnitsTable.id,
+        domain: atlasKnowledgeUnitsTable.domain,
+        topic: atlasKnowledgeUnitsTable.topic,
+        problem: atlasKnowledgeUnitsTable.problem,
+        context: atlasKnowledgeUnitsTable.context,
+        heuristic: atlasKnowledgeUnitsTable.heuristic,
+        reasoning: atlasKnowledgeUnitsTable.reasoning,
+        decision: atlasKnowledgeUnitsTable.decision,
+        lesson: atlasKnowledgeUnitsTable.lesson,
+      })
+      .from(atlasKnowledgeUnitsTable)
+      .where(or(eq(atlasKnowledgeUnitsTable.workspaceId, workspaceId), eq(atlasKnowledgeUnitsTable.isGlobal, true))),
 
-  // 4. Tier 4: Knowledge and Heuristics
-  const allHeuristics = await db
-    .select({
-      id: atlasKnowledgeUnitsTable.id,
-      topic: atlasKnowledgeUnitsTable.topic,
-      heuristic: atlasKnowledgeUnitsTable.heuristic,
-      reasoning: atlasKnowledgeUnitsTable.reasoning,
-    })
-    .from(atlasKnowledgeUnitsTable)
-    .where(or(eq(atlasKnowledgeUnitsTable.workspaceId, workspaceId), eq(atlasKnowledgeUnitsTable.isGlobal, true)));
+    db
+      .select({
+        id: atlasSourcesTable.id,
+        title: atlasSourcesTable.title,
+        kind: atlasSourcesTable.kind,
+        content: atlasSourcesTable.content,
+        sourceDate: atlasSourcesTable.sourceDate,
+        analysisSuggestions: atlasSourcesTable.analysisSuggestions,
+        createdAt: atlasSourcesTable.createdAt,
+      })
+      .from(atlasSourcesTable)
+      .where(eq(atlasSourcesTable.workspaceId, workspaceId)),
 
-  const matchingHeuristics = allHeuristics.filter((ku) => {
-    const text = `${ku.topic} ${ku.heuristic || ""} ${ku.reasoning || ""}`.toLowerCase();
-    return words.some((w) => w.length > 3 && text.includes(w));
-  });
-
-  const tier4Heuristics = (matchingHeuristics.length > 0 ? matchingHeuristics : allHeuristics.slice(0, 10)).map((ku) => ({
-    id: ku.id,
-    topic: ku.topic,
-    heuristic: ku.heuristic || ku.reasoning || "",
-  }));
-
-  // 5. Tier 5: Sources & Project Documents
-  const sources = await db
-    .select({
-      id: atlasSourcesTable.id,
-      title: atlasSourcesTable.title,
-      kind: atlasSourcesTable.kind,
-      content: atlasSourcesTable.content,
-    })
-    .from(atlasSourcesTable)
-    .where(eq(atlasSourcesTable.workspaceId, workspaceId))
-    .limit(200);
-
-  const tier5Sources = sources
-    .filter((s) => {
-      const text = `${s.title} ${s.content || ""}`.toLowerCase();
-      return words.some((w) => w.length > 3 && text.includes(w));
-    })
-    .slice(0, 5)
-    .map((s) => ({
-      id: s.id,
-      title: s.title,
-      kind: s.kind,
-      snippet: (s.content || "").slice(0, 300),
-    }));
-
-  // 6. Tier 6: Meetings Data
-  const [liveMeetings, generalMeetings] = await Promise.all([
     db
       .select({
         id: atlasLiveMeetingsTable.id,
         meetingTitle: atlasLiveMeetingsTable.meetingTitle,
         scheduledAt: atlasLiveMeetingsTable.scheduledAt,
         location: atlasLiveMeetingsTable.location,
+        platform: atlasLiveMeetingsTable.platform,
       })
       .from(atlasLiveMeetingsTable)
-      .where(eq(atlasLiveMeetingsTable.workspaceId, workspaceId))
-      .limit(30),
+      .where(eq(atlasLiveMeetingsTable.workspaceId, workspaceId)),
+
     db
       .select({
         id: atlasMeetingsTable.id,
         title: atlasMeetingsTable.title,
         scheduledAt: atlasMeetingsTable.scheduledAt,
+        agenda: atlasMeetingsTable.agenda,
+        notes: atlasMeetingsTable.notes,
+        participants: atlasMeetingsTable.participants,
       })
       .from(atlasMeetingsTable)
-      .where(eq(atlasMeetingsTable.workspaceId, workspaceId))
-      .limit(30),
+      .where(eq(atlasMeetingsTable.workspaceId, workspaceId)),
+
+    db
+      .select({
+        id: atlasMeetingContributionsTable.id,
+        meetingId: atlasMeetingContributionsTable.meetingId,
+        topic: atlasMeetingContributionsTable.topic,
+        twinProposedStatement: atlasMeetingContributionsTable.twinProposedStatement,
+        engineeringBasis: atlasMeetingContributionsTable.engineeringBasis,
+        status: atlasMeetingContributionsTable.status,
+        createdAt: atlasMeetingContributionsTable.createdAt,
+      })
+      .from(atlasMeetingContributionsTable)
+      .where(eq(atlasMeetingContributionsTable.workspaceId, workspaceId)),
+
+    db
+      .select({
+        id: atlasActionsTable.id,
+        meetingId: atlasActionsTable.meetingId,
+        title: atlasActionsTable.title,
+        owner: atlasActionsTable.owner,
+        status: atlasActionsTable.status,
+        dueAt: atlasActionsTable.dueAt,
+      })
+      .from(atlasActionsTable)
+      .where(eq(atlasActionsTable.workspaceId, workspaceId)),
+
+    db
+      .select({
+        id: atlasDecisionsTable.id,
+        title: atlasDecisionsTable.title,
+        domain: atlasDecisionsTable.domain,
+        context: atlasDecisionsTable.context,
+        recommendation: atlasDecisionsTable.recommendation,
+        tradeOffs: atlasDecisionsTable.tradeOffs,
+        reviewNote: atlasDecisionsTable.reviewNote,
+        lessonsLearned: atlasDecisionsTable.lessonsLearned,
+        status: atlasDecisionsTable.status,
+        createdAt: atlasDecisionsTable.createdAt,
+      })
+      .from(atlasDecisionsTable)
+      .where(eq(atlasDecisionsTable.workspaceId, workspaceId)),
+
+    db
+      .select({
+        id: atlasDelegationRulesTable.id,
+        domain: atlasDelegationRulesTable.domain,
+        category: atlasDelegationRulesTable.category,
+        maxRiskLevel: atlasDelegationRulesTable.maxRiskLevel,
+        requiresHumanApproval: atlasDelegationRulesTable.requiresHumanApproval,
+      })
+      .from(atlasDelegationRulesTable)
+      .where(eq(atlasDelegationRulesTable.workspaceId, workspaceId)),
   ]);
 
-  const tier6Meetings: Array<{ id: string; title: string; scheduledAt: Date | null; location: string | null }> = [
+  // =========================================================================
+  // LAYER 1: OUTLOOK RECEIVED EMAILS (Full Thread + Colleague Replies + Topic)
+  // =========================================================================
+  const scoredEmails = allEmails
+    .filter((e) => e.id !== excludeDraftId)
+    .map((e) => {
+      const rel = scoreRecordRelevance(e.subject, `${e.incomingBody} ${e.sender}`, signals);
+      const senderAffinity =
+        senderFirstToken.length >= 3 && !STOP_WORDS.has(senderFirstToken) && e.sender.toLowerCase().includes(senderFirstToken)
+          ? 2
+          : 0;
+      return {
+        email: e,
+        score: rel.score + senderAffinity,
+        isSameThread: rel.isSameThread,
+        isRelevant: rel.isRelevant,
+      };
+    })
+    .filter((item) => item.isRelevant);
+
+  // Include ALL same-thread emails (irrespective of date/time, ordered chronologically so thread reads cleanly from start to latest colleague reply!)
+  const sameThreadEmails = scoredEmails
+    .filter((x) => x.isSameThread)
+    .sort((a, b) => new Date(a.email.createdAt).getTime() - new Date(b.email.createdAt).getTime());
+
+  // Plus top topic-related emails from any thread/colleague/date
+  const relatedOtherEmails = scoredEmails
+    .filter((x) => !x.isSameThread)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, Math.max(6, 14 - sameThreadEmails.length));
+
+  const tier1Emails = [...sameThreadEmails, ...relatedOtherEmails].map(({ email, isSameThread }) => ({
+    id: email.id,
+    subject: email.subject,
+    sender: email.sender,
+    body: extractContextualExcerpt(email.incomingBody, signals, isSameThread ? 2000 : 900),
+    createdAt: email.createdAt,
+    isSameThread,
+    temporalRelation: resolveTemporalRelation(email.createdAt, referenceDate),
+    approvedReply:
+      email.status === "authorized" && email.twinDraftResponse
+        ? email.twinDraftResponse.slice(0, 800)
+        : null,
+  }));
+
+  // =========================================================================
+  // LAYER 2: OUTLOOK SENT ITEMS (Past & Subsequent Outgoing Replies & Voice)
+  // =========================================================================
+  const scoredSent = allSent
+    .map((e) => {
+      const rel = scoreRecordRelevance(e.subject, `${e.sentBody} ${e.recipient}`, signals);
+      const recipientAffinity =
+        senderFirstToken.length >= 3 && !STOP_WORDS.has(senderFirstToken) && e.recipient.toLowerCase().includes(senderFirstToken)
+          ? 2
+          : 0;
+      return {
+        sent: e,
+        score: rel.score + recipientAffinity,
+        isSameThread: rel.isSameThread,
+        isRelevant: rel.isRelevant,
+      };
+    })
+    .filter((item) => item.isRelevant);
+
+  const sameThreadSent = scoredSent
+    .filter((x) => x.isSameThread)
+    .sort((a, b) => new Date(a.sent.sentAt || a.sent.createdAt).getTime() - new Date(b.sent.sentAt || b.sent.createdAt).getTime());
+
+  const relatedOtherSent = scoredSent
+    .filter((x) => !x.isSameThread)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, Math.max(5, 12 - sameThreadSent.length));
+
+  const tier2SentEmails = [...sameThreadSent, ...relatedOtherSent].map(({ sent, isSameThread }) => ({
+    id: sent.id,
+    subject: sent.subject,
+    recipient: sent.recipient,
+    body: extractContextualExcerpt(sent.sentBody, signals, isSameThread ? 1600 : 800),
+    sentAt: sent.sentAt || sent.createdAt,
+    isSameThread,
+    temporalRelation: resolveTemporalRelation(sent.sentAt || sent.createdAt, referenceDate),
+  }));
+
+  // =========================================================================
+  // LAYER 3: MICROSOFT TEAMS (Topic Matches + Same-Chat Thread Continuity)
+  // =========================================================================
+  const teamsRaw = allChatDrafts.filter((c) => c.platform === "teams");
+  const matchedTeamsChatIds = new Set<string>();
+  if (options?.chatId) matchedTeamsChatIds.add(options.chatId);
+
+  const scoredTeams = teamsRaw.map((t) => {
+    const rel = scoreRecordRelevance("", `${t.senderName} ${t.incomingMessage} ${t.status === "approved" || t.status === "sent" ? t.twinDraftResponse : ""}`, signals);
+    if (rel.score >= 8 && t.chatId) {
+      matchedTeamsChatIds.add(t.chatId);
+    }
+    return { chat: t, score: rel.score, isRelevant: rel.isRelevant };
+  });
+
+  const tier2Teams = scoredTeams
+    .filter((item) => item.isRelevant || (item.chat.chatId && matchedTeamsChatIds.has(item.chat.chatId)))
+    .sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      return new Date(a.chat.createdAt).getTime() - new Date(b.chat.createdAt).getTime();
+    })
+    .slice(0, 12)
+    .sort((a, b) => new Date(a.chat.createdAt).getTime() - new Date(b.chat.createdAt).getTime())
+    .map(({ chat }) => ({
+      id: chat.id,
+      sender: chat.senderName,
+      message: extractContextualExcerpt(
+        chat.status === "approved" && chat.twinDraftResponse
+          ? `${chat.incomingMessage} [Approved Reply: ${chat.twinDraftResponse}]`
+          : chat.incomingMessage,
+        signals,
+        800,
+      ),
+      date: chat.createdAt,
+      chatId: chat.chatId,
+      temporalRelation: resolveTemporalRelation(chat.createdAt, referenceDate),
+    }));
+
+  // =========================================================================
+  // LAYER 4: ZOOM CHATS & LIVE MEETING TRANSCRIPTS / Q&A TRIGGERS
+  // =========================================================================
+  const zoomChatsRaw = allChatDrafts.filter((c) => c.platform === "zoom");
+  const combinedZoomCandidates = [
+    ...zoomChatsRaw.map((z) => ({
+      id: z.id,
+      sender: z.senderName,
+      title: z.chatId || "",
+      rawText: z.incomingMessage,
+      date: z.createdAt,
+    })),
+    ...allMeetingTriggers.map((t) => ({
+      id: t.id,
+      sender: t.speakerName || "Meeting Speaker",
+      title: "",
+      rawText: `Question: ${t.questionAsked} -> Response: ${t.twinProposedResponse}`,
+      date: t.createdAt,
+    })),
+  ];
+
+  const tier3Zoom = combinedZoomCandidates
+    .map((z) => {
+      const rel = scoreRecordRelevance(z.title, `${z.sender} ${z.rawText}`, signals);
+      return { z, score: rel.score, isRelevant: rel.isRelevant };
+    })
+    .filter((x) => x.isRelevant)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10)
+    .sort((a, b) => new Date(a.z.date).getTime() - new Date(b.z.date).getTime())
+    .map(({ z }) => ({
+      id: z.id,
+      sender: z.sender,
+      message: extractContextualExcerpt(z.rawText, signals, 800),
+      date: z.date,
+      temporalRelation: resolveTemporalRelation(z.date, referenceDate),
+    }));
+
+  // =========================================================================
+  // LAYER 5: KNOWLEDGE & GOLDEN ENGINEERING HEURISTICS (Workspace + Global)
+  // =========================================================================
+  const scoredHeuristics = allHeuristics
+    .map((ku) => {
+      const fullKuText = [ku.problem, ku.context, ku.heuristic, ku.reasoning, ku.decision, ku.lesson]
+        .filter(Boolean)
+        .join(" | ");
+      const rel = scoreRecordRelevance(`${ku.domain} ${ku.topic}`, fullKuText, signals);
+      return { ku, score: rel.score, isRelevant: rel.isRelevant };
+    })
+    .filter((x) => x.isRelevant)
+    .sort((a, b) => b.score - a.score);
+
+  const matchedHeuristicsCount = scoredHeuristics.length;
+
+  const tier4Heuristics = scoredHeuristics.slice(0, 12).map(({ ku }) => {
+    const details = [
+      ku.heuristic || ku.decision,
+      ku.reasoning && ku.reasoning !== ku.heuristic ? `Reasoning: ${ku.reasoning}` : null,
+      ku.lesson ? `Lesson: ${ku.lesson}` : null,
+    ]
+      .filter(Boolean)
+      .join(" — ");
+    return {
+      id: ku.id,
+      domain: ku.domain,
+      topic: ku.topic,
+      heuristic: details.slice(0, 900),
+    };
+  });
+
+  // =========================================================================
+  // LAYER 6: SOURCES & PROJECT DOCUMENTS (Contextual Excerpts Across All Dates)
+  // =========================================================================
+  const tier5Sources = allSources
+    .map((s) => {
+      const suggestionsText = Array.isArray(s.analysisSuggestions)
+        ? s.analysisSuggestions.map((a) => `${a.key}: ${a.suggestedValue} (${a.evidence})`).join(" ")
+        : "";
+      const fullSourceText = `${s.content || ""} ${suggestionsText}`.trim();
+      const rel = scoreRecordRelevance(s.title, fullSourceText, signals);
+      return { s, fullSourceText, score: rel.score, isRelevant: rel.isRelevant };
+    })
+    .filter((x) => x.isRelevant)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 8)
+    .map(({ s, fullSourceText }) => ({
+      id: s.id,
+      title: s.title,
+      kind: s.kind,
+      snippet: extractContextualExcerpt(fullSourceText, signals, 1200),
+      sourceDate: s.sourceDate || s.createdAt,
+    }));
+
+  // =========================================================================
+  // LAYER 7: MEETINGS DATA (Live Meetings, Briefings, Notes, Contributions & Actions)
+  // =========================================================================
+  const contribsByMeeting = new Map<string, string[]>();
+  for (const c of meetingContribs) {
+    const arr = contribsByMeeting.get(c.meetingId) || [];
+    arr.push(`[${c.topic} (${c.status})]: ${c.twinProposedStatement}${c.engineeringBasis ? ` (Basis: ${c.engineeringBasis})` : ""}`);
+    contribsByMeeting.set(c.meetingId, arr);
+  }
+
+  const actionsByMeeting = new Map<string, string[]>();
+  for (const a of meetingActions) {
+    const arr = actionsByMeeting.get(a.meetingId) || [];
+    arr.push(`Action [${a.status}] (${a.owner || "Unassigned"}): ${a.title}`);
+    actionsByMeeting.set(a.meetingId, arr);
+  }
+
+  const allMeetingCandidates: Array<{
+    id: string;
+    title: string;
+    scheduledAt: Date | null;
+    location: string | null;
+    details: string;
+  }> = [
     ...liveMeetings.map((m) => ({
       id: m.id,
       title: m.meetingTitle,
       scheduledAt: m.scheduledAt,
-      location: m.location,
+      location: m.location || m.platform || "Teams/Zoom",
+      details: "",
     })),
-    ...generalMeetings.map((m) => ({
+    ...generalMeetings.map((m) => {
+      const parts = [
+        Array.isArray(m.participants) && m.participants.length > 0 ? `Participants: ${m.participants.join(", ")}` : null,
+        m.agenda ? `Agenda: ${m.agenda}` : null,
+        m.notes ? `Notes: ${m.notes}` : null,
+        ...(contribsByMeeting.get(m.id) || []),
+        ...(actionsByMeeting.get(m.id) || []),
+      ].filter(Boolean);
+      return {
+        id: m.id,
+        title: m.title,
+        scheduledAt: m.scheduledAt,
+        location: "Documented Briefing / Calendar",
+        details: parts.join(" | "),
+      };
+    }),
+  ];
+
+  // Also check standalone actions if their parent meeting title didn't match directly
+  for (const a of meetingActions) {
+    allMeetingCandidates.push({
+      id: a.id,
+      title: `Meeting Action Item: ${a.title}`,
+      scheduledAt: a.dueAt,
+      location: `Owner: ${a.owner || "Team"} (${a.status})`,
+      details: a.title,
+    });
+  }
+
+  const tier6Meetings = allMeetingCandidates
+    .map((m) => {
+      const rel = scoreRecordRelevance(m.title, `${m.details} ${m.location || ""}`, signals);
+      return { m, score: rel.score, isRelevant: rel.isRelevant };
+    })
+    .filter((x) => x.isRelevant)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10)
+    .map(({ m }) => ({
       id: m.id,
       title: m.title,
       scheduledAt: m.scheduledAt,
-      location: "Outlook / Teams Calendar",
-    })),
-  ]
-    .filter((m) => {
-      const text = m.title.toLowerCase();
-      return words.some((w) => text.includes(w)) || true;
-    })
-    .slice(0, 5);
-
-  // 7. Tier 7: Decisions
-  const decisions = await db
-    .select({
-      id: atlasDecisionsTable.id,
-      title: atlasDecisionsTable.title,
-      recommendation: atlasDecisionsTable.recommendation,
-      status: atlasDecisionsTable.status,
-    })
-    .from(atlasDecisionsTable)
-    .where(eq(atlasDecisionsTable.workspaceId, workspaceId))
-    .limit(50);
-
-  const tier7Decisions = decisions
-    .filter((d) => {
-      const text = `${d.title} ${d.recommendation}`.toLowerCase();
-      return words.some((w) => w.length > 3 && text.includes(w));
-    })
-    .slice(0, 5)
-    .map((d) => ({
-      id: d.id,
-      title: d.title,
-      recommendation: d.recommendation,
-      status: d.status,
+      location: m.location,
+      details: m.details ? extractContextualExcerpt(m.details, signals, 800) : undefined,
     }));
 
-  // 8. Tier 8: Delegation Rules
-  const delegationRules = await db
-    .select({
-      id: atlasDelegationRulesTable.id,
-      domain: atlasDelegationRulesTable.domain,
-      category: atlasDelegationRulesTable.category,
-      maxRiskLevel: atlasDelegationRulesTable.maxRiskLevel,
-      requiresHumanApproval: atlasDelegationRulesTable.requiresHumanApproval,
+  // =========================================================================
+  // LAYER 8: ENGINEERING DECISIONS LOG (All Dates)
+  // =========================================================================
+  const tier7Decisions = decisions
+    .map((d) => {
+      const fullDecisionText = [d.domain, d.context, d.recommendation, d.tradeOffs, d.reviewNote, d.lessonsLearned]
+        .filter(Boolean)
+        .join(" | ");
+      const rel = scoreRecordRelevance(d.title, fullDecisionText, signals);
+      return { d, score: rel.score, isRelevant: rel.isRelevant };
     })
-    .from(atlasDelegationRulesTable)
-    .where(eq(atlasDelegationRulesTable.workspaceId, workspaceId))
-    .limit(50);
+    .filter((x) => x.isRelevant)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 10)
+    .map(({ d }) => ({
+      id: d.id,
+      title: d.title,
+      domain: d.domain,
+      context: d.context ? extractContextualExcerpt(d.context, signals, 500) : undefined,
+      recommendation: d.recommendation,
+      tradeOffs: [d.tradeOffs, d.reviewNote, d.lessonsLearned].filter(Boolean).join(" | ").slice(0, 500) || null,
+      status: d.status,
+      createdAt: d.createdAt,
+    }));
 
-  const tier8DelegationRules = delegationRules.map((r) => ({
-    id: r.id,
-    domain: r.domain,
-    category: r.category,
-    maxRiskLevel: r.maxRiskLevel,
-    requiresApproval: r.requiresHumanApproval,
-  }));
+  // =========================================================================
+  // LAYER 9: DELEGATION RULES & GOVERNANCE BOUNDARIES
+  // =========================================================================
+  const tier8DelegationRules = delegationRules
+    .map((r) => {
+      const rel = scoreRecordRelevance(`${r.domain} ${r.category}`, r.maxRiskLevel, signals);
+      return { r, score: rel.score };
+    })
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 15)
+    .map(({ r }) => ({
+      id: r.id,
+      domain: r.domain,
+      category: r.category,
+      maxRiskLevel: r.maxRiskLevel,
+      requiresApproval: r.requiresHumanApproval,
+    }));
+
+  const totalContentMatches =
+    tier1Emails.length +
+    tier2SentEmails.length +
+    tier2Teams.length +
+    tier3Zoom.length +
+    matchedHeuristicsCount +
+    tier5Sources.length +
+    tier6Meetings.length +
+    tier7Decisions.length;
 
   return {
     tier1Emails,
@@ -344,92 +1015,164 @@ export async function gather8TierHierarchyContext(
     tier2Teams,
     tier3Zoom,
     tier4Heuristics,
+    matchedHeuristicsCount,
     tier5Sources,
     tier6Meetings,
     tier7Decisions,
     tier8DelegationRules,
+    totalContentMatches,
   };
 }
 
 export function format8TierHierarchyPrompt(evidence: HierarchyEvidence): string {
-  const t1 = evidence.tier1Emails.length > 0
-    ? evidence.tier1Emails.map((e) => `  - [Subject: ${e.subject}] From: ${e.sender} -> ${e.body}`).join("\n")
-    : "  - (No matching prior emails found in inbox database)";
+  const t1 =
+    evidence.tier1Emails.length > 0
+      ? evidence.tier1Emails
+          .map((e) => {
+            const threadBadge = e.isSameThread
+              ? e.temporalRelation === "subsequent_reply"
+                ? "⚡ [SAME THREAD — SUBSEQUENT REPLY / COLLEAGUE UPDATE SENT AFTER TARGET EMAIL]"
+                : "[SAME EMAIL THREAD — EARLIER / CONCURRENT MESSAGE]"
+              : e.temporalRelation === "subsequent_reply"
+                ? "[RELATED TOPIC — SUBSEQUENT EMAIL]"
+                : "[RELATED TOPIC EMAIL]";
+            const approvedNote = e.approvedReply ? `\n      [Approved Twin Reply on Record]: ${e.approvedReply}` : "";
+            return `  - ${threadBadge} [${formatIsoTimestamp(e.createdAt)}] From: ${e.sender} | Subject: "${e.subject}"\n      Body: ${e.body}${approvedNote}`;
+          })
+          .join("\n")
+      : "  - (No matching emails found in Outlook Received Emails database)";
 
-  const t2Sent = evidence.tier2SentEmails && evidence.tier2SentEmails.length > 0
-    ? evidence.tier2SentEmails.map((e) => `  - [Deepak Sent to: ${e.recipient} | Subj: ${e.subject}]: ${e.body}`).join("\n")
-    : "  - (No matching prior sent emails found in Sent Items database)";
+  const t2Sent =
+    evidence.tier2SentEmails && evidence.tier2SentEmails.length > 0
+      ? evidence.tier2SentEmails
+          .map((e) => {
+            const threadBadge = e.isSameThread
+              ? e.temporalRelation === "subsequent_reply"
+                ? "⚡ [SAME THREAD — ALREADY REPLIED IN SENT ITEMS AFTER TARGET EMAIL]"
+                : "[SAME THREAD — SENT ITEM]"
+              : "[RELATED SENT ITEM]";
+            return `  - ${threadBadge} [${formatIsoTimestamp(e.sentAt)}] Sent To: ${e.recipient} | Subject: "${e.subject}"\n      Sent Body: ${e.body}`;
+          })
+          .join("\n")
+      : "  - (No matching outgoing emails found in Outlook Sent Items database)";
 
-  const t2 = evidence.tier2Teams.length > 0
-    ? evidence.tier2Teams.map((t) => `  - [Teams msg from ${t.sender}]: ${t.message}`).join("\n")
-    : "  - (No matching prior Teams messages found)";
+  const t3Teams =
+    evidence.tier2Teams.length > 0
+      ? evidence.tier2Teams
+          .map((t) => {
+            const relBadge = t.temporalRelation === "subsequent_reply" ? "⚡ [SUBSEQUENT TEAMS MESSAGE] " : "";
+            return `  - ${relBadge}[${formatIsoTimestamp(t.date)}] Teams from ${t.sender}: ${t.message}`;
+          })
+          .join("\n")
+      : "  - (No matching Microsoft Teams messages found)";
 
-  const t3 = evidence.tier3Zoom.length > 0
-    ? evidence.tier3Zoom.map((z) => `  - [Zoom transcript from ${z.sender}]: ${z.message}`).join("\n")
-    : "  - (No matching Zoom meeting chat transcripts found)";
+  const t4Zoom =
+    evidence.tier3Zoom.length > 0
+      ? evidence.tier3Zoom
+          .map((z) => {
+            const relBadge = z.temporalRelation === "subsequent_reply" ? "⚡ [SUBSEQUENT ZOOM DISCUSSION] " : "";
+            return `  - ${relBadge}[${formatIsoTimestamp(z.date)}] Zoom (${z.sender}): ${z.message}`;
+          })
+          .join("\n")
+      : "  - (No matching Zoom meeting chat transcripts or Q&A triggers found)";
 
-  const t4 = evidence.tier4Heuristics.length > 0
-    ? evidence.tier4Heuristics.map((h) => `  - [Rule: ${h.topic}]: ${h.heuristic}`).join("\n")
-    : "  - (Standard ASME B31.3 / B16.5 piping engineering principles apply)";
+  const t5Heuristics =
+    evidence.tier4Heuristics.length > 0
+      ? evidence.tier4Heuristics
+          .map((h) => `  - [${h.domain ? `${h.domain} — ` : ""}${h.topic}]: ${h.heuristic}`)
+          .join("\n")
+      : "  - (No specific heuristic rule matched; apply standard ASME B31.3 / B16.5 / API 570 piping SME principles where relevant)";
 
-  const t5 = evidence.tier5Sources.length > 0
-    ? evidence.tier5Sources.map((s) => `  - [Source: ${s.title} (${s.kind})]: ${s.snippet}`).join("\n")
-    : "  - (No specific project document snippets matched)";
+  const t6Sources =
+    evidence.tier5Sources.length > 0
+      ? evidence.tier5Sources
+          .map((s) => `  - [Source: "${s.title}" (${s.kind}, ${formatIsoTimestamp(s.sourceDate)})]: ${s.snippet}`)
+          .join("\n")
+      : "  - (No specific project source document snippets matched)";
 
-  const t6 = evidence.tier6Meetings.length > 0
-    ? evidence.tier6Meetings.map((m) => `  - [Meeting: ${m.title}] Scheduled: ${m.scheduledAt ? new Date(m.scheduledAt).toISOString() : "TBD"} (Location: ${m.location || "Teams/Zoom"})`).join("\n")
-    : "  - (No matching calendar meetings scheduled)";
+  const t7Meetings =
+    evidence.tier6Meetings.length > 0
+      ? evidence.tier6Meetings
+          .map(
+            (m) =>
+              `  - [Meeting: "${m.title}"] Scheduled: ${m.scheduledAt ? formatIsoTimestamp(m.scheduledAt) : "Unspecified"} (${m.location || "Teams/Zoom"})${m.details ? `\n      Notes/Actions: ${m.details}` : ""}`,
+          )
+          .join("\n")
+      : "  - (No matching calendar meetings, briefing notes, or action items found)";
 
-  const t7 = evidence.tier7Decisions.length > 0
-    ? evidence.tier7Decisions.map((d) => `  - [Decision: ${d.title}] Recommendation: ${d.recommendation} (Status: ${d.status})`).join("\n")
-    : "  - (No prior engineering decisions recorded)";
+  const t8Decisions =
+    evidence.tier7Decisions.length > 0
+      ? evidence.tier7Decisions
+          .map(
+            (d) =>
+              `  - [Decision: "${d.title}" (${d.status}, ${formatIsoTimestamp(d.createdAt)})]${d.context ? `\n      Context: ${d.context}` : ""}\n      Recommendation: ${d.recommendation}${d.tradeOffs ? `\n      Trade-offs/Notes: ${d.tradeOffs}` : ""}`,
+          )
+          .join("\n")
+      : "  - (No matching engineering decisions recorded)";
 
-  const t8 = evidence.tier8DelegationRules.length > 0
-    ? evidence.tier8DelegationRules.map((r) => `  - [Delegation: ${r.domain} / ${r.category}] Max Risk: ${r.maxRiskLevel}, Requires Human Approval: ${r.requiresApproval}`).join("\n")
-    : "  - (Standard engineering authority: all formal commitments require Deepak's human approval)";
+  const t9Delegation =
+    evidence.tier8DelegationRules.length > 0
+      ? evidence.tier8DelegationRules
+          .map(
+            (r) =>
+              `  - [Delegation: ${r.domain} / ${r.category}] Max Risk: ${r.maxRiskLevel}, Requires Human Approval: ${r.requiresApproval}`,
+          )
+          .join("\n")
+      : "  - (Standard engineering authority: all formal commitments require owner human approval)";
 
   return `======================================================================
-MANDATORY 9-TIER CONTEXTUAL INFORMATION HIERARCHY (Follow in strict precedence order):
+MANDATORY 9-LAYER CONTEXTUAL INFORMATION HIERARCHY (Complete Cross-Timeline Scan — Irrespective of Date & Time):
 ======================================================================
-1) OUTLOOK RECEIVED EMAIL CONTEXT:
+LAYER 1) OUTLOOK RECEIVED EMAILS & COLLEAGUE THREAD REPLIES:
 ${t1}
 
-2) OUTLOOK SENT ITEMS CONTEXT (Deepak's Past Outgoing Responses, Clarifications & Voice):
+LAYER 2) OUTLOOK SENT ITEMS (Owner's Outgoing Responses, Clarifications & Commitments):
 ${t2Sent}
 
-3) MICROSOFT TEAMS CONTEXT:
-${t2}
+LAYER 3) MICROSOFT TEAMS CHATS & DIRECT MESSAGES:
+${t3Teams}
 
-4) ZOOM CONTEXT:
-${t3}
+LAYER 4) ZOOM MEETING CHATS & LIVE CALL TRANSCRIPTS:
+${t4Zoom}
 
-5) KNOWLEDGE AND HEURISTICS (Deepak's 16 Golden Piping Heuristics & SME Rules):
-${t4}
+LAYER 5) KNOWLEDGE & GOLDEN ENGINEERING HEURISTICS:
+${t5Heuristics}
 
-6) SOURCES (Project 5884/5533 specs, ASME B31.3 / B16.5 codes, P&IDs):
-${t5}
+LAYER 6) SOURCES & PROJECT SPECIFICATIONS / DOCUMENTS:
+${t6Sources}
 
-7) MEETINGS DATA (Calendar Meetings, Schedules, Agendas, Participants):
-${t6}
+LAYER 7) MEETINGS DATA, BRIEFING NOTES & ACTION ITEMS:
+${t7Meetings}
 
-8) DECISIONS (Approved Engineering Decisions & Sign-offs):
-${t7}
+LAYER 8) FORMAL ENGINEERING DECISIONS LOG:
+${t8Decisions}
 
-9) DELEGATION RULES (Discipline Ownership, Risk Levels & Delegation Boundaries):
-${t8}
+LAYER 9) DELEGATION RULES & GOVERNANCE BOUNDARIES:
+${t9Delegation}
 ======================================================================`;
 }
 
 /**
- * 8-Tier Context Verification & Resolution Engine
- * Cross-references Outlook Emails, Teams, Zoom, Knowledge & Heuristics, Sources,
- * Meetings, Decisions, and Delegation Rules in strict order of precedence.
+ * 9-Layer Context Verification & Resolution Engine
+ * Cross-references Outlook Received Emails (including colleague replies), Outlook Sent Items,
+ * Microsoft Teams, Zoom, Knowledge & Heuristics, Sources, Meetings, Decisions, and Delegation Rules
+ * across ALL dates and times to synthesize a fully informed AI draft response.
  */
 export async function verifyContextAndResolve(query: VerificationQuery): Promise<VerificationResult> {
-  const { workspaceId, senderName, senderEmail, messageText, channel, threadHistory = [] } = query;
+  const {
+    workspaceId,
+    senderName,
+    senderEmail,
+    subject,
+    messageText,
+    channel,
+    chatId,
+    excludeDraftId,
+    referenceDate,
+    threadHistory = [],
+  } = query;
   const lowerMsg = messageText.toLowerCase();
 
-  // Load active twin preferences / signature for this workspace
   let twinSignature = "Deepak's AI Representative";
   try {
     const prefs = await db
@@ -442,26 +1185,20 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
     }
   } catch (_) {}
 
-  // -------------------------------------------------------------
-  // GATHER COMPLETE 8-TIER HIERARCHY CONTEXT (In Strict Order)
-  // -------------------------------------------------------------
-  const hierarchy = await gather8TierHierarchyContext(workspaceId, messageText, senderName, senderEmail);
-
-  const relevantEmails = hierarchy.tier1Emails;
-  const relevantChats = [...hierarchy.tier2Teams, ...hierarchy.tier3Zoom];
-  const relevantSources = hierarchy.tier5Sources;
-  const matchingHeuristics = hierarchy.tier4Heuristics;
-  const relevantMeetings = hierarchy.tier6Meetings;
-  const relevantDecisions = hierarchy.tier7Decisions;
-  const relevantDelegationRules = hierarchy.tier8DelegationRules;
-
-  // -------------------------------------------------------------
-  // MULTI-TURN & CONTEXT EXTRACTION: Inspect Thread History & Replies
-  // -------------------------------------------------------------
   const fullConversationContext = threadHistory.map((t) => `${t.sender}: ${t.text}`).join("\n");
-  const combinedText = `${fullConversationContext}\n${senderName}: ${messageText}`;
+  const combinedSearchBody = fullConversationContext ? `${messageText}\n${fullConversationContext}` : messageText;
 
-  // Check for project numbers / project tags (e.g. Project 1024, Project number is 5884, P-1234, 5884, etc.)
+  // Gather complete 9-layer context across the entire workspace timeline (irrespective of date & time)
+  const hierarchy = await gather8TierHierarchyContext(workspaceId, combinedSearchBody, senderName, senderEmail, {
+    subject,
+    excludeDraftId,
+    referenceDate,
+    chatId,
+  });
+
+  const combinedText = `${subject || ""}\n${fullConversationContext}\n${senderName}: ${messageText}`;
+
+  // Detect project numbers / project tags from message OR from matched thread context!
   let detectedProject: string | undefined = undefined;
   const explicitProjectMatch = combinedText.match(
     /(?:project\s*(?:number|id|#)?\s*(?:is|:|=)?\s*|job\s*#?\s*(?:is|:|=)?\s*|wo\s*#?\s*(?:is|:|=)?\s*|work\s*order\s*#?\s*(?:is|:|=)?\s*)\s*([a-zA-Z0-9\-_]+)/i,
@@ -473,28 +1210,41 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
     detectedProject = explicitProjectMatch[1];
   } else {
     const digitMatch = combinedText.match(/\b(\d{4,6})\b/);
-    if (digitMatch) {
+    if (digitMatch && !/^202\d$/.test(digitMatch[1])) {
       detectedProject = digitMatch[1];
     } else {
-      const entityMatch = combinedText.match(/(alky\s*reactor|hris\s*flare|saudi\s*aramco|crude\s*line)/i);
+      const entityMatch = combinedText.match(/(alky\s*reactor|hris\s*flare|saudi\s*aramco|crude\s*line|bop-2x)/i);
       if (entityMatch) {
         detectedProject = entityMatch[1];
+      } else if (hierarchy.tier1Emails.length > 0 || hierarchy.tier2SentEmails.length > 0) {
+        const matchedSubjects = [
+          ...hierarchy.tier1Emails.map((e) => e.subject),
+          ...hierarchy.tier2SentEmails.map((e) => e.subject),
+        ].join(" ");
+        const fromHistoryMatch = matchedSubjects.match(/\b(\d{4,6})\b/);
+        if (fromHistoryMatch && !/^202\d$/.test(fromHistoryMatch[1])) {
+          detectedProject = fromHistoryMatch[1];
+        }
       }
     }
   }
 
   // Strict personal keywords (social, non-work)
   const personalKeywords = ["lunch", "dinner", "coffee", "drinks", "weekend", "birthday", "party", "family", "vacation"];
-  const isStrictlyPersonal = personalKeywords.some((w) => lowerMsg.includes(w)) &&
-    !lowerMsg.includes("meeting") && !lowerMsg.includes("project") && !lowerMsg.includes("rfi") && !lowerMsg.includes("drawing") && !lowerMsg.includes("issue");
+  const isStrictlyPersonal =
+    personalKeywords.some((w) => lowerMsg.includes(w)) &&
+    !lowerMsg.includes("meeting") &&
+    !lowerMsg.includes("project") &&
+    !lowerMsg.includes("rfi") &&
+    !lowerMsg.includes("drawing") &&
+    !lowerMsg.includes("issue");
 
-  // 1. Strict Personal Filter
   if (isStrictlyPersonal) {
     return {
       replyText: "i am an AI representative and not authorised to reply personal messsages.",
       category: "personal",
       evidencePillars: {
-        emailsChecked: hierarchy.tier1Emails.length,
+        emailsChecked: hierarchy.tier1Emails.length + hierarchy.tier2SentEmails.length,
         chatsChecked: hierarchy.tier2Teams.length + hierarchy.tier3Zoom.length,
         knowledgeBankChecked: hierarchy.tier5Sources.length + hierarchy.tier7Decisions.length,
         heuristicsChecked: hierarchy.tier4Heuristics.length,
@@ -504,7 +1254,7 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
     };
   }
 
-  // 2. Meeting / Discussion Scheduling Request
+  // Meeting / Discussion Scheduling Request
   const isExplicitMeetingRequest =
     lowerMsg.includes("setup a meeting") ||
     lowerMsg.includes("set up a meeting") ||
@@ -514,7 +1264,8 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
     lowerMsg.includes("meeting for today") ||
     lowerMsg.includes("meeting to discuss") ||
     lowerMsg.includes("schedule it") ||
-    (lowerMsg.includes("schedule") && (lowerMsg.includes("pm") || lowerMsg.includes("am") || lowerMsg.includes("today") || lowerMsg.includes("tomorrow")));
+    (lowerMsg.includes("schedule") &&
+      (lowerMsg.includes("pm") || lowerMsg.includes("am") || lowerMsg.includes("today") || lowerMsg.includes("tomorrow")));
 
   const isFollowUpToMeetingPrompt =
     (combinedText.toLowerCase().includes("coordinate the meeting") ||
@@ -522,12 +1273,15 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
       combinedText.toLowerCase().includes("set up a meeting") ||
       combinedText.toLowerCase().includes("schedule a meeting") ||
       combinedText.toLowerCase().includes("meeting to discuss")) &&
-    (Boolean(detectedProject) || lowerMsg.includes("schedule") || lowerMsg.includes("meeting") || lowerMsg.includes("pm") || lowerMsg.includes("am"));
+    (Boolean(detectedProject) ||
+      lowerMsg.includes("schedule") ||
+      lowerMsg.includes("meeting") ||
+      lowerMsg.includes("pm") ||
+      lowerMsg.includes("am"));
 
   const isMeetingRequest = isExplicitMeetingRequest || isFollowUpToMeetingPrompt;
 
   if (isMeetingRequest) {
-    // Extract any time mention (from current message or thread history)
     const timeMatches =
       messageText.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm|AM|PM)|\btoday\b|\btomorrow\b)/gi) ||
       combinedText.match(/(\d{1,2}(?::\d{2})?\s*(?:am|pm|AM|PM)|\btoday\b|\btomorrow\b)/gi);
@@ -539,7 +1293,7 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
         replyText,
         category: "project_clarification_needed",
         evidencePillars: {
-          emailsChecked: hierarchy.tier1Emails.length,
+          emailsChecked: hierarchy.tier1Emails.length + hierarchy.tier2SentEmails.length,
           chatsChecked: hierarchy.tier2Teams.length + hierarchy.tier3Zoom.length,
           knowledgeBankChecked: hierarchy.tier5Sources.length + hierarchy.tier7Decisions.length,
           heuristicsChecked: hierarchy.tier4Heuristics.length,
@@ -548,21 +1302,15 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
         matchedContextSummary: `Meeting scheduling requested for ${timeMentioned}. Prompting user for Project ID.`,
       };
     } else {
-      // Extract attendee email addresses
       const emailMatches =
         messageText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ||
         combinedText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ||
         [];
 
       const attendeeList = Array.from(
-        new Set([
-          ...emailMatches,
-          ...(senderEmail ? [senderEmail] : []),
-          "deepak.paranjape@kentplc.com",
-        ]),
+        new Set([...emailMatches, ...(senderEmail ? [senderEmail] : []), "deepak.paranjape@kentplc.com"]),
       );
 
-      // Dispatch directly to Microsoft Graph Calendar / Mail with .ics invite
       const calendarResult = await dispatchCalendarMeetingInvite({
         projectNumber: detectedProject,
         timeText: timeMentioned,
@@ -571,25 +1319,28 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
         workspaceId,
       });
 
-      // Also persist Action Item in Knowledge Base
       try {
-        await db.insert(atlasActionsTable).values({
-          workspaceId,
-          meetingId: (await db.select({ id: atlasMeetingsTable.id }).from(atlasMeetingsTable).limit(1))[0]?.id || `teams_mtg_${detectedProject}`,
-          title: `Project ${detectedProject}: Teams Meeting Scheduled for ${timeMentioned}`,
-          owner: senderName,
-          status: "open",
-        }).catch(() => {});
+        await db
+          .insert(atlasActionsTable)
+          .values({
+            workspaceId,
+            meetingId:
+              (await db.select({ id: atlasMeetingsTable.id }).from(atlasMeetingsTable).limit(1))[0]?.id ||
+              `teams_mtg_${detectedProject}`,
+            title: `Project ${detectedProject}: Teams Meeting Scheduled for ${timeMentioned}`,
+            owner: senderName,
+            status: "open",
+          })
+          .catch(() => {});
       } catch (err: any) {
         logger.warn({ err: err?.message }, "Failed to persist meeting action item");
       }
 
       const attendeeText = attendeeList.length > 0 ? attendeeList.join(", ") : "Project Engineering Team";
-
       const replyText = `${twinSignature}: Meeting confirmed and scheduled for ${timeMentioned} regarding Project ${detectedProject}.
 
 Topic: Technical Review & Construction Drawing / RFI Closures
-Participants: ${twinSignature.replace(/'s AI Representative.*$/i, '')}, ${attendeeText}
+Participants: ${twinSignature.replace(/'s AI Representative.*$/i, "")}, ${attendeeText}
 Platform: Microsoft Teams
 Meeting Link: ${calendarResult.meetingLink}
 
@@ -600,7 +1351,7 @@ Calendar Status: The calendar invitation has been generated and dispatched direc
         category: "meeting_scheduling",
         projectIdentified: detectedProject,
         evidencePillars: {
-          emailsChecked: hierarchy.tier1Emails.length,
+          emailsChecked: hierarchy.tier1Emails.length + hierarchy.tier2SentEmails.length,
           chatsChecked: hierarchy.tier2Teams.length + hierarchy.tier3Zoom.length,
           knowledgeBankChecked: hierarchy.tier5Sources.length + hierarchy.tier7Decisions.length,
           heuristicsChecked: hierarchy.tier4Heuristics.length,
@@ -611,8 +1362,10 @@ Calendar Status: The calendar invitation has been generated and dispatched direc
     }
   }
 
-  // 3. Project Status / Deliverable Inquiry missing Project Number
-  const isProjectStatusInquiry = (
+  // Only prompt for Project ID if NO 9-layer context matched AND no project number was detected
+  const totalRelevantMatches = hierarchy.totalContentMatches ?? 0;
+
+  const isProjectStatusInquiry =
     lowerMsg.includes("drawing") ||
     lowerMsg.includes("drawings") ||
     lowerMsg.includes("rfi") ||
@@ -624,44 +1377,29 @@ Calendar Status: The calendar invitation has been generated and dispatched direc
     lowerMsg.includes("package") ||
     lowerMsg.includes("submittal") ||
     lowerMsg.includes("punch") ||
-    lowerMsg.includes("last month")
-  );
+    lowerMsg.includes("last month");
 
-  if (isProjectStatusInquiry && !detectedProject) {
-    let replyText = "";
-    if (lowerMsg.includes("rfi") || lowerMsg.includes("construction") || lowerMsg.includes("closure") || lowerMsg.includes("drawing")) {
-      replyText = `${twinSignature}: I noted your update regarding the construction closures, drawings, and open RFIs. Could you please specify the Project Number or Work Order ID (e.g. Project ID) so I can verify the latest drawing revisions, RFI tracking logs, and email correspondences across our project records?`;
-    } else {
-      replyText = `${twinSignature}: To verify the latest status across our email database, drawing logs, and open deliverables, could you please provide the Project Number or Work Order reference?`;
-    }
+  if (isProjectStatusInquiry && !detectedProject && totalRelevantMatches === 0) {
+    const replyText =
+      lowerMsg.includes("rfi") || lowerMsg.includes("construction") || lowerMsg.includes("closure") || lowerMsg.includes("drawing")
+        ? `${twinSignature}: I noted your update regarding the construction closures, drawings, and open RFIs. Could you please specify the Project Number or Work Order ID so I can verify the latest drawing revisions, RFI tracking logs, and email correspondences across our project records?`
+        : `${twinSignature}: To verify the latest status across our email database, drawing logs, and open deliverables, could you please provide the Project Number or Work Order reference?`;
 
     return {
       replyText,
       category: "project_clarification_needed",
       evidencePillars: {
-        emailsChecked: hierarchy.tier1Emails.length,
+        emailsChecked: hierarchy.tier1Emails.length + hierarchy.tier2SentEmails.length,
         chatsChecked: hierarchy.tier2Teams.length + hierarchy.tier3Zoom.length,
         knowledgeBankChecked: hierarchy.tier5Sources.length + hierarchy.tier7Decisions.length,
         heuristicsChecked: hierarchy.tier4Heuristics.length,
       },
       hierarchyEvidence: hierarchy,
-      matchedContextSummary: "Project deliverable query detected without specified Project Number. Prompting user for Project ID.",
+      matchedContextSummary: "Project deliverable query detected without specified Project Number or matched 9-layer records.",
     };
   }
 
-  // 4. Technical / Project Query with Strict 8-Tier Hierarchy Grounding
-  const totalRelevantMatches =
-    hierarchy.tier1Emails.length +
-    hierarchy.tier2Teams.length +
-    hierarchy.tier3Zoom.length +
-    hierarchy.tier4Heuristics.length +
-    hierarchy.tier5Sources.length +
-    hierarchy.tier6Meetings.length +
-    hierarchy.tier7Decisions.length +
-    hierarchy.tier8DelegationRules.length;
-
   const isLLMFallback = totalRelevantMatches === 0;
-
   const llm = getLLMConfig();
   let replyText = "";
 
@@ -673,8 +1411,8 @@ Calendar Status: The calendar invitation has been generated and dispatched direc
 The owner (${ownerName}) is a Senior Oil & Gas Piping Engineering Subject Matter Expert (SME) at Kent PLC.
 
 ZERO-CONTEXT LLM API FALLBACK PROTOCOL:
-No direct matching records or heuristics were found across the 8-tier hierarchy (Emails, Teams, Zoom, Heuristics, Sources, Meetings, Decisions, Delegation Rules).
-As instructed, use first-principles engineering reasoning and professional ASME B31.3 / API 570 practices to generate an authoritative draft reply.
+No direct matching records or heuristics were found across the 9-layer hierarchy (Received Emails, Sent Items, Teams, Zoom, Heuristics, Sources, Meetings, Decisions, Delegation Rules).
+Use first-principles engineering reasoning and professional ASME B31.3 / API 570 practices to generate an authoritative draft reply.
 
 MANDATORY FORMAT:
 Start your response exactly with:
@@ -686,29 +1424,31 @@ The owner (${ownerName}) is a 35-year Senior Oil & Gas Piping Engineering Subjec
 
 ${format8TierHierarchyPrompt(hierarchy)}
 
-DETECTED PROJECT: ${detectedProject || "None identified"}
+DETECTED PROJECT: ${detectedProject || "Inferred from matched 9-layer records"}
 
-MANDATORY HIERARCHICAL REASONING INSTRUCTIONS:
-1. You MUST follow the 8-tier hierarchy above in strict order of priority (1 down to 8) to synthesize your draft reply:
-   - 1) Outlook Email: Look first for prior email exchanges, transmittals, or correspondence with ${senderName} or on this topic.
-   - 2) Microsoft Teams: Look second for prior Teams chats, channel messages, or DM threads.
-   - 3) Zoom: Look third for Zoom meeting chats or transcripts where this topic was discussed.
-   - 4) Knowledge & Heuristics: Ground your technical piping judgment strictly in Deepak's 16 golden piping engineering heuristics (e.g. wall thickness, minimum straight run, dead legs, severe cyclic conditions, flange ratings).
-   - 5) Sources: Cross-reference project documents (Project 5884 Alky Reactor, Project 5533, ASME B31.3 / B16.5 standards).
-   - 6) Meetings Data: Refer to scheduled/past meetings, dates, or participants if relevant.
-   - 7) Decisions: Adhere to previously approved technical decisions and sign-offs.
-   - 8) Delegation Rules: Respect discipline scope boundaries, risk levels, and human approval limits.
-2. Ground your reply directly in the verified context found across these 8 tiers.
-3. If project status, construction closures, or drawings are discussed and a project was identified, address the exact status, RFIs, and next steps.
-4. If this is a meeting coordination request, confirm the meeting and reference the project context.
-5. If this is a technical piping code question (e.g. ASME B31.3, API 570, hydrotest, wall thickness), provide an authoritative SME engineering answer citing the code clauses and safety checks.
-6. Prepend your reply with "${twinSignature}: ".
-7. If the message is strictly personal/social (lunch, dinner, weekend, non-work social chit-chat), reply EXACTLY with:
+MANDATORY 9-LAYER CROSS-TIMELINE REASONING INSTRUCTIONS:
+1. READ ALL 9 LAYERS COMPLETELY IRRESPECTIVE OF DATE & TIME:
+   - Examine every matched record across all 9 layers (whether dated BEFORE, ON, or AFTER the incoming message):
+     * Layer 1) Outlook Received Emails & Colleague Thread Replies
+     * Layer 2) Outlook Sent Items (${ownerName}'s outgoing replies, commitments & voice)
+     * Layer 3) Microsoft Teams Chats & DMs
+     * Layer 4) Zoom Meeting Chats & Live Call Transcripts
+     * Layer 5) Knowledge & Golden Piping Engineering Heuristics
+     * Layer 6) Sources & Project Specifications / Documents
+     * Layer 7) Meetings Data, Briefing Notes & Action Items
+     * Layer 8) Formal Engineering Decisions Log
+     * Layer 9) Delegation Rules & Governance Boundaries
+2. COLLEAGUE & SUBSEQUENT THREAD REPLIES (CRITICAL):
+   - Check Layer 1, Layer 2, Layer 3, and Layer 4 for any replies or updates that occurred AFTER or around this message (especially items marked ⚡ [SUBSEQUENT REPLY / COLLEAGUE UPDATE]).
+   - If a colleague or ${ownerName} has ALREADY replied or provided partial/complete information on this topic, DO NOT ignore or contradict it! Explicitly incorporate, confirm, and build upon what was already answered on the thread, add any senior SME technical oversight needed, and address any remaining open items.
+3. Ground your reply directly in all verified facts, tags, specifications, decisions, meetings, and heuristics matched across the 9 layers.
+4. Prepend your reply with "${twinSignature}: ".
+5. If the message is strictly personal/social (lunch, dinner, weekend, non-work social chit-chat), reply EXACTLY with:
 "i am an AI representative and not authorised to reply personal messsages."`;
 
       const res = await llm.client.chat.completions.create({
         model: llm.model,
-        max_tokens: 1024,
+        max_tokens: 1200,
         messages: [
           {
             role: "system",
@@ -728,7 +1468,10 @@ MANDATORY HIERARCHICAL REASONING INSTRUCTIONS:
   }
 
   if (!replyText) {
-    if (hierarchy.tier4Heuristics.length > 0) {
+    if (hierarchy.tier1Emails.length > 0 && hierarchy.tier1Emails[0].isSameThread) {
+      const latestThread = hierarchy.tier1Emails[hierarchy.tier1Emails.length - 1];
+      replyText = `${twinSignature}: Following up on the thread "${latestThread.subject}" (including update from ${latestThread.sender}): ${latestThread.body.slice(0, 260)}...`;
+    } else if (hierarchy.tier4Heuristics.length > 0) {
       const topRule = hierarchy.tier4Heuristics[0];
       replyText = `${twinSignature}: Based on established engineering heuristics for ${topRule.topic}: ${topRule.heuristic}`;
     } else if (hierarchy.tier5Sources.length > 0) {
@@ -740,11 +1483,10 @@ MANDATORY HIERARCHICAL REASONING INSTRUCTIONS:
     } else if (isLLMFallback) {
       replyText = `${twinSignature}: [Draft generated via LLM First-Principles Reasoning - No direct internal mailbox or project records found] Based on general ASME B31.3 piping engineering principles, further design review is recommended.`;
     } else {
-      replyText = `${twinSignature}: I have received your message and cross-checked our project records and engineering knowledge base. I will follow up with the owner to confirm the latest update.`;
+      replyText = `${twinSignature}: I have received your message and cross-checked all 9 layers of our project records and engineering knowledge base. I will follow up with the owner to confirm the latest update.`;
     }
   }
 
-  // Double check: if an LLM-generated reply confirmed meeting scheduling, ensure the calendar invite was actually dispatched
   if (
     detectedProject &&
     (replyText.toLowerCase().includes("calendar invite") ||
@@ -761,11 +1503,7 @@ MANDATORY HIERARCHICAL REASONING INSTRUCTIONS:
       combinedText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) ||
       [];
     const attendeeList = Array.from(
-      new Set([
-        ...emailMatches,
-        ...(senderEmail ? [senderEmail] : []),
-        "deepak.paranjape@kentplc.com",
-      ]),
+      new Set([...emailMatches, ...(senderEmail ? [senderEmail] : []), "deepak.paranjape@kentplc.com"]),
     );
 
     await dispatchCalendarMeetingInvite({
@@ -779,20 +1517,22 @@ MANDATORY HIERARCHICAL REASONING INSTRUCTIONS:
     });
   }
 
+  const matchedContextSummary = isLLMFallback
+    ? "No direct 9-layer hierarchy records found. Triggered LLM API First-Principles Fallback."
+    : `9-Layer Hierarchy Verified (All Dates): Layer1-Inbox(${hierarchy.tier1Emails.length}), Layer2-Sent(${hierarchy.tier2SentEmails.length}), Layer3-Teams(${hierarchy.tier2Teams.length}), Layer4-Zoom(${hierarchy.tier3Zoom.length}), Layer5-Heuristics(${hierarchy.matchedHeuristicsCount ?? hierarchy.tier4Heuristics.length}), Layer6-Sources(${hierarchy.tier5Sources.length}), Layer7-Meetings(${hierarchy.tier6Meetings.length}), Layer8-Decisions(${hierarchy.tier7Decisions.length}), Layer9-Delegation(${hierarchy.tier8DelegationRules.length})`;
+
   return {
     replyText,
     category: detectedProject ? "project_status" : "technical_engineering",
     projectIdentified: detectedProject,
     isLLMFallback,
     evidencePillars: {
-      emailsChecked: hierarchy.tier1Emails.length,
+      emailsChecked: hierarchy.tier1Emails.length + hierarchy.tier2SentEmails.length,
       chatsChecked: hierarchy.tier2Teams.length + hierarchy.tier3Zoom.length,
       knowledgeBankChecked: hierarchy.tier5Sources.length + hierarchy.tier7Decisions.length,
       heuristicsChecked: hierarchy.tier4Heuristics.length,
     },
     hierarchyEvidence: hierarchy,
-    matchedContextSummary: isLLMFallback
-      ? "No direct 8-tier hierarchy records found. Triggered LLM API First-Principles Fallback."
-      : `Hierarchy Matched: Emails(${hierarchy.tier1Emails.length}), Teams(${hierarchy.tier2Teams.length}), Zoom(${hierarchy.tier3Zoom.length}), Heuristics(${hierarchy.tier4Heuristics.length}), Sources(${hierarchy.tier5Sources.length}), Meetings(${hierarchy.tier6Meetings.length}), Decisions(${hierarchy.tier7Decisions.length}), Delegation(${hierarchy.tier8DelegationRules.length})`,
+    matchedContextSummary,
   };
 }

@@ -1,9 +1,8 @@
-import { and, eq, or } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import {
   atlasActivityTable,
-  atlasDelegationRulesTable,
   atlasEmailDraftsTable,
-  atlasKnowledgeUnitsTable,
+  atlasSentEmailsTable,
   atlasTwinPreferencesTable,
   db,
 } from "@workspace/db";
@@ -15,6 +14,11 @@ interface DraftGenerationResult {
   reasoning: string;
   confidence: number;
   isLLMFallback?: boolean;
+}
+
+export interface GenerateDraftOptions {
+  excludeDraftId?: string;
+  referenceDate?: Date | string | null;
 }
 
 function extractFirstName(sender: string): string {
@@ -29,6 +33,7 @@ export async function generateDraftReply(
   subject: string,
   incomingBody: string,
   styleExamples: string[] = [],
+  options?: GenerateDraftOptions,
 ): Promise<DraftGenerationResult> {
   // Load active twin preferences / signature for this workspace
   let twinSignature = "Deepak's AI Representative";
@@ -43,66 +48,58 @@ export async function generateDraftReply(
     }
   } catch (_) {}
 
-  // Query all tacit knowledge units & heuristics for workspace AND Pillar 4 (Global Common Core)
-  const knowledgeUnits = await db
-    .select()
-    .from(atlasKnowledgeUnitsTable)
-    .where(or(eq(atlasKnowledgeUnitsTable.workspaceId, workspaceId), eq(atlasKnowledgeUnitsTable.isGlobal, true)));
-
-  const combined = (subject + " " + incomingBody).toLowerCase();
-  const stopWords = new Set([
-    "what", "when", "where", "which", "who", "whom", "this", "that", "these", "those",
-    "from", "with", "into", "during", "before", "after", "above", "below", "between",
-    "have", "has", "had", "does", "done", "will", "would", "shall", "should", "could",
-    "more", "most", "than", "other", "some", "only", "also", "very", "just", "about",
-    "goes", "come", "comes", "must", "part", "both", "whole", "includes", "issue",
-    "different", "matter", "happens", "something", "special", "basis", "account",
-    "piping", "engineering", "standard", "standards", "code", "codes", "industry",
-    "general", "practice", "review", "system", "systems", "design", "line", "lines",
-    "service", "kent", "spec", "specification",
-  ]);
-
-  const queryTokens = new Set(combined.split(/[^a-z0-9]+/));
-  const matchingHeuristics = knowledgeUnits.filter((ku) => {
-    const topicWords = Array.from(
-      new Set(
-        (ku.topic || "")
-          .toLowerCase()
-          .split(/[^a-z0-9]+/)
-          .filter((w) => w.length >= 4 && !stopWords.has(w)),
-      ),
-    );
-    const hits = topicWords.filter((w) => queryTokens.has(w));
-    return hits.length >= 2;
+  // Gather complete 9-layer hierarchy context across ALL dates and times (including colleague replies & subsequent thread updates!)
+  const hierarchy = await gather8TierHierarchyContext(workspaceId, incomingBody, sender, undefined, {
+    subject,
+    excludeDraftId: options?.excludeDraftId,
+    referenceDate: options?.referenceDate ?? null,
   });
 
-  const isLLMFallback = matchingHeuristics.length === 0 &&
-    !combined.includes("5884") &&
-    !combined.includes("alky") &&
-    !combined.includes("flare") &&
-    !combined.includes("aramco") &&
-    !combined.includes("roster");
+  // If no style examples were supplied by desktop COM, automatically use Sent Items from Layer 2 / DB so voice is preserved everywhere (including cloud)
+  let effectiveStyleExamples = styleExamples.filter((s) => s && s.trim().length > 30);
+  if (effectiveStyleExamples.length === 0) {
+    if (hierarchy.tier2SentEmails.length > 0) {
+      effectiveStyleExamples = hierarchy.tier2SentEmails
+        .map((s) => s.body)
+        .filter((b) => b.length > 40)
+        .slice(0, 4)
+        .map((b) => b.slice(0, 600));
+    } else {
+      try {
+        const recentSent = await db
+          .select({ sentBody: atlasSentEmailsTable.sentBody })
+          .from(atlasSentEmailsTable)
+          .where(eq(atlasSentEmailsTable.workspaceId, workspaceId))
+          .orderBy(desc(atlasSentEmailsTable.sentAt))
+          .limit(4);
+        effectiveStyleExamples = recentSent
+          .map((s) => s.sentBody)
+          .filter((b) => b && b.length > 40)
+          .map((b) => b.slice(0, 600));
+      } catch (_) {}
+    }
+  }
 
-  const heuristicsSummary = (matchingHeuristics.length > 0 ? matchingHeuristics : knowledgeUnits.slice(0, 15))
-    .map((ku) => `[Domain: ${ku.domain}] Topic: ${ku.topic} -> Rule: ${ku.heuristic || ku.reasoning || "Standard Practice"}`)
-    .join("\n");
+  // Only treat as zero-context fallback when NONE of the 8 content layers matched any record
+  const totalContentMatches = hierarchy.totalContentMatches ?? 0;
+  const isLLMFallback = totalContentMatches === 0;
 
   let twinDraftResponse = "";
   let reasoning = "";
-  let confidence = 0.85;
+  let confidence = 0.88;
 
   const llm = getLLMConfig();
   const firstName = extractFirstName(sender);
   const ownerName = twinSignature.replace(/'s AI Representative.*$/i, "").trim() || "Deepak Paranjape";
-
-  // Gather complete 8-tier hierarchy context
-  const hierarchy = await gather8TierHierarchyContext(workspaceId, `${subject} ${incomingBody}`, sender);
+  const targetEmailTimestamp = options?.referenceDate
+    ? new Date(options.referenceDate).toISOString().replace("T", " ").slice(0, 16) + " UTC"
+    : "Unspecified";
 
   if (llm.isConfigured && llm.client) {
     try {
       const fallbackNotice = isLLMFallback
         ? `\nZERO-CONTEXT LLM API FALLBACK NOTICE:
-No direct matching records or heuristics were found across internal mailbox and project records.
+No direct matching records or heuristics were found across any of the 9 workspace layers.
 Use first-principles engineering reasoning and professional oil & gas piping SME practices (ASME B31.3 / API 570) to formulate the response.
 Prepend the draft response body with:
 ${twinSignature}: [Draft generated via LLM First-Principles Reasoning - No direct internal mailbox or project records found]\n`
@@ -110,7 +107,7 @@ ${twinSignature}: [Draft generated via LLM First-Principles Reasoning - No direc
 
       const res = await llm.client.chat.completions.create({
         model: llm.model,
-        max_tokens: 2048,
+        max_tokens: 2400,
         response_format: { type: "json_object" },
         messages: [
           {
@@ -120,58 +117,55 @@ ${fallbackNotice}
 
 ${format8TierHierarchyPrompt(hierarchy)}
 
-Your mission is to read incoming corporate emails carefully and draft HIGHLY CONTEXTUAL, LOGICAL, and RELEVANT responses that strictly address the specific subject matter, project details, and purpose of the email.
+Your mission is to read the target corporate email AND ALL RELATED DATA ACROSS ALL 9 LAYERS (irrespective of date and time—past, concurrent, AND subsequent replies/updates!) to draft a THOROUGHLY INFORMED, CONTEXTUALLY ACCURATE, and COHESIVE response.
 
-MANDATORY HIERARCHICAL REASONING INSTRUCTIONS:
-Follow this 8-tier hierarchy in strict priority order (1 down to 8) to contextualize and ground your draft email response:
-1) Outlook Email: Look first at prior email exchanges, threads, transmittals, and client correspondence with ${sender}.
-2) Microsoft Teams: Look second for related Teams chats and DM threads.
-3) Zoom: Look third for Zoom meeting chats or transcripts where this was discussed.
-4) Knowledge & Heuristics: Ground your technical piping judgment strictly in Deepak's 16 golden piping engineering heuristics.
-5) Sources: Cross-reference project documents (Project 5884 Alky Reactor, Project 5533, ASME B31.3 / B16.5 standards).
-6) Meetings Data: Refer to scheduled/past meetings, dates, or participants if relevant.
-7) Decisions: Adhere to previously approved technical decisions and sign-offs.
-8) Delegation Rules: Respect discipline scope boundaries, risk levels, and human approval limits.
+MANDATORY 9-LAYER CROSS-TIMELINE VERIFICATION & SYNTHESIS INSTRUCTIONS:
+Check and synthesize all 9 layers in strict precedence order across the entire timeline (irrespective of date & time):
+1) LAYER 1 — Outlook Received Emails & Colleague Thread Replies:
+   - Inspect ALL emails in the same thread or on the same topic/subject, whether received BEFORE, ON, or AFTER the target email's date (${targetEmailTimestamp}).
+   - CRITICAL COLLEAGUE REPLY CHECK: Pay special attention to emails marked ⚡ [SAME THREAD — SUBSEQUENT REPLY / COLLEAGUE UPDATE SENT AFTER TARGET EMAIL] or [RELATED TOPIC — SUBSEQUENT EMAIL].
+   - If a colleague or project team member has ALREADY replied to this email (for example, an email arrived earlier and a colleague replied yesterday or today with data, clarifications, drawings, or confirmation), you MUST read and incorporate their reply!
+   - Do NOT write a blind reply that ignores what your colleague already answered! Instead:
+     * Explicitly acknowledge / align with your colleague's response where appropriate (e.g., "Further to [Colleague Name]'s reply..." or "Building on the details shared by [Colleague Name]...").
+     * Confirm technical concurrence, add senior Piping SME engineering review/qualifiers or missing details from the other layers, and address any open questions or sign-off still needed from ${ownerName}.
+2) LAYER 2 — Outlook Sent Items:
+   - Check ${ownerName}'s own sent emails on this subject/topic (both prior AND subsequent sent replies). Ensure 100% consistency with any commitments, clarifications, or positions ${ownerName} has already communicated, and match ${ownerName}'s authentic tone.
+3) LAYER 3 — Microsoft Teams Chats & DMs:
+   - Incorporate any relevant context, clarifications, or agreements from Teams messages on this topic across any date/time.
+4) LAYER 4 — Zoom Meeting Chats & Live Call Transcripts:
+   - Incorporate any relevant Zoom discussion points or live meeting Q&A transcripts on this topic.
+5) LAYER 5 — Knowledge & Golden Engineering Heuristics:
+   - Ground technical piping assessments strictly in ${ownerName}'s matched golden piping heuristics (ASME B31.3, B16.5, API 570, NACE MR0175, stress/nozzle loads, isolation, constructability). Never force unrelated heuristics onto non-technical emails.
+6) LAYER 6 — Sources & Project Specifications / Documents:
+   - Cross-reference matched project documents, specifications, tag lists, and engineering notes regardless of document date.
+7) LAYER 7 — Meetings Data, Briefing Notes & Action Items:
+   - Reference relevant scheduled/past meetings, recorded meeting notes, contributions, and open/completed action items.
+8) LAYER 8 — Formal Engineering Decisions Log:
+   - Adhere strictly to approved engineering decisions, recommendations, and trade-offs recorded for this topic/project.
+9) LAYER 9 — Delegation Rules & Governance Boundaries:
+   - Respect discipline scope boundaries, risk levels, and human approval governance.
 
 RULES FOR DRAFTING:
-1. READ & UNDERSTAND THE INCOMING EMAIL CONTEXT:
-   - Identify the sender and address them naturally by first name (e.g. "Dear ${firstName}," or "Hi ${firstName},").
-   - Pinpoint the exact project name/number (e.g. "5884 Alky Reactor", "HRIS Flare S4290", "Saudi Aramco PMC LTA", etc.).
-   - Identify the exact request, question, deliverable, or announcement.
-2. TAILOR THE CONTENT BY CATEGORY:
-   - TECHNICAL & INTERFACE (e.g. reactor platform leg forces, tag files, flange ratings, stress analysis, 30% model review):
-     * Provide a precise, senior engineering assessment grounded in the 16 golden piping heuristics.
-     * Confirm whether you are reviewing the load cases/calculations against piping stress models and nozzle allowable limits.
-     * Apply relevant ASME B31.3 / API 570 / NACE standards where appropriate.
-   - ADMINISTRATIVE / COMPLIANCE / HR (e.g. Saudi Aramco roster documentation, CV updates, form submissions):
-     * Confirm receipt and acknowledge the deadline (e.g. Oct 16).
-     * Reference any specific contacts mentioned (e.g. SPOC Milind Satpute).
-     * State that the requested documentation/forms are in progress and will be submitted as required.
-   - SOFTWARE / IT / LICENSING (e.g. AutoCAD license request for a project):
-     * Acknowledge the project license requirements and confirm coordination/approval for the project team.
-   - CELEBRATIONS / MILESTONES (e.g. successful start-up of a project/flare):
-     * Offer warm, professional congratulations to the project team on the successful commissioning.
-3. NEVER FORCE UNRELATED HEURISTICS:
-   - Do NOT quote random piping rules unless the email is actually a technical question about that specific piping problem!
-4. TONE & SIGN-OFF:
-   - Professional, senior, calm, pragmatic, and courteous.
-   - Sign off naturally:
-     Best regards,
-     ${ownerName}
-     Senior Piping Engineering Specialist | Kent
+1. Address the sender naturally (e.g. "Dear ${firstName}," or "Hi ${firstName},") while staying mindful of the full thread audience if colleagues have participated.
+2. Integrate ALL relevant facts discovered across the 9 layers (project/job numbers, line/valve/equipment tags, colleague replies, prior sent emails, Teams/Zoom updates, specs, meetings, decisions, and SME rules) into a clear, logical, executive-grade response.
+3. Keep the tone professional, senior, calm, pragmatic, and courteous, signing off naturally:
+   Best regards,
+   ${ownerName}
+   Senior Piping Engineering Specialist | Kent
 
-${styleExamples.length ? `${ownerName}'s actual tone examples:\n${styleExamples.map((s, i) => `--- Example ${i + 1} ---\n${s}`).join("\n")}\n` : ""}
+${effectiveStyleExamples.length ? `${ownerName}'s actual writing style examples from Sent Items:\n${effectiveStyleExamples.map((s, i) => `--- Style Example ${i + 1} ---\n${s}`).join("\n")}\n` : ""}
 
 Respond with valid JSON:
 {
-  "draftResponse": "Complete, polished response email ready to send",
-  "reasoning": "Clear explanation of how you analyzed the email context using the 8-tier hierarchy and why this specific response was drafted",
+  "draftResponse": "Complete, polished, well-informed response email ready for executive review",
+  "reasoning": "Detailed 9-layer verification summary explicitly citing all matched emails/colleague replies (with dates & senders), Sent Items, Teams/Zoom chats, Heuristics, Sources, Meetings, and Decisions synthesized into this reply",
   "confidence": 0.95
 }`,
           },
           {
             role: "user",
-            content: `From: ${sender}
+            content: `Target Email Received At: ${targetEmailTimestamp}
+From: ${sender}
 Subject: ${subject}
 Message Body:
 ${incomingBody}`,
@@ -184,42 +178,42 @@ ${incomingBody}`,
         const parsed = JSON.parse(raw);
         twinDraftResponse = parsed.draftResponse || "";
         reasoning = parsed.reasoning || "";
-        confidence = typeof parsed.confidence === "number" ? parsed.confidence : 0.90;
+        confidence = typeof parsed.confidence === "number" ? parsed.confidence : 0.92;
       }
     } catch (err: any) {
       console.warn("AI Email draft generation error:", err?.message || err);
     }
   }
 
-  // Contextual fallback if AI is unreachable
+  // Contextual fallback if LLM API is temporarily unreachable
   if (!twinDraftResponse) {
+    const subsequentThreadReplies = hierarchy.tier1Emails.filter(
+      (e) => e.isSameThread && e.temporalRelation === "subsequent_reply",
+    );
+    const allThreadNotes =
+      subsequentThreadReplies.length > 0
+        ? `\n\nFurther to the follow-up reply on this thread from ${subsequentThreadReplies[subsequentThreadReplies.length - 1].sender}, I have cross-checked the details against our project records and concur with proceeding accordingly.`
+        : "";
+
     const lowerSub = subject.toLowerCase();
     const lowerBody = incomingBody.toLowerCase();
 
     if (lowerSub.includes("license") || lowerBody.includes("autocad")) {
-      twinDraftResponse = `Dear ${firstName},\n\nThank you for your email regarding the AutoCAD license request for the project.\n\nI have noted the license requirements and will coordinate with our CAD/IT support lead to ensure the necessary license allocation is processed for the team.\n\nBest regards,\nDeepak Paranjape\nSenior Piping Engineering Specialist | Kent`;
-      reasoning = "Contextual fallback: Identified software/AutoCAD license allocation request.";
+      twinDraftResponse = `Dear ${firstName},\n\nThank you for your email regarding the AutoCAD license request for the project.${allThreadNotes}\n\nI have noted the license requirements and will coordinate with our CAD/IT support lead to ensure the necessary license allocation is processed for the team.\n\nBest regards,\n${ownerName}\nSenior Piping Engineering Specialist | Kent`;
+      reasoning = "Contextual fallback with 9-layer thread check: Identified software/AutoCAD license allocation request.";
       confidence = 0.85;
     } else if (lowerSub.includes("roster") || lowerSub.includes("aramco") || lowerBody.includes("forms")) {
-      twinDraftResponse = `Dear ${firstName},\n\nThank you for the notification regarding the Saudi Aramco PMC LTA roster requirements.\n\nI have received the instructions and will prepare the required documentation and updated CV template. I will coordinate with the designated SPOC (Milind Satpute) to ensure all forms are completed and submitted before the deadline.\n\nBest regards,\nDeepak Paranjape\nSenior Piping Engineering Specialist | Kent`;
-      reasoning = "Contextual fallback: Identified corporate/Aramco roster document submission requirement.";
+      twinDraftResponse = `Dear ${firstName},\n\nThank you for the notification regarding the Saudi Aramco PMC LTA roster requirements.${allThreadNotes}\n\nI have received the instructions and will prepare the required documentation and updated CV template ahead of the deadline.\n\nBest regards,\n${ownerName}\nSenior Piping Engineering Specialist | Kent`;
+      reasoning = "Contextual fallback with 9-layer thread check: Identified corporate/Aramco roster document submission requirement.";
       confidence = 0.85;
     } else if (lowerSub.includes("celebrating") || lowerSub.includes("win") || lowerBody.includes("start-up")) {
-      twinDraftResponse = `Dear ${firstName},\n\nMany congratulations to you and the entire project execution team on the successful start-up and safe commissioning of this milestone.\n\nExcellent work by everyone involved.\n\nBest regards,\nDeepak Paranjape\nSenior Piping Engineering Specialist | Kent`;
+      twinDraftResponse = `Dear ${firstName},\n\nMany congratulations to you and the entire project execution team on the successful start-up and safe commissioning of this milestone.\n\nExcellent work by everyone involved.\n\nBest regards,\n${ownerName}\nSenior Piping Engineering Specialist | Kent`;
       reasoning = "Contextual fallback: Identified project milestone / celebration announcement.";
       confidence = 0.90;
-    } else if (lowerSub.includes("leg forces") || lowerBody.includes("force") || lowerBody.includes("load")) {
-      twinDraftResponse = `Dear ${firstName},\n\nThank you for sharing the platform leg forces and load data for the Alky Reactor package.\n\nI am reviewing the transmitted load summary against our piping stress model and support interfaces to verify compliance with allowable nozzle and structure loads. I will share our technical observations shortly.\n\nBest regards,\nDeepak Paranjape\nSenior Piping Engineering Specialist | Kent`;
-      reasoning = "Contextual fallback: Identified structural load/force interface inquiry for Alky Reactor.";
-      confidence = 0.85;
-    } else if (lowerSub.includes("tag file") || lowerSub.includes("30%mr") || lowerBody.includes("flare")) {
-      twinDraftResponse = `Dear ${firstName},\n\nThank you for sharing the updated flare tag file and 30% model review documentation.\n\nI will review the tagged lines and interface parameters against our piping layout and P&ID criteria and provide comments ahead of the review session.\n\nBest regards,\nDeepak Paranjape\nSenior Piping Engineering Specialist | Kent`;
-      reasoning = "Contextual fallback: Identified 30% Model Review flare tag file deliverable.";
-      confidence = 0.85;
     } else {
-      twinDraftResponse = `Dear ${firstName},\n\nThank you for your email regarding "${subject}".\n\nI have received your inquiry and the project details. I am currently reviewing the technical parameters and will revert to you with our comments shortly.\n\nBest regards,\nDeepak Paranjape\nSenior Piping Engineering Specialist | Kent`;
-      reasoning = "Contextual fallback: Professional project technical acknowledgment.";
-      confidence = 0.75;
+      twinDraftResponse = `Dear ${firstName},\n\nThank you for your email regarding "${subject}".${allThreadNotes}\n\nI have reviewed your inquiry alongside our project communications and technical records, and will share any additional engineering comments shortly.\n\nBest regards,\n${ownerName}\nSenior Piping Engineering Specialist | Kent`;
+      reasoning = `Contextual fallback with 9-layer scan: Checked ${hierarchy.tier1Emails.length} related inbox email(s), ${hierarchy.tier2SentEmails.length} sent item(s), ${hierarchy.tier2Teams.length} Teams message(s), and ${hierarchy.tier4Heuristics.length} heuristic(s).`;
+      confidence = 0.80;
     }
   }
 
@@ -260,8 +254,10 @@ export async function processIncomingEmail(
   incomingBody: string,
   styleExamples: string[] = [],
   generateDraft: boolean = false,
+  receivedAt?: Date | string | null,
 ): Promise<typeof atlasEmailDraftsTable.$inferSelect> {
   const cleanedBody = cleanHtml(incomingBody);
+  const effectiveDate = receivedAt && !Number.isNaN(new Date(receivedAt).getTime()) ? new Date(receivedAt) : new Date();
 
   let twinDraftResponse = "";
   let reasoning: string | null = null;
@@ -276,6 +272,7 @@ export async function processIncomingEmail(
       subject,
       cleanedBody,
       styleExamples,
+      { referenceDate: effectiveDate },
     );
     twinDraftResponse = draftRes.twinDraftResponse;
     reasoning = draftRes.reasoning;
@@ -297,6 +294,7 @@ export async function processIncomingEmail(
       isLLMFallback,
       status: initialStatus,
       authorizedAt: null,
+      createdAt: effectiveDate,
     })
     .returning();
 
@@ -323,12 +321,16 @@ export async function regenerateEmailDraft(
 
   if (!draft) return null;
 
-  const { twinDraftResponse, reasoning, confidence } = await generateDraftReply(
+  const { twinDraftResponse, reasoning, confidence, isLLMFallback } = await generateDraftReply(
     workspaceId,
     draft.sender,
     draft.subject,
     draft.incomingBody,
     styleExamples,
+    {
+      excludeDraftId: draft.id,
+      referenceDate: draft.createdAt,
+    },
   );
 
   const [updated] = await db
@@ -337,6 +339,7 @@ export async function regenerateEmailDraft(
       twinDraftResponse,
       reasoning,
       confidence,
+      isLLMFallback: Boolean(isLLMFallback),
       status: "pending_authorization",
     })
     .where(and(eq(atlasEmailDraftsTable.id, draftId), eq(atlasEmailDraftsTable.workspaceId, workspaceId)))

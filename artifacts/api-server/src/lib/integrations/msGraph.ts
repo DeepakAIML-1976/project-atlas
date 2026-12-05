@@ -191,16 +191,23 @@ export async function fetchLiveOutlookEmails(
       }>;
     };
 
-    // Load existing drafts to deduplicate (avoid re-ingesting the exact same email)
+    // Load existing drafts to deduplicate by subject + sender + body prefix (preserving multiple replies on the same thread!)
     let existingKeys = new Set<string>();
     try {
       const existingDrafts = await db
-        .select({ subject: atlasEmailDraftsTable.subject, sender: atlasEmailDraftsTable.sender })
+        .select({
+          subject: atlasEmailDraftsTable.subject,
+          sender: atlasEmailDraftsTable.sender,
+          incomingBody: atlasEmailDraftsTable.incomingBody,
+        })
         .from(atlasEmailDraftsTable)
         .where(eq(atlasEmailDraftsTable.workspaceId, workspaceId));
 
       existingKeys = new Set(
-        existingDrafts.map((d) => `${(d.subject || "").trim().toLowerCase()}:::${(d.sender || "").trim().toLowerCase()}`),
+        existingDrafts.map(
+          (d) =>
+            `${(d.subject || "").trim().toLowerCase()}:::${(d.sender || "").trim().toLowerCase()}:::${(d.incomingBody || "").trim().slice(0, 180).toLowerCase()}`,
+        ),
       );
     } catch (dbErr: any) {
       logger.warn({ err: dbErr?.message }, "Deduplication query fallback in fetchLiveOutlookEmails");
@@ -214,15 +221,14 @@ export async function fetchLiveOutlookEmails(
         ? `${msg.from.emailAddress.name || ""} <${msg.from.emailAddress.address || ""}>`.trim()
         : "Unknown Sender";
       const subject = msg.subject || "No Subject";
-      const key = `${subject.trim().toLowerCase()}:::${sender.trim().toLowerCase()}`;
-
-      if (existingKeys.has(key)) {
-        // Skip duplicate email already ingested into the database
-        continue;
-      }
-
       const rawBody = msg.body?.content || msg.bodyPreview || "";
       const incomingBody = cleanEmailBody(rawBody, msg.bodyPreview);
+      const key = `${subject.trim().toLowerCase()}:::${sender.trim().toLowerCase()}:::${incomingBody.trim().slice(0, 180).toLowerCase()}`;
+
+      if (existingKeys.has(key)) {
+        // Skip exact duplicate email already ingested into the database
+        continue;
+      }
 
       try {
         const draft = await processIncomingEmail(
@@ -233,6 +239,7 @@ export async function fetchLiveOutlookEmails(
           incomingBody,
           [],
           generateDraft,
+          msg.receivedDateTime,
         );
         ingestedDrafts.push(draft);
         existingKeys.add(key);
