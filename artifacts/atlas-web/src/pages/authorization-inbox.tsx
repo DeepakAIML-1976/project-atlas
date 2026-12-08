@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Check, Edit3, XCircle, ShieldCheck, Sparkles, Mail, Video, AlertTriangle, Scale, ArrowRight, MessageSquareQuote } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
+import { apiFetch } from '@/lib/api-fetch';
 
 interface EmailDraft {
   id: string;
@@ -122,23 +123,19 @@ export function AuthorizationInbox() {
   const inboxQuery = useQuery<AuthorizationInboxData>({
     queryKey: ['/api/atlas/authorization-inbox', activeOwner],
     queryFn: async () => {
-      const res = await fetch('/api/atlas/authorization-inbox', {
+      return apiFetch<AuthorizationInboxData>('/api/atlas/authorization-inbox', {
         headers: { 'X-Owner-Email': activeOwner },
       });
-      if (!res.ok) throw new Error('Failed to fetch authorization inbox');
-      return res.json();
     },
   });
 
   const authorizeMutation = useMutation({
     mutationFn: async (payload: { itemType: string; itemId: string; action: 'authorize' | 'edit_authorize' | 'reject'; editedContent?: string; rejectionReason?: string }) => {
-      const res = await fetch('/api/atlas/authorization-inbox/authorize', {
+      return apiFetch('/api/atlas/authorization-inbox/authorize', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error('Authorization action failed');
-      return res.json();
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/authorization-inbox'] });

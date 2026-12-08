@@ -830,16 +830,11 @@ export function LiveMeetings() {
                   style={{ fontSize: 12, padding: '4px 10px' }}
                   onClick={async () => {
                     try {
-                      const res = await fetch('/api/atlas/integrations/accounts/verify-token', {
+                      const data = await apiFetch('/api/atlas/integrations/accounts/verify-token', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         body: JSON.stringify({ accessToken }),
                       });
-                      const contentType = res.headers.get('content-type') || '';
-                      if (!contentType.includes('application/json')) {
-                        throw new Error(`Server endpoint returned non-JSON (${res.status}). Please refresh or restart server.`);
-                      }
-                      const data = await res.json();
                       setTokenVerification(data);
                     } catch (err: any) {
                       setTokenVerification({ valid: false, error: err.message });

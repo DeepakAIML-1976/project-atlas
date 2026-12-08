@@ -18,8 +18,8 @@ export interface CalendarMeetingItem {
 export function isOutlookProcessRunning(): boolean {
   if (process.platform !== "win32") return false;
   try {
-    const out = execSync('tasklist /FI "IMAGENAME eq OUTLOOK.EXE" /NH', { encoding: "utf8", windowsHide: true });
-    return out.toLowerCase().includes("outlook.exe");
+    const out = execSync("tasklist /FO CSV /NH", { encoding: "utf8", windowsHide: true }).toLowerCase();
+    return out.includes("outlook.exe") || out.includes("olk.exe");
   } catch {
     return false;
   }

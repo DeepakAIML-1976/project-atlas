@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 
-const require = createRequire("C:/Users/dpeng/Documents/Digital-Twin-Suite/lib/db/package.json");
+const require = createRequire(new URL("../lib/db/package.json", import.meta.url));
 const { Pool } = require("pg");
 
 const WORKSPACE_ID = "1a39970a-abf0-48c3-8b89-08b669e80bbe";
@@ -50,15 +50,15 @@ export function checkTasks() {
 
   try {
     const out = execSync("tasklist /FO CSV /NH", { encoding: "utf8", windowsHide: true }).toLowerCase();
-    ol = out.includes("outlook.exe");
-    tm = out.includes("ms-teams.exe") || out.includes("teams.exe");
+    ol = out.includes("outlook.exe") || out.includes("olk.exe");
+    tm = out.includes("ms-teams.exe") || out.includes("teams.exe") || out.includes("msteams.exe");
     zm = out.includes("zoom.exe");
     return { ol, tm, zm };
   } catch (err) {
     // Only fallback if tasklist command failed completely
     try {
-      const psOut = execSync('powershell.exe -NoProfile -Command "Get-Process -Name OUTLOOK, ms-teams, teams, Zoom -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName"', { encoding: "utf8", windowsHide: true }).toLowerCase();
-      if (psOut.includes("outlook")) ol = true;
+      const psOut = execSync('powershell.exe -NoProfile -Command "Get-Process -Name OUTLOOK, olk, ms-teams, teams, Zoom -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName"', { encoding: "utf8", windowsHide: true }).toLowerCase();
+      if (psOut.includes("outlook") || psOut.includes("olk")) ol = true;
       if (psOut.includes("teams")) tm = true;
       if (psOut.includes("zoom")) zm = true;
     } catch {}

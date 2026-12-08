@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import { createRequire } from "module";
 import crypto from "crypto";
 
-const require = createRequire("C:/Users/dpeng/Documents/Digital-Twin-Suite/lib/db/package.json");
+const require = createRequire(new URL("../lib/db/package.json", import.meta.url));
 const pg = require("pg");
 const { Pool } = pg;
 

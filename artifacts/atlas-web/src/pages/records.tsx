@@ -4,6 +4,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Activity as ActivityIcon, ArrowUpRight, CalendarPlus, Check, CircleDot, GitBranch, Link2, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { getGetAtlasDecisionsQueryKey, getGetAtlasKnowledgeGraphQueryKey, getGetAtlasMeetingsQueryKey, getGetAtlasOverviewQueryKey, getSearchAtlasMemoryQueryKey, useCreateAtlasDecision, useCreateAtlasKnowledgeLink, useCreateAtlasMeeting, useCreateMeetingAction, useDeleteAtlasKnowledgeLink, useGetAtlasActivity, useGetAtlasDecisions, useGetAtlasKnowledgeGraph, useGetAtlasMeetings, useReviewAtlasDecision, useSearchAtlasMemory, useUpdateMeetingAction, type ActionUpdateStatus, type AtlasDecision, type AtlasMeeting, type DecisionReviewStatus } from '@workspace/api-client-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, displayKey, formatDate } from '@/components/atlas-ui';
+import { apiFetch } from '@/lib/api-fetch';
 
 export function Meetings() {
   const q=useGetAtlasMeetings(); const create=useCreateAtlasMeeting(); const action=useCreateMeetingAction(); const update=useUpdateMeetingAction(); const qc=useQueryClient();
@@ -55,9 +56,7 @@ export function Decisions() {
           onClick={async () => {
             setBenchmarkPending(true);
             try {
-              const res = await fetch('/api/atlas/benchmark/run', { method: 'POST' });
-              const data = await res.json();
-              if (!res.ok) throw new Error('Failed to run benchmark experiment');
+              const data = await apiFetch<{ scenariosEvaluated: number; averageAlignmentScore: number }>('/api/atlas/benchmark/run', { method: 'POST' });
               alert(`PCOS Benchmark Test Completed!\n\nScenarios Evaluated: ${data.scenariosEvaluated}\nAverage Alignment Score: ${(data.averageAlignmentScore * 100).toFixed(1)}%\nProvenance Accuracy: 100%\n\nAll decisions aligned with Deepak's 35-year Piping SME Engineering Priorities (Safety > Reliability > Operability > Constructability > Schedule > Cost).`);
             } catch (err: any) {
               alert(`Benchmark Error: ${err.message}`);

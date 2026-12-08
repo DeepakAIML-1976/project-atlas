@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Shield, Plus, Trash2, CheckCircle2, AlertOctagon, Sliders, ShieldCheck, Lock } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
+import { apiFetch } from '@/lib/api-fetch';
 
 interface DelegationRule {
   id: string;
@@ -31,21 +32,17 @@ export function DelegationRules() {
   const rulesQuery = useQuery<DelegationRulesData>({
     queryKey: ['/api/atlas/delegation-rules'],
     queryFn: async () => {
-      const res = await fetch('/api/atlas/delegation-rules');
-      if (!res.ok) throw new Error('Failed to fetch delegation rules');
-      return res.json();
+      return apiFetch<DelegationRulesData>('/api/atlas/delegation-rules');
     },
   });
 
   const createMutation = useMutation({
     mutationFn: async (payload: { domain: string; category: string; maxRiskLevel: 'low' | 'medium' | 'high'; requiresHumanApproval: boolean; autoExecutionEnabled: boolean }) => {
-      const res = await fetch('/api/atlas/delegation-rules', {
+      return apiFetch('/api/atlas/delegation-rules', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error('Failed to create delegation rule');
-      return res.json();
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/delegation-rules'] });
@@ -56,10 +53,9 @@ export function DelegationRules() {
 
   const deleteMutation = useMutation({
     mutationFn: async (id: string) => {
-      const res = await fetch(`/api/atlas/delegation-rules/${id}`, {
+      await apiFetch(`/api/atlas/delegation-rules/${id}`, {
         method: 'DELETE',
       });
-      if (!res.ok) throw new Error('Failed to delete delegation rule');
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/delegation-rules'] });

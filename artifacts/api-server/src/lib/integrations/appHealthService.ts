@@ -39,8 +39,8 @@ export function checkLocalDesktopProcesses(): { outlookRunning: boolean; teamsRu
 
   try {
     const out = execSync("tasklist /FO CSV /NH", { encoding: "utf8", windowsHide: true }).toLowerCase();
-    outlookRunning = out.includes("outlook.exe");
-    teamsRunning = out.includes("teams.exe") || out.includes("ms-teams.exe");
+    outlookRunning = out.includes("outlook.exe") || out.includes("olk.exe");
+    teamsRunning = out.includes("teams.exe") || out.includes("ms-teams.exe") || out.includes("msteams.exe");
     zoomRunning = out.includes("zoom.exe");
   } catch (err: any) {
     logger.warn({ err: err?.message }, "Tasklist failed, trying Get-Process fallback");
@@ -48,8 +48,8 @@ export function checkLocalDesktopProcesses(): { outlookRunning: boolean; teamsRu
 
   if (!outlookRunning || !teamsRunning || !zoomRunning) {
     try {
-      const psOut = execSync('powershell.exe -NoProfile -Command "Get-Process -Name OUTLOOK, ms-teams, teams, Zoom -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName"', { encoding: "utf8", windowsHide: true }).toLowerCase();
-      if (psOut.includes("outlook")) outlookRunning = true;
+      const psOut = execSync('powershell.exe -NoProfile -Command "Get-Process -Name OUTLOOK, olk, ms-teams, teams, Zoom -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName"', { encoding: "utf8", windowsHide: true }).toLowerCase();
+      if (psOut.includes("outlook") || psOut.includes("olk")) outlookRunning = true;
       if (psOut.includes("teams")) teamsRunning = true;
       if (psOut.includes("zoom")) zoomRunning = true;
     } catch {}

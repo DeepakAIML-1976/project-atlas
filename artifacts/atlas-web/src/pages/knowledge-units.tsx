@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Brain, Plus, Search, Trash2, Sparkles, BookOpen, ShieldCheck, CheckCircle2, Filter } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
+import { apiFetch } from '@/lib/api-fetch';
 
 interface KnowledgeUnit {
   id: string;
@@ -47,19 +48,15 @@ export function KnowledgeUnits() {
       if (selectedDomain !== 'all') params.append('domain', selectedDomain);
       if (searchQuery.trim()) params.append('query', searchQuery.trim());
 
-      const res = await fetch(`/api/atlas/knowledge-units?${params.toString()}`);
-      if (!res.ok) throw new Error('Failed to fetch knowledge units');
-      return res.json();
+      return apiFetch<KnowledgeUnitsData>(`/api/atlas/knowledge-units?${params.toString()}`);
     },
   });
 
   const seedMutation = useMutation({
     mutationFn: async () => {
-      const res = await fetch('/api/atlas/knowledge-units/seed-top100', {
+      return apiFetch<{ seededCount: number; message: string }>('/api/atlas/knowledge-units/seed-top100', {
         method: 'POST',
       });
-      if (!res.ok) throw new Error('Failed to seed Top 100 Heuristics');
-      return res.json();
     },
     onSuccess: (data: { seededCount: number; message: string }) => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/knowledge-units'] });
@@ -70,13 +67,11 @@ export function KnowledgeUnits() {
 
   const createMutation = useMutation({
     mutationFn: async (payload: { domain: string; topic: string; problem?: string; heuristic?: string; reasoning?: string; lesson?: string }) => {
-      const res = await fetch('/api/atlas/knowledge-units', {
+      return apiFetch('/api/atlas/knowledge-units', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error('Failed to add knowledge unit');
-      return res.json();
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/knowledge-units'] });
@@ -91,10 +86,9 @@ export function KnowledgeUnits() {
 
   const deleteMutation = useMutation({
     mutationFn: async (id: string) => {
-      const res = await fetch(`/api/atlas/knowledge-units/${id}`, {
+      await apiFetch(`/api/atlas/knowledge-units/${id}`, {
         method: 'DELETE',
       });
-      if (!res.ok) throw new Error('Failed to delete knowledge unit');
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/knowledge-units'] });
@@ -133,17 +127,14 @@ export function KnowledgeUnits() {
               className="btn btn-outline"
               onClick={async () => {
                 try {
-                  const res = await fetch('/api/atlas/tacit-capture/question');
-                  if (!res.ok) throw new Error('Failed to fetch Socratic interview question');
-                  const interview = await res.json();
+                  const interview = await apiFetch<{ id: string; interviewerQuestion: string }>('/api/atlas/tacit-capture/question');
                   const smeAnswer = prompt(`Socratic Tacit Capture Question:\n\n"${interview.interviewerQuestion}"\n\nPlease enter your experience/heuristic response:`);
                   if (smeAnswer && smeAnswer.trim()) {
-                    const postRes = await fetch('/api/atlas/tacit-capture/answer', {
+                    await apiFetch('/api/atlas/tacit-capture/answer', {
                       method: 'POST',
                       headers: { 'Content-Type': 'application/json' },
                       body: JSON.stringify({ interviewId: interview.id, smeAnswer: smeAnswer.trim() }),
                     });
-                    if (!postRes.ok) throw new Error('Failed to process Socratic response');
                     alert('Successfully extracted and stored new Tacit SME Knowledge Unit!');
                     queryClient.invalidateQueries({ queryKey: ['/api/atlas/knowledge-units'] });
                   }

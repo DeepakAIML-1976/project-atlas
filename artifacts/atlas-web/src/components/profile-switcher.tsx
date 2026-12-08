@@ -2,7 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { useLocation } from 'wouter';
 import { getActiveOwnerEmail, setActiveOwnerEmail } from '@workspace/api-client-react';
-import { setSessionToken, removeSessionToken } from '@/lib/api-fetch';
+import { apiFetch, setSessionToken, removeSessionToken } from '@/lib/api-fetch';
 import { ChevronDown, Check, UserPlus, LogOut, Lock, Eye, EyeOff, AlertCircle, X, ShieldCheck } from 'lucide-react';
 
 export interface EngineerProfile {
@@ -140,7 +140,7 @@ export function ProfileSwitcher({ variant = 'topbar' }: { variant?: 'topbar' | '
 
   const handleSignOut = async () => {
     try {
-      await fetch('/api/atlas/auth/logout', { method: 'POST' });
+      await apiFetch('/api/atlas/auth/logout', { method: 'POST' });
     } catch (_) {}
     removeSessionToken();
     setActiveOwnerEmail('');

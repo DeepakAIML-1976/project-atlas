@@ -4,7 +4,7 @@ import crypto from "crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-const require = createRequire("C:/Users/dpeng/Documents/Digital-Twin-Suite/lib/db/package.json");
+const require = createRequire(new URL("../lib/db/package.json", import.meta.url));
 const pg = require("pg");
 const { Pool } = pg;
 

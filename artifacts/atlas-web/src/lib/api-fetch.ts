@@ -59,5 +59,14 @@ export async function apiFetch<T = any>(input: RequestInfo | URL, init?: Request
     throw new Error(errJson.error || `HTTP ${res.status}`);
   }
 
-  return res.json();
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await res.text();
+  if (!text) {
+    return undefined as T;
+  }
+
+  return JSON.parse(text) as T;
 }
