@@ -567,11 +567,33 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
               }
             }
           } catch {}
-          await updateMeetingState(meetingId, {
-            alarm_status: "failed",
-            last_alarm_error:
-              "Authenticated Teams Web session needs sign-in/MFA. Run setup_teams_web_login.bat once on your workstation (or switch to Native Teams Desktop App mode).",
+
+          // Wait briefly (8s) for silent corporate SSO redirect; if still on login page and ms-teams.exe is open, automatically hand off to signed-in Native Teams Desktop App so the meeting is NEVER missed!
+          await anyLoginPage.waitForTimeout(8000);
+          const stillOnLogin = context.pages().some((p) => {
+            if (p.isClosed()) return false;
+            const u = p.url().toLowerCase();
+            return u.includes("login.microsoftonline.com") || u.includes("login.live.com");
           });
+          if (stillOnLogin) {
+            console.warn("[TeamsJoiner] Teams Web requires manual MFA/password — falling back automatically to signed-in Native Teams Desktop app!");
+            await context.close().catch(() => {});
+            const fallbackOk = await tryFallbackToNativeTeamsDesktop({
+              meetingUrl,
+              meetingId,
+              ownerEmail,
+              postDisclosure,
+              reason: "Teams Web profile needs one-time sign-in — automatically joined via your signed-in Native Teams Desktop app.",
+            });
+            if (fallbackOk) return;
+
+            await updateMeetingState(meetingId, {
+              alarm_status: "failed",
+              last_alarm_error:
+                "Authenticated Teams Web session needs sign-in/MFA. Run setup_teams_web_login.bat once on your workstation (or keep ms-teams.exe open).",
+            });
+            return;
+          }
         }
         continue;
       }
@@ -584,7 +606,23 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         continue;
       }
 
-      // 5. Look for the pre-join "Join now" button across ALL open tabs and iframes
+      // 5. If Teams Web opened the anonymous light-meetings page ("Sign in" button visible + Join now disabled),
+      // DO NOT wait forever on disabled Join now! Click "Sign in" or fall back to already-signed-in Teams Desktop app.
+      const signInBtn = await findVisibleAcrossFrames(context, [
+        'button[data-tid="prejoin-signin-button"]',
+        'button:has-text("Sign in")',
+        'a:has-text("Sign in")',
+      ]);
+      if (signInBtn) {
+        if (!loginNotified) {
+          console.log("[TeamsJoiner] Teams Web opened unauthenticated pre-join ('Sign in' visible) — clicking Sign in to use corporate account...");
+          await robustClick(signInBtn.locator, "Sign in");
+          await page.waitForTimeout(3000);
+          continue;
+        }
+      }
+
+      // 6. Look for the pre-join "Join now" button across ALL open tabs and iframes
       const joinHit = await findVisibleAcrossFrames(context, joinSelectors);
       if (joinHit) {
         activePage = joinHit.page;
@@ -593,6 +631,29 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         // Wait until button is actually enabled (Teams disables Join now briefly while initializing audio)
         const isDisabled = await joinHit.locator.isDisabled().catch(() => false);
         if (isDisabled) {
+          // If Join now is disabled AND a guest name input is visible, we are NOT signed in!
+          const guestNameBox = await findVisibleAcrossFrames(context, [
+            'input[data-tid="prejoin-display-name-input"]',
+            'input[placeholder*="Type your name" i]',
+          ]);
+          if (guestNameBox && !loginNotified) {
+            console.warn("[TeamsJoiner] Teams Web profile is not signed in (guest name prompt shown). Checking for signed-in Teams Desktop app fallback...");
+            await context.close().catch(() => {});
+            const fallbackOk = await tryFallbackToNativeTeamsDesktop({
+              meetingUrl,
+              meetingId,
+              ownerEmail,
+              postDisclosure,
+              reason: "Teams Web profile not signed in yet — automatically switched to your signed-in Native Teams Desktop app.",
+            });
+            if (fallbackOk) return;
+            await updateMeetingState(meetingId, {
+              alarm_status: "failed",
+              last_alarm_error:
+                "Teams Web profile is not signed in yet. Run setup_teams_web_login.bat once (or open ms-teams.exe and use Native Teams Desktop App mode).",
+            });
+            return;
+          }
           console.log("[TeamsJoiner] 'Join now' visible but initializing (disabled) — waiting...");
           continue;
         }
@@ -620,18 +681,6 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
           } catch {}
         }
         continue;
-      }
-
-      // 6. If Teams Web pre-join shows a "Sign in" button (unauthenticated), click it to authenticate with user's corporate account
-      const signInBtn = await findVisibleAcrossFrames(context, [
-        'button[data-tid="prejoin-signin-button"]',
-        'a:has-text("Sign in")',
-        'button:has-text("Sign in")',
-      ]);
-      if (signInBtn && !loginNotified) {
-        console.log("[TeamsJoiner] Teams pre-join showed Sign in button — clicking to authenticate with corporate account...");
-        await robustClick(signInBtn.locator, "Sign in");
-        await page.waitForTimeout(2500);
       }
     }
 
@@ -786,6 +835,31 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
   }
 }
 
+async function isNativeTeamsRunning() {
+  if (process.platform !== "win32") return false;
+  return new Promise((resolve) => {
+    const child = spawn("tasklist", ["/FO", "CSV", "/NH"], { windowsHide: true });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.on("close", () => {
+      const lower = out.toLowerCase();
+      resolve(lower.includes("ms-teams.exe") || lower.includes("teams.exe"));
+    });
+    child.on("error", () => resolve(false));
+  });
+}
+
+async function tryFallbackToNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, postDisclosure, reason }) {
+  const teamsOpen = await isNativeTeamsRunning();
+  if (!teamsOpen) {
+    console.warn("[TeamsJoiner] Native Teams Desktop fallback skipped: ms-teams.exe is not running.");
+    return false;
+  }
+  console.log(`[TeamsJoiner] ${reason}`);
+  await joinViaNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, postDisclosure });
+  return true;
+}
+
 async function joinViaNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, postDisclosure }) {
   console.log(`[TeamsJoiner] Mode: teams_desktop_app | Account: ${ownerEmail} | Meeting: ${meetingUrl}`);
   await updateMeetingState(meetingId, {
@@ -923,12 +997,30 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
       }
     }
 
-    # Click Join now!
-    if (Click-Element $joinBtn) {
-      $joined = $true
-      $joinedWin = $w
-      break
+    # Click Join now and verify we actually leave the pre-join screen (retry up to 3 times)!
+    for ($clickTry = 0; $clickTry -lt 3; $clickTry++) {
+      Click-Element $joinBtn | Out-Null
+      Start-Sleep -Seconds 3
+
+      # Check if "Join now" button is gone (meaning we entered the meeting room / lobby!)
+      $recheckButtons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+      $stillOnPrejoin = $false
+      foreach ($rb in $recheckButtons) {
+        $rbn = ""
+        try { $rbn = [string]$rb.Current.Name } catch { }
+        if ($rbn -match "^(Join now|Join meeting)$" -or $rbn -match "^Join now") {
+          $stillOnPrejoin = $true
+          $joinBtn = $rb
+          break
+        }
+      }
+      if (-not $stillOnPrejoin) {
+        $joined = $true
+        $joinedWin = $w
+        break
+      }
     }
+    if ($joined) { break }
   }
   if ($joined) { break }
   Start-Sleep -Seconds 2
