@@ -100,6 +100,7 @@ async function launchPersistentBrowser(headless = false) {
     permissions: ["microphone", "camera"],
     args: [
       "--use-fake-ui-for-media-stream",
+      "--use-fake-device-for-media-stream",
       "--disable-notifications",
       "--no-first-run",
       "--no-default-browser-check",
@@ -140,6 +141,113 @@ async function runSetupLogin() {
   await pool.end();
 }
 
+/**
+ * Helper: collect all active targets (all open tabs and all their frames).
+ */
+function getAllFrames(context) {
+  const frames = [];
+  for (const p of context.pages()) {
+    if (p.isClosed()) continue;
+    for (const f of p.frames()) {
+      frames.push({ page: p, frame: f });
+    }
+  }
+  return frames;
+}
+
+/**
+ * Helper: find first visible locator across all open pages and iframes.
+ * Uses count() + isVisible() inside a real polling loop (since isVisible() does NOT wait on its own).
+ */
+async function findVisibleAcrossFrames(context, selectors) {
+  const targets = getAllFrames(context);
+  for (const { page, frame } of targets) {
+    for (const sel of selectors) {
+      try {
+        const loc = frame.locator(sel).first();
+        if ((await loc.count()) > 0 && (await loc.isVisible())) {
+          return { page, frame, locator: loc, selector: sel };
+        }
+      } catch {}
+    }
+  }
+  return null;
+}
+
+/**
+ * Helper: robustly click a button (normal click -> force click -> DOM click fallback).
+ */
+async function robustClick(locator, label) {
+  try {
+    await locator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
+    await locator.click({ timeout: 4000 });
+    console.log(`[TeamsJoiner] Clicked '${label}'`);
+    return true;
+  } catch {
+    try {
+      await locator.click({ force: true, timeout: 3000 });
+      console.log(`[TeamsJoiner] Force-clicked '${label}'`);
+      return true;
+    } catch {
+      try {
+        await locator.evaluate((el) => el.click());
+        console.log(`[TeamsJoiner] DOM-clicked '${label}'`);
+        return true;
+      } catch (err) {
+        console.warn(`[TeamsJoiner] Failed to click '${label}':`, err?.message || err);
+        return false;
+      }
+    }
+  }
+}
+
+async function disableMediaBeforeJoin(frame) {
+  const tryTurnOff = async (selectors, label) => {
+    for (const sel of selectors) {
+      try {
+        const el = frame.locator(sel).first();
+        if ((await el.count()) === 0 || !(await el.isVisible())) continue;
+        const checked = await el.getAttribute("aria-checked").catch(() => null);
+        const pressed = await el.getAttribute("aria-pressed").catch(() => null);
+        const title = ((await el.getAttribute("title").catch(() => "")) || "").toLowerCase();
+        const ariaLabel = ((await el.getAttribute("aria-label").catch(() => "")) || "").toLowerCase();
+        const isCurrentlyOn =
+          checked === "true" ||
+          pressed === "true" ||
+          title.includes("turn camera off") ||
+          ariaLabel.includes("turn camera off") ||
+          ((title.includes("mute") || ariaLabel.includes("mute")) &&
+            !title.includes("unmute") &&
+            !ariaLabel.includes("unmute"));
+        if (isCurrentlyOn) {
+          await robustClick(el, `disable ${label}`);
+        }
+        return;
+      } catch {}
+    }
+  };
+
+  await tryTurnOff(
+    [
+      '[data-tid="toggle-video"]',
+      'input[data-tid="toggle-video"]',
+      'button[aria-label*="camera" i]',
+      '[role="switch"][aria-label*="camera" i]',
+    ],
+    "camera",
+  );
+  await tryTurnOff(
+    [
+      '[data-tid="toggle-mute"]',
+      'input[data-tid="toggle-mute"]',
+      'button[aria-label*="microphone" i]',
+      'button[aria-label*="mute" i]',
+      '[role="switch"][aria-label*="mic" i]',
+    ],
+    "microphone",
+  );
+}
+
 async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure }) {
   console.log(`[TeamsJoiner] Mode: teams_web_auth | Account: ${ownerEmail} | Meeting: ${meetingUrl}`);
   await updateMeetingState(meetingId, {
@@ -151,158 +259,235 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
   const context = await launchPersistentBrowser(false);
   try {
     const page = context.pages()[0] || (await context.newPage());
-    await page.goto(meetingUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
-    await page.waitForTimeout(3000);
 
-    // If Teams launcher page asks to open desktop app vs browser, choose "Continue on this browser"
-    const browserContinueSelectors = [
+    // Suppress external protocol prompts (e.g. "Open Microsoft Teams?") so browser stays on web
+    await page.goto(meetingUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+
+    const continueBrowserSelectors = [
       'button:has-text("Continue on this browser")',
       'a:has-text("Continue on this browser")',
       '[data-tid="joinOnWeb"]',
       'button:has-text("Join on the web instead")',
+      'a:has-text("Join on the web instead")',
     ];
-    for (const sel of browserContinueSelectors) {
-      const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 2500 }).catch(() => false)) {
-        await btn.click();
-        console.log("[TeamsJoiner] Clicked 'Continue on this browser'");
-        await page.waitForTimeout(4000);
-        break;
-      }
-    }
 
-    // Check if Microsoft SSO / MFA sign-in is required (never fall back to anonymous guest!)
-    const currentUrl = page.url().toLowerCase();
-    const needsLogin =
-      currentUrl.includes("login.microsoftonline.com") ||
-      currentUrl.includes("login.live.com") ||
-      (await page.locator('input[type="email"], input[name="loginfmt"]').first().isVisible({ timeout: 2500 }).catch(() => false));
+    const dismissPromptSelectors = [
+      'button:has-text("Continue without audio or video")',
+      'button:has-text("Continue without audio")',
+      'button:has-text("Dismiss")',
+      'button:has-text("Got it")',
+      'button[data-tid="join-without-audio-video"]',
+    ];
 
-    if (needsLogin) {
-      console.warn("[TeamsJoiner] Microsoft Teams Web session requires corporate sign-in / MFA.");
-      // Pre-fill corporate email if input is visible so the user can complete MFA immediately if at PC
-      try {
-        const emailInput = page.locator('input[type="email"], input[name="loginfmt"]').first();
-        if (await emailInput.isVisible({ timeout: 2000 })) {
-          await emailInput.fill(ownerEmail);
-        }
-      } catch {}
-
-      await updateMeetingState(meetingId, {
-        alarm_status: "failed",
-        last_alarm_error:
-          "Authenticated Teams Web session expired or needs one-time sign-in. Run setup_teams_web_login.bat on your workstation (or switch to Native Teams Desktop App mode).",
-      });
-
-      // Wait up to 90s in case the user is right at the PC and completes MFA live
-      let recovered = false;
-      for (let i = 0; i < 18; i++) {
-        await page.waitForTimeout(5000);
-        const u = page.url().toLowerCase();
-        if (u.includes("teams.microsoft.com") || u.includes("teams.live.com")) {
-          recovered = true;
-          break;
-        }
-      }
-      if (!recovered) {
-        await context.close();
-        return;
-      }
-    }
-
-    // Wait for pre-join screen and ensure Camera is OFF and Mic is MUTED
-    await page.waitForTimeout(4000);
-
-    const toggleOffIfOn = async (selectors, label) => {
-      for (const sel of selectors) {
-        const el = page.locator(sel).first();
-        if (await el.isVisible({ timeout: 1500 }).catch(() => false)) {
-          const checked = await el.getAttribute("aria-checked").catch(() => null);
-          const pressed = await el.getAttribute("aria-pressed").catch(() => null);
-          const title = ((await el.getAttribute("title").catch(() => "")) || "").toLowerCase();
-          const ariaLabel = ((await el.getAttribute("aria-label").catch(() => "")) || "").toLowerCase();
-          const isCurrentlyOn =
-            checked === "true" ||
-            pressed === "true" ||
-            title.includes("turn camera off") ||
-            title.includes("mute") ||
-            ariaLabel.includes("turn camera off") ||
-            (ariaLabel.includes("mute") && !ariaLabel.includes("unmute"));
-          if (isCurrentlyOn) {
-            await el.click().catch(() => {});
-            console.log(`[TeamsJoiner] Disabled ${label} before joining`);
-          }
-          return;
-        }
-      }
-    };
-
-    await toggleOffIfOn(
-      [
-        '[data-tid="toggle-video"]',
-        'button[aria-label*="camera" i]',
-        'input[data-tid="toggle-video"]',
-      ],
-      "camera",
-    );
-    await toggleOffIfOn(
-      [
-        '[data-tid="toggle-mute"]',
-        'button[aria-label*="microphone" i]',
-        'button[aria-label*="mute" i]',
-      ],
-      "microphone",
-    );
-
-    // Click "Join now" using the authenticated account (no guest name typing)
     const joinSelectors = [
       '[data-tid="prejoin-join-button"]',
+      'button[data-tid*="prejoin-join"]',
+      'button[data-tid*="join-button"]',
       'button:has-text("Join now")',
+      'button:has-text("Join meeting")',
+      '[role="button"]:has-text("Join now")',
       'button[aria-label*="Join now" i]',
+      'button[aria-label*="Join meeting" i]',
     ];
+
+    const inCallOrLobbySelectors = [
+      '[data-tid="hangup-button"]',
+      '#hangup-button',
+      'button[aria-label*="Leave" i]',
+      'button:has-text("Leave")',
+      'text=/Someone in the meeting should let you in|Waiting for others to join|We\'ve let people in the meeting know/i',
+    ];
+
     let clickedJoin = false;
-    for (const sel of joinSelectors) {
-      const btn = page.locator(sel).first();
-      if (await btn.isVisible({ timeout: 10000 }).catch(() => false)) {
-        await btn.click();
-        clickedJoin = true;
-        console.log("[TeamsJoiner] Clicked 'Join now' using authenticated corporate Teams account!");
+    let enteredCall = false;
+    let activePage = page;
+    let activeFrame = page.mainFrame();
+    let loginNotified = false;
+    let joinClickAttempts = 0;
+
+    // Poll up to 90 seconds (Teams Web v2 SPA + SSO redirects can take 15-35s!)
+    const deadlineMs = Date.now() + 90_000;
+    while (Date.now() < deadlineMs) {
+      await page.waitForTimeout(1500);
+
+      // 1. Check if we are already inside the call or waiting in lobby
+      const inCallHit = await findVisibleAcrossFrames(context, inCallOrLobbySelectors);
+      if (inCallHit) {
+        activePage = inCallHit.page;
+        activeFrame = inCallHit.frame;
+        enteredCall = true;
+        console.log(`[TeamsJoiner] Confirmed in call / lobby (matched: ${inCallHit.selector})`);
         break;
+      }
+
+      // 2. Check if launcher page asks "Continue on this browser"
+      const browserHit = await findVisibleAcrossFrames(context, continueBrowserSelectors);
+      if (browserHit) {
+        await robustClick(browserHit.locator, "Continue on this browser");
+        await page.waitForTimeout(2500);
+        continue;
+      }
+
+      // 3. Handle Microsoft SSO account picker / "Stay signed in?" automatically
+      const anyLoginPage = context.pages().find((p) => {
+        if (p.isClosed()) return false;
+        const u = p.url().toLowerCase();
+        return u.includes("login.microsoftonline.com") || u.includes("login.live.com");
+      });
+      if (anyLoginPage) {
+        // Click saved account tile if shown ("Pick an account")
+        const accountTile = anyLoginPage
+          .locator(`[data-test-id="${ownerEmail}"], div[role="button"]:has-text("${ownerEmail}"), small:has-text("${ownerEmail}")`)
+          .first();
+        if ((await accountTile.count().catch(() => 0)) > 0 && (await accountTile.isVisible().catch(() => false))) {
+          await robustClick(accountTile, `Microsoft account tile (${ownerEmail})`);
+          await anyLoginPage.waitForTimeout(2500);
+          continue;
+        }
+
+        // Click "Stay signed in? -> Yes"
+        const staySignedInYes = anyLoginPage.locator('#idSIButton9[value="Yes"], button:has-text("Yes")').first();
+        const kmsiHeading = anyLoginPage.locator('text=/Stay signed in/i').first();
+        if (
+          (await kmsiHeading.count().catch(() => 0)) > 0 &&
+          (await staySignedInYes.count().catch(() => 0)) > 0 &&
+          (await staySignedInYes.isVisible().catch(() => false))
+        ) {
+          await robustClick(staySignedInYes, "Stay signed in -> Yes");
+          await anyLoginPage.waitForTimeout(2500);
+          continue;
+        }
+
+        // If full login/MFA form is shown, prefill email and alert user once
+        if (!loginNotified) {
+          loginNotified = true;
+          console.warn("[TeamsJoiner] Microsoft SSO / MFA sign-in required in persistent Teams Web profile.");
+          try {
+            const emailInput = anyLoginPage.locator('input[type="email"], input[name="loginfmt"]').first();
+            if ((await emailInput.count()) > 0 && (await emailInput.isVisible())) {
+              await emailInput.fill(ownerEmail);
+              const nextBtn = anyLoginPage.locator('#idSIButton9, input[type="submit"]').first();
+              if ((await nextBtn.count()) > 0 && (await nextBtn.isVisible())) {
+                await nextBtn.click();
+              }
+            }
+          } catch {}
+          await updateMeetingState(meetingId, {
+            alarm_status: "failed",
+            last_alarm_error:
+              "Authenticated Teams Web session needs sign-in/MFA. Run setup_teams_web_login.bat once on your workstation (or switch to Native Teams Desktop App mode).",
+          });
+        }
+        continue;
+      }
+
+      // 4. Dismiss intermediate audio/video or coachmark prompts
+      const promptHit = await findVisibleAcrossFrames(context, dismissPromptSelectors);
+      if (promptHit) {
+        await robustClick(promptHit.locator, promptHit.selector);
+        await page.waitForTimeout(1500);
+        continue;
+      }
+
+      // 5. Look for the pre-join "Join now" button across all open tabs and iframes!
+      const joinHit = await findVisibleAcrossFrames(context, joinSelectors);
+      if (joinHit) {
+        activePage = joinHit.page;
+        activeFrame = joinHit.frame;
+        console.log(`[TeamsJoiner] Found Join button via '${joinHit.selector}' on ${activePage.url()}`);
+
+        // Mute mic and turn off camera right before clicking Join now
+        if (joinClickAttempts === 0) {
+          await disableMediaBeforeJoin(activeFrame);
+          await activePage.waitForTimeout(600);
+        }
+
+        // Re-locate and click Join now
+        const clicked = await robustClick(joinHit.locator, "Join now");
+        if (clicked) {
+          clickedJoin = true;
+          joinClickAttempts++;
+          await activePage.waitForTimeout(3500);
+        }
+
+        // If button is still there after 3 attempts, try pressing Enter while focused
+        if (joinClickAttempts >= 2) {
+          try {
+            await joinHit.locator.focus();
+            await activePage.keyboard.press("Enter");
+          } catch {}
+        }
+        continue;
+      }
+
+      // 6. If a "Sign in" button appears on a Teams guest pre-join screen (not signed in yet!), click it instead of joining as guest
+      const signInBtn = await findVisibleAcrossFrames(context, [
+        'button[data-tid="prejoin-signin-button"]',
+        'a:has-text("Sign in")',
+        'button:has-text("Sign in")',
+      ]);
+      if (signInBtn && !loginNotified) {
+        console.log("[TeamsJoiner] Teams pre-join showed Sign in button — clicking to authenticate with corporate account...");
+        await robustClick(signInBtn.locator, "Sign in");
+        await page.waitForTimeout(2500);
       }
     }
 
-    if (!clickedJoin) {
+    if (!enteredCall && !clickedJoin) {
+      // Log diagnostic info about what buttons WERE visible so troubleshooting is instant
+      const visibleButtons = [];
+      for (const { page: p, frame: f } of getAllFrames(context)) {
+        try {
+          const texts = await f.locator('button, [role="button"]').allInnerTexts();
+          for (const t of texts) {
+            const clean = (t || "").replace(/\s+/g, " ").trim();
+            if (clean && clean.length < 60 && visibleButtons.length < 25) {
+              visibleButtons.push(clean);
+            }
+          }
+          console.warn(`[TeamsJoiner] Diagnostic URL: ${p.url()} | Frame: ${f.url()}`);
+        } catch {}
+      }
+      console.warn(`[TeamsJoiner] Visible buttons at timeout: ${JSON.stringify(visibleButtons)}`);
       await updateMeetingState(meetingId, {
         alarm_status: "failed",
         last_alarm_error:
-          "Could not locate the 'Join now' button on Teams Web pre-join screen. Verify the meeting URL and Teams Web sign-in.",
+          "Timed out waiting for Teams Web 'Join now' button. Check %TEMP%\\atlas_teams_joiner.log or run setup_teams_web_login.bat.",
       });
       await context.close();
       return;
     }
 
-    await page.waitForTimeout(5000);
     await updateMeetingState(meetingId, {
       bot_status: "in_call",
       alarm_status: "joined",
       joined_at: new Date(),
       last_alarm_error: null,
     });
+    console.log("[TeamsJoiner] Meeting status updated to IN_CALL in database!");
 
     // Optional disclosure note in meeting chat
     if (postDisclosure) {
       try {
-        const chatBtn = page.locator('[data-tid="chat-button"], button[aria-label*="Chat" i], #chat-button').first();
-        if (await chatBtn.isVisible({ timeout: 6000 }).catch(() => false)) {
-          await chatBtn.click();
-          await page.waitForTimeout(2000);
-          const chatBox = page
-            .locator('[data-tid="ckeditor"], [role="textbox"][aria-label*="message" i], div[contenteditable="true"]')
-            .first();
-          if (await chatBox.isVisible({ timeout: 5000 }).catch(() => false)) {
-            await chatBox.click();
-            await chatBox.fill(DISCLOSURE_MESSAGE);
-            await page.keyboard.press("Enter");
+        const chatHit = await findVisibleAcrossFrames(context, [
+          '[data-tid="chat-button"]',
+          '#chat-button',
+          'button[aria-label*="Chat" i]',
+          'button:has-text("Chat")',
+        ]);
+        if (chatHit) {
+          await robustClick(chatHit.locator, "Chat button");
+          await activePage.waitForTimeout(2500);
+          const boxHit = await findVisibleAcrossFrames(context, [
+            '[data-tid="ckeditor"]',
+            '[role="textbox"][aria-label*="message" i]',
+            '[role="textbox"][contenteditable="true"]',
+            'div[contenteditable="true"]',
+          ]);
+          if (boxHit) {
+            await boxHit.locator.click();
+            await boxHit.locator.fill(DISCLOSURE_MESSAGE);
+            await boxHit.page.keyboard.press("Enter");
             console.log("[TeamsJoiner] Posted disclosure message in meeting chat.");
           }
         }
@@ -311,67 +496,77 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
       }
     }
 
-    // Attempt to enable Live Captions so Atlas can listen for wake-up keywords
+    // Attempt to enable Live Captions
     try {
-      const moreBtn = page.locator('[data-tid="more-options-button"], button[aria-label*="More" i]').first();
-      if (await moreBtn.isVisible({ timeout: 4000 }).catch(() => false)) {
-        await moreBtn.click();
-        await page.waitForTimeout(1000);
-        const langItem = page.locator('button:has-text("Language and speech"), [role="menuitem"]:has-text("Language and speech")').first();
-        if (await langItem.isVisible({ timeout: 2500 }).catch(() => false)) {
-          await langItem.hover();
-          await langItem.click().catch(() => {});
-          await page.waitForTimeout(800);
+      const moreHit = await findVisibleAcrossFrames(context, [
+        '[data-tid="more-options-button"]',
+        '#callingButtons-showMoreBtn',
+        'button[aria-label*="More" i]',
+      ]);
+      if (moreHit) {
+        await robustClick(moreHit.locator, "More options");
+        await activePage.waitForTimeout(1000);
+        const langHit = await findVisibleAcrossFrames(context, [
+          'button:has-text("Language and speech")',
+          '[role="menuitem"]:has-text("Language and speech")',
+        ]);
+        if (langHit) {
+          await langHit.locator.hover().catch(() => {});
+          await langHit.locator.click().catch(() => {});
+          await activePage.waitForTimeout(800);
         }
-        const captionsItem = page.locator('[role="menuitem"]:has-text("Turn on live captions"), button:has-text("Turn on live captions")').first();
-        if (await captionsItem.isVisible({ timeout: 2500 }).catch(() => false)) {
-          await captionsItem.click();
-          console.log("[TeamsJoiner] Enabled Live Captions.");
+        const capHit = await findVisibleAcrossFrames(context, [
+          '[role="menuitem"]:has-text("Turn on live captions")',
+          'button:has-text("Turn on live captions")',
+          '[role="menuitem"]:has-text("Show live captions")',
+        ]);
+        if (capHit) {
+          await robustClick(capHit.locator, "Turn on live captions");
         } else {
-          await page.keyboard.press("Escape").catch(() => {});
+          await activePage.keyboard.press("Escape").catch(() => {});
         }
       }
     } catch {}
 
-    // Monitor live captions & call status until meeting ends (up to 3 hours safety cap)
+    // Monitor live captions & call status until meeting ends (up to 3 hours)
     const seenCaptions = new Set();
     const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
 
     while (Date.now() < maxEndMs) {
-      await page.waitForTimeout(5000);
-      if (page.isClosed()) break;
+      await activePage.waitForTimeout(5000);
+      if (context.pages().every((p) => p.isClosed())) break;
 
-      const ended = await page
-        .locator('text=/You left the meeting|Call ended|Rejoin/i')
-        .first()
-        .isVisible({ timeout: 500 })
-        .catch(() => false);
-      if (ended) {
+      const endedHit = await findVisibleAcrossFrames(context, [
+        'text=/You left the meeting|Call ended|Rejoin/i',
+      ]);
+      if (endedHit) {
         console.log("[TeamsJoiner] Detected meeting ended.");
         break;
       }
 
-      // Scrape any live caption rows
-      try {
-        const captionItems = await page
-          .locator('[data-tid="closed-captions-renderer"] [data-tid="closed-caption-text"], [class*="caption" i]')
-          .allTextContents()
-          .catch(() => []);
-        for (const raw of captionItems) {
-          const text = (raw || "").replace(/\s+/g, " ").trim();
-          if (text.length < 12 || seenCaptions.has(text)) continue;
-          seenCaptions.add(text);
-          const lower = text.toLowerCase();
-          if (
-            WAKE_KEYWORDS.some((kw) => lower.includes(kw)) ||
-            lower.includes("action item") ||
-            lower.includes("assigned to")
-          ) {
-            await recordCaptionTrigger(workspaceId, meetingId, "Meeting Speaker", text);
-            console.log(`[TeamsJoiner] Recorded live caption trigger: ${text.slice(0, 80)}`);
+      // Scrape live captions across all frames
+      for (const { frame } of getAllFrames(context)) {
+        try {
+          const captionItems = await frame
+            .locator('[data-tid="closed-captions-renderer"] [data-tid="closed-caption-text"], [data-tid*="caption" i]')
+            .allTextContents()
+            .catch(() => []);
+          for (const raw of captionItems) {
+            const text = (raw || "").replace(/\s+/g, " ").trim();
+            if (text.length < 12 || seenCaptions.has(text)) continue;
+            seenCaptions.add(text);
+            const lower = text.toLowerCase();
+            if (
+              WAKE_KEYWORDS.some((kw) => lower.includes(kw)) ||
+              lower.includes("action item") ||
+              lower.includes("assigned to")
+            ) {
+              await recordCaptionTrigger(workspaceId, meetingId, "Meeting Speaker", text);
+              console.log(`[TeamsJoiner] Recorded live caption trigger: ${text.slice(0, 80)}`);
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
     }
 
     await updateMeetingState(meetingId, {
@@ -399,7 +594,6 @@ async function joinViaNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, po
     last_alarm_error: null,
   });
 
-  // Convert standard Teams web meetup link into native msteams:// deep link so ms-teams.exe opens it directly with the user's signed-in account
   const deepLink = meetingUrl.startsWith("msteams:")
     ? meetingUrl
     : meetingUrl.replace(/^https?:\/\//i, "msteams://");
@@ -408,11 +602,42 @@ async function joinViaNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, po
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class AtlasWin32 {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
+}
+"@
+
+function Click-Element($el) {
+  try {
+    $inv = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+    $inv.Invoke()
+    return $true
+  } catch { }
+  try {
+    $rect = $el.Current.BoundingRectangle
+    if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {
+      $cx = [int]($rect.Left + $rect.Width / 2)
+      $cy = [int]($rect.Top + $rect.Height / 2)
+      [AtlasWin32]::SetCursorPos($cx, $cy) | Out-Null
+      Start-Sleep -Milliseconds 120
+      [AtlasWin32]::mouse_event(0x0002, 0, 0, 0, 0)
+      Start-Sleep -Milliseconds 60
+      [AtlasWin32]::mouse_event(0x0004, 0, 0, 0, 0)
+      return $true
+    }
+  } catch { }
+  return $false
+}
 
 $deepLink = $env:ATLAS_TEAMS_DEEPLINK
 $webUrl = $env:ATLAS_TEAMS_WEBURL
-$postDisclosure = $env:ATLAS_POST_DISCLOSURE -eq "true"
-$disclosureMsg = $env:ATLAS_DISCLOSURE_MSG
 
 try {
   Start-Process $deepLink
@@ -420,12 +645,12 @@ try {
   Start-Process $webUrl
 }
 
-Start-Sleep -Seconds 6
+Start-Sleep -Seconds 5
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $joined = $false
 
-for ($attempt = 0; $attempt -lt 15; $attempt++) {
+for ($attempt = 0; $attempt -lt 22; $attempt++) {
   $winCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Window
@@ -436,36 +661,39 @@ for ($attempt = 0; $attempt -lt 15; $attempt++) {
     try { $name = [string]$w.Current.Name } catch { }
     if ($name -notmatch "Teams|Microsoft Teams") { continue }
 
+    try {
+      $hwnd = [IntPtr]$w.Current.NativeWindowHandle
+      if ($hwnd -ne [IntPtr]::Zero) {
+        [AtlasWin32]::ShowWindow($hwnd, 9) | Out-Null
+        [AtlasWin32]::SetForegroundWindow($hwnd) | Out-Null
+      }
+    } catch { }
+
     $btnCond = New-Object System.Windows.Automation.PropertyCondition(
       [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
       [System.Windows.Automation.ControlType]::Button
     )
     $buttons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
 
-    # First ensure camera and mic are off/muted if toggle buttons are present
+    # Disable camera and mute mic first
     foreach ($b in $buttons) {
       $bn = ""
       try { $bn = [string]$b.Current.Name } catch { }
       if ($bn -match "^(Turn camera off|Mute mic|Mute microphone)") {
-        try {
-          $inv = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-          $inv.Invoke()
-          Start-Sleep -Milliseconds 400
-        } catch { }
+        Click-Element $b | Out-Null
+        Start-Sleep -Milliseconds 350
       }
     }
 
-    # Click "Join now"
+    # Click "Join now" or "Join meeting"
     foreach ($b in $buttons) {
       $bn = ""
       try { $bn = [string]$b.Current.Name } catch { }
-      if ($bn -match "^Join now") {
-        try {
-          $inv = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
-          $inv.Invoke()
+      if ($bn -match "^(Join now|Join meeting)$" -or $bn -match "^Join now") {
+        if (Click-Element $b) {
           $joined = $true
           break
-        } catch { }
+        }
       }
     }
     if ($joined) { break }
