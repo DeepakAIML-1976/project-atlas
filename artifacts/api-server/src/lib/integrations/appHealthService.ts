@@ -178,7 +178,7 @@ export async function getClientAppHealth(workspaceId: string): Promise<ClientHea
         name: "Microsoft Outlook",
         process: "OUTLOOK.EXE",
         running: outlookRunning,
-        purpose: "Daily Email Ingestion & 14-Day Calendar Ingestion",
+        purpose: "Daily Email Ingestion & 7-Day Calendar Ingestion",
         account: "deepak.paranjape@kentplc.com",
         warning: !outlookRunning ? "No email or calendar ingestion will take place while closed." : null,
       },

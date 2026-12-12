@@ -432,9 +432,82 @@ try {
   }
 } catch { }
 
+$meetingsList = New-Object System.Collections.ArrayList
+$calendarSynced = $false
+try {
+  $cal = $null
+  foreach ($f in $ns.Folders) {
+    $n = $f.Name
+    if ($n -notlike "*Online Archive*" -and $n -notlike "*Public Folders*" -and ($n -eq $targetAccount -or $n -like "*$targetAccount*" -or $targetAccount -like "*$n*")) {
+      try {
+        $tf = $f.Folders.Item("Calendar")
+        if ($tf) { $cal = $tf; break }
+      } catch { }
+    }
+  }
+  if (-not $cal) { $cal = $ns.GetDefaultFolder(9) }
+
+  if ($cal) {
+    $calItems = $cal.Items
+    $calItems.Sort("[Start]", $false)
+    $calItems.IncludeRecurrences = $true
+
+    $cStart = Get-Date
+    $cEnd = $cStart.AddDays(7)
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $cFilter = "[End] >= '" + $cStart.ToString("MM/dd/yyyy hh:mm tt", $inv) + "' AND [Start] <= '" + $cEnd.ToString("MM/dd/yyyy hh:mm tt", $inv) + "'"
+    $rangeItems = $calItems.Restrict($cFilter)
+    $calendarSynced = $true
+
+    foreach ($m in $rangeItems) {
+      if ($meetingsList.Count -ge 200) { break }
+      try {
+        $mStart = [DateTime]$m.Start
+        $mEnd = [DateTime]$m.End
+        if ($mEnd -lt $cStart -or $mStart -gt $cEnd) { continue }
+
+        $sub = [string]$m.Subject
+        if (-not $sub) { $sub = "Untitled Meeting" }
+        if ($sub -like "Canceled:*" -or $sub -like "Cancelled:*") { continue }
+        try {
+          if ($m.MeetingStatus -eq 5 -or $m.MeetingStatus -eq 7) { continue }
+        } catch { }
+
+        $url = ""
+        $platform = "teams"
+        $body = if ($m.Body) { [string]$m.Body } else { "" }
+        $loc = if ($m.Location) { [string]$m.Location } else { "" }
+        $combined = $body + " " + $loc
+
+        if ($combined -match 'https://teams\\.microsoft\\.com/l/meetup-join/[^\\s>"'']+') {
+          $url = $matches[0]; $platform = "teams"
+        } elseif ($combined -match 'https://[a-zA-Z0-9\\.\\-_]*zoom\\.us/j/[^\\s>"'']+') {
+          $url = $matches[0]; $platform = "zoom"
+        } elseif ($combined -match 'https://[a-zA-Z0-9\\.\\-_]*webex\\.com/[^\\s>"'']+') {
+          $url = $matches[0]; $platform = "webex"
+        } elseif ($combined -match 'https://meet\\.google\\.com/[^\\s>"'']+') {
+          $url = $matches[0]; $platform = "meet"
+        }
+
+        [void]$meetingsList.Add([pscustomobject]@{
+          subject = $sub
+          start = $mStart.ToString("o")
+          end = $mEnd.ToString("o")
+          location = $loc
+          duration = [int]$m.Duration
+          meetingUrl = $url
+          platform = $platform
+        })
+      } catch { }
+    }
+  }
+} catch { }
+
 $payload = [pscustomobject]@{
   emails = @($emailsList)
   sentEmails = @($sentList)
+  meetings = @($meetingsList)
+  calendarSynced = $calendarSynced
 }
 $json = ConvertTo-Json -InputObject $payload -Depth 5 -Compress
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -476,7 +549,7 @@ async function outlookSyncCycle() {
         clearTimeout(timer);
         if (code !== 0) return reject(new Error(stderr.trim().slice(0, 200)));
         try {
-          resolve(JSON.parse(stdout.trim() || '{"emails":[],"sentEmails":[]}'));
+          resolve(JSON.parse(stdout.trim() || '{"emails":[],"sentEmails":[],"meetings":[],"calendarSynced":false}'));
         } catch (e) {
           reject(e);
         }
@@ -485,6 +558,8 @@ async function outlookSyncCycle() {
 
     const emails = rawData.emails || [];
     const sentEmails = rawData.sentEmails || [];
+    const meetings = rawData.meetings || [];
+    const calendarSynced = Boolean(rawData.calendarSynced);
     client = await pool.connect();
 
     const existingEmailsRes = await client.query(
@@ -552,8 +627,88 @@ async function outlookSyncCycle() {
       newSent++;
     }
 
-    if (newInbox > 0 || newSent > 0) {
-      console.log(`[${timestamp}] Outlook Companion Sync -> +${newInbox} Received Email(s), +${newSent} Sent Item(s).`);
+    let newMeetings = 0;
+    let updatedMeetings = 0;
+    let prunedMeetings = 0;
+    if (calendarSynced) {
+      const nowMs = Date.now();
+      const maxWindowMs = nowMs + 7 * 24 * 60 * 60 * 1000;
+      const existingMeetingsRes = await client.query(
+        "SELECT id, meeting_title, scheduled_at, meeting_url, location, bot_status FROM atlas_live_meetings WHERE workspace_id = $1",
+        [WORKSPACE_ID],
+      );
+      const existingByKey = new Map();
+      for (const r of existingMeetingsRes.rows) {
+        const k = `${(r.meeting_title || "").trim().toLowerCase()}:::${r.scheduled_at ? new Date(r.scheduled_at).toISOString() : ""}`;
+        existingByKey.set(k, r);
+      }
+
+      const activeCalendarKeys = new Set();
+      for (const m of meetings) {
+        const scheduledDate = m.start ? new Date(m.start) : null;
+        if (!scheduledDate || Number.isNaN(scheduledDate.getTime())) continue;
+        if (scheduledDate.getTime() > maxWindowMs) continue;
+
+        const key = `${(m.subject || "Untitled Meeting").trim().toLowerCase()}:::${scheduledDate.toISOString()}`;
+        activeCalendarKeys.add(key);
+
+        const existing = existingByKey.get(key);
+        if (existing) {
+          const nextUrl = m.meetingUrl || existing.meeting_url || null;
+          const nextLoc = m.location || existing.location || null;
+          if (nextUrl !== existing.meeting_url || nextLoc !== existing.location) {
+            await client.query(
+              "UPDATE atlas_live_meetings SET meeting_url = $1, location = $2 WHERE id = $3",
+              [nextUrl, nextLoc, existing.id],
+            );
+            updatedMeetings++;
+          }
+          continue;
+        }
+
+        await client.query(
+          `INSERT INTO atlas_live_meetings (id, workspace_id, meeting_title, platform, meeting_url, location, scheduled_at, bot_status, bot_display_name, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, 'idle', $8, NOW())`,
+          [
+            crypto.randomUUID(),
+            WORKSPACE_ID,
+            m.subject || "Untitled Meeting",
+            m.platform || "teams",
+            m.meetingUrl || null,
+            m.location || null,
+            scheduledDate,
+            "Deepak's AI Representative (Atlas)",
+          ],
+        );
+        existingByKey.set(key, { id: "inserted", meeting_url: m.meetingUrl || null, location: m.location || null });
+        newMeetings++;
+      }
+
+      // Prune canceled or out-of-window idle meetings so the 7-day calendar stays accurate
+      for (const r of existingMeetingsRes.rows) {
+        if (r.bot_status !== "idle") continue;
+        const t = r.scheduled_at ? new Date(r.scheduled_at).getTime() : null;
+        const k = `${(r.meeting_title || "").trim().toLowerCase()}:::${r.scheduled_at ? new Date(r.scheduled_at).toISOString() : ""}`;
+        const isPast = t !== null && t < nowMs - 2 * 60 * 60 * 1000;
+        const isBeyondWeek = t !== null && t > maxWindowMs;
+        const isRemovedFromOutlook = t !== null && t >= nowMs && t <= maxWindowMs && !activeCalendarKeys.has(k);
+        if (isPast || isBeyondWeek || isRemovedFromOutlook) {
+          await client.query(
+            "DELETE FROM atlas_live_meetings WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM atlas_meeting_triggers WHERE live_meeting_id = $1)",
+            [r.id],
+          );
+          prunedMeetings++;
+        }
+      }
+    }
+
+    if (newInbox > 0 || newSent > 0 || newMeetings > 0 || updatedMeetings > 0 || prunedMeetings > 0) {
+      console.log(
+        `[${timestamp}] Outlook Companion Sync -> +${newInbox} Received Email(s), +${newSent} Sent Item(s), +${newMeetings} Calendar Meeting(s)` +
+          (updatedMeetings > 0 ? `, ~${updatedMeetings} updated` : "") +
+          (prunedMeetings > 0 ? `, -${prunedMeetings} pruned` : "") +
+          `.`,
+      );
     }
   } catch (err) {
     console.warn(`[${timestamp}] Outlook companion sync notice:`, err?.message || err);

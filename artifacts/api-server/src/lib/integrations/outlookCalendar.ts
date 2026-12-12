@@ -28,7 +28,7 @@ export function isOutlookProcessRunning(): boolean {
 const PS_CALENDAR_SCRIPT = `
 $ErrorActionPreference = "Stop"
 $daysAhead = [int]$env:ATLAS_CAL_DAYS
-if ($daysAhead -le 0) { $daysAhead = 14 }
+if ($daysAhead -le 0) { $daysAhead = 7 }
 $targetAccount = [string]$env:ATLAS_CAL_ACCOUNT
 
 $ol = New-Object -ComObject Outlook.Application
@@ -54,19 +54,26 @@ $items = $folder.Items
 $items.Sort("[Start]", $false)
 $items.IncludeRecurrences = $true
 
-$start = (Get-Date).AddDays(-1)
-$end   = (Get-Date).AddDays($daysAhead)
-$filter = "[Start] >= '" + $start.ToString("g") + "' AND [Start] <= '" + $end.ToString("g") + "'"
+$start = Get-Date
+$end   = $start.AddDays($daysAhead)
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+$filter = "[End] >= '" + $start.ToString("MM/dd/yyyy hh:mm tt", $inv) + "' AND [Start] <= '" + $end.ToString("MM/dd/yyyy hh:mm tt", $inv) + "'"
 
 $rangeItems = $items.Restrict($filter)
 $out = New-Object System.Collections.ArrayList
 
 foreach ($m in $rangeItems) {
   try {
+    $mStart = [DateTime]$m.Start
+    $mEnd = [DateTime]$m.End
+    if ($mEnd -lt $start -or $mStart -gt $end) { continue }
     $sub = [string]$m.Subject
     if (-not $sub) { $sub = "Untitled Meeting" }
     $isCanceled = ($sub -like "Canceled:*" -or $sub -like "Cancelled:*")
     if ($isCanceled) { continue }
+    try {
+      if ($m.MeetingStatus -eq 5 -or $m.MeetingStatus -eq 7) { continue }
+    } catch { }
 
     $url = ""
     $platform = "teams"
@@ -111,7 +118,7 @@ Write-Output $json
 `;
 
 export async function readOutlookCalendar(
-  daysAhead: number = 14,
+  daysAhead: number = 7,
   targetAccount: string = "deepak.paranjape@kentplc.com",
 ): Promise<CalendarMeetingItem[]> {
   if (process.platform !== "win32") {
@@ -164,7 +171,7 @@ export async function readOutlookCalendar(
 
 export async function syncOutlookCalendar(
   workspaceId: string,
-  daysAhead: number = 14,
+  daysAhead: number = 7,
   targetAccount: string = "deepak.paranjape@kentplc.com",
 ) {
   try {

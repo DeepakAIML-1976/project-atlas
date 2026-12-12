@@ -90,7 +90,7 @@ foreach ($m in $items) {
   } catch { }
 }
 
-# 2. READ CALENDAR (Upcoming 14 Days)
+# 2. READ CALENDAR (Upcoming 7 Days Only)
 $cal = $null
 if ($targetAccount) {
   foreach ($f in $ns.Folders) {
@@ -108,17 +108,24 @@ if (-not $cal) { $cal = $ns.GetDefaultFolder(9) }
 $calItems = $cal.Items
 $calItems.Sort("[Start]", $false)
 $calItems.IncludeRecurrences = $true
-$cStart = (Get-Date).AddDays(-1)
-$cEnd   = (Get-Date).AddDays(14)
-$cFilter = "[Start] >= '" + $cStart.ToString("g") + "' AND [Start] <= '" + $cEnd.ToString("g") + "'"
+$cStart = Get-Date
+$cEnd   = $cStart.AddDays(7)
+$inv = [System.Globalization.CultureInfo]::InvariantCulture
+$cFilter = "[End] >= '" + $cStart.ToString("MM/dd/yyyy hh:mm tt", $inv) + "' AND [Start] <= '" + $cEnd.ToString("MM/dd/yyyy hh:mm tt", $inv) + "'"
 $rangeItems = $calItems.Restrict($cFilter)
 $meetingsList = New-Object System.Collections.ArrayList
 
 foreach ($m in $rangeItems) {
   try {
+    $mStart = [DateTime]$m.Start
+    $mEnd = [DateTime]$m.End
+    if ($mEnd -lt $cStart -or $mStart -gt $cEnd) { continue }
     $sub = [string]$m.Subject
     if (-not $sub) { $sub = "Untitled Meeting" }
     if ($sub -like "Canceled:*" -or $sub -like "Cancelled:*") { continue }
+    try {
+      if ($m.MeetingStatus -eq 5 -or $m.MeetingStatus -eq 7) { continue }
+    } catch { }
 
     $url = ""
     $platform = "teams"

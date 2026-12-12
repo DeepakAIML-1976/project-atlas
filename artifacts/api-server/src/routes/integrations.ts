@@ -429,28 +429,32 @@ router.post("/atlas/integrations/client-health/recheck", async (req, res): Promi
   res.json({ success: true, report });
 });
 
-// GET Outlook Desktop status (is Outlook.exe running on workstation)
+// GET Outlook Desktop status (works on both Windows desktop and Render cloud via workstation heartbeat)
 router.get("/atlas/integrations/outlook/status", async (req, res): Promise<void> => {
-  const { isOutlookProcessRunning } = await import("../lib/integrations/outlookCalendar.js");
-  const isRunning = isOutlookProcessRunning();
+  const workspaceId = "1a39970a-abf0-48c3-8b89-08b669e80bbe";
+  const { getClientAppHealth } = await import("../lib/integrations/appHealthService.js");
+  const health = await getClientAppHealth(workspaceId);
+  const isRunning = health.apps.outlook.running;
   res.json({
     platform: process.platform,
     isDesktopAvailable: process.platform === "win32",
     isRunning,
+    lastCheckedAt: health.lastCheckedAt,
     account: "deepak.paranjape@kentplc.com",
     message: isRunning
-      ? "Outlook desktop app is active and ready for sync."
-      : "Outlook is not currently running. Please open the Outlook desktop app to allow sync.",
+      ? "Outlook desktop app is active and syncing your upcoming 7-day calendar."
+      : "Outlook is not currently running on your workstation. Please open the Outlook desktop app to allow calendar sync.",
   });
 });
 
-// POST sync Outlook Calendar meetings into atlas_live_meetings
+// POST sync Outlook Calendar meetings (next 7 days only) into atlas_live_meetings
 router.post("/atlas/integrations/outlook/calendar/sync", async (req, res): Promise<void> => {
   const ctx = await workspaceContext(req, res);
   if (!ctx) return;
 
   const targetEmail = (req.body?.targetEmail || req.body?.accountEmail || req.body?.email || ctx.ownerEmail || "deepak.paranjape@kentplc.com").trim().toLowerCase();
-  const daysAhead = Number(req.body?.daysAhead) || 14;
+  const requestedDays = Number(req.body?.daysAhead);
+  const daysAhead = requestedDays > 0 && requestedDays <= 7 ? requestedDays : 7;
 
   if (process.platform === "win32") {
     const { syncOutlookCalendar, isOutlookProcessRunning } = await import("../lib/integrations/outlookCalendar.js");
@@ -464,16 +468,66 @@ router.post("/atlas/integrations/outlook/calendar/sync", async (req, res): Promi
     }
 
     const result = await syncOutlookCalendar(ctx.workspaceId, daysAhead, targetEmail);
-    res.json(result);
+    res.json({
+      ...result,
+      count: result.added ?? 0,
+    });
     return;
   }
 
-  // Cloud/Render notice:
-  res.status(400).json({
-    success: false,
-    error: "Calendar synchronization from your signed-in corporate Outlook profile runs directly from your Windows workstation via sync_outlook_to_cloud.bat or the local desktop runner (no corporate IT admin consent needed).",
-    requiresWorkstation: true,
-  });
+  // Cloud / Render environment: try MS Graph if configured, otherwise refresh cloud-synced 7-day calendar from workstation companion
+  const msGraph = getMSGraphConfig();
+  if (msGraph.accessToken || (msGraph.clientId && msGraph.clientSecret)) {
+    const graphResult = await fetchLiveTeamsMeetings(ctx.workspaceId, ctx.userId);
+    if (graphResult.success) {
+      res.json(graphResult);
+      return;
+    }
+  }
+
+  try {
+    const { getClientAppHealth } = await import("../lib/integrations/appHealthService.js");
+    const health = await getClientAppHealth(ctx.workspaceId);
+    const { atlasLiveMeetingsTable } = await import("@workspace/db");
+
+    const allMeetings = await db
+      .select({
+        id: atlasLiveMeetingsTable.id,
+        scheduledAt: atlasLiveMeetingsTable.scheduledAt,
+        botStatus: atlasLiveMeetingsTable.botStatus,
+      })
+      .from(atlasLiveMeetingsTable)
+      .where(eq(atlasLiveMeetingsTable.workspaceId, ctx.workspaceId));
+
+    const nowMs = Date.now();
+    const minMs = nowMs - 60 * 60 * 1000;
+    const maxMs = nowMs + daysAhead * 24 * 60 * 60 * 1000;
+    const upcomingCount = allMeetings.filter((m) => {
+      if (m.botStatus === "in_call") return true;
+      if (!m.scheduledAt) return false;
+      const t = new Date(m.scheduledAt).getTime();
+      return !Number.isNaN(t) && t >= minMs && t <= maxMs;
+    }).length;
+
+    const alertMessage = !health.apps.outlook.running
+      ? `Microsoft Outlook (OUTLOOK.EXE) is currently closed on your Windows workstation. Please open Outlook (${targetEmail}) so the background workstation companion automatically syncs your upcoming ${daysAhead}-day calendar into the cloud.`
+      : "";
+
+    res.json({
+      success: true,
+      isCloud: true,
+      daysAhead,
+      count: upcomingCount,
+      upcomingCount,
+      alertMessage,
+      health,
+    });
+  } catch (err: any) {
+    res.status(500).json({
+      success: false,
+      error: err?.message || "Failed to refresh cloud calendar meetings.",
+    });
+  }
 });
 
 // GET universal sync status across all workspaces

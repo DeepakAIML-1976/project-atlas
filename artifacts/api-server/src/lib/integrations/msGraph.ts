@@ -405,38 +405,73 @@ export async function fetchLiveTeamsMeetings(
       }
     }
 
-    // 2. Fetch calendar events endpoint (for scheduled Teams meetings)
-    const calendarRes = await fetch(`https://graph.microsoft.com/v1.0/users/${encodeURIComponent(userTarget)}/calendar/events?$top=20&$orderby=start/dateTime desc`, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Accept: "application/json",
+    // 2. Fetch calendarView endpoint scoped to the upcoming 7 days only
+    const nowIso = new Date().toISOString();
+    const nextWeekIso = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+    const calendarRes = await fetch(
+      `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(userTarget)}/calendarView?startDateTime=${encodeURIComponent(nowIso)}&endDateTime=${encodeURIComponent(nextWeekIso)}&$top=50&$orderby=start/dateTime asc`,
+      {
+        headers: {
+          Authorization: `Bearer ${token}`,
+          Accept: "application/json",
+        },
       },
-    });
+    );
 
     if (calendarRes.ok) {
       const calData = (await calendarRes.json()) as {
         value: Array<{
           id: string;
           subject: string;
+          isCancelled?: boolean;
+          start?: { dateTime?: string; timeZone?: string };
+          location?: { displayName?: string };
           isOnlineMeeting?: boolean;
           onlineMeeting?: { joinUrl?: string };
           webLink?: string;
         }>;
       };
 
+      const existing = await db
+        .select({
+          meetingTitle: atlasLiveMeetingsTable.meetingTitle,
+          scheduledAt: atlasLiveMeetingsTable.scheduledAt,
+        })
+        .from(atlasLiveMeetingsTable)
+        .where(eq(atlasLiveMeetingsTable.workspaceId, workspaceId));
+
+      const existingKeys = new Set(
+        existing.map(
+          (m) =>
+            `${(m.meetingTitle || "").trim().toLowerCase()}:::${m.scheduledAt ? new Date(m.scheduledAt).toISOString() : ""}`,
+        ),
+      );
+
       for (const event of calData.value ?? []) {
-        const joinUrl = event.onlineMeeting?.joinUrl || event.webLink;
+        if (event.isCancelled) continue;
+        const subject = event.subject || "Live MS Teams / Outlook Meeting";
+        const startRaw = event.start?.dateTime;
+        const scheduledAt = startRaw
+          ? new Date(startRaw.endsWith("Z") || /[+-]\d{2}:\d{2}$/.test(startRaw) ? startRaw : `${startRaw}Z`)
+          : new Date();
+        const key = `${subject.trim().toLowerCase()}:::${scheduledAt.toISOString()}`;
+        if (existingKeys.has(key)) continue;
+
+        const joinUrl = event.onlineMeeting?.joinUrl || event.webLink || null;
         const [newMeeting] = await db
           .insert(atlasLiveMeetingsTable)
           .values({
             workspaceId,
-            meetingTitle: event.subject || "Live MS Teams / Outlook Meeting",
+            meetingTitle: subject,
             platform: "teams",
             meetingUrl: joinUrl,
+            location: event.location?.displayName || null,
+            scheduledAt,
             botStatus: "idle",
             botDisplayName: "Deepak's AI Representative (Atlas)",
           })
           .returning();
+        existingKeys.add(key);
         syncedMeetings.push(newMeeting);
       }
     }

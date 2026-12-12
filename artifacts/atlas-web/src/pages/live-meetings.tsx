@@ -80,6 +80,7 @@ export function LiveMeetings() {
     queryFn: async () => {
       return apiFetch<{ liveMeetings: LiveMeeting[] }>('/api/atlas/live-meetings');
     },
+    refetchInterval: 30000,
   });
 
   const accountsQuery = useQuery<{ accounts: LinkedAccount[] }>({
@@ -98,7 +99,7 @@ export function LiveMeetings() {
     enabled: !!selectedMeetingId,
   });
 
-  const [filterTab, setFilterTab] = useState<'all' | 'scheduled' | 'week' | 'in_call'>('all');
+  const [filterTab, setFilterTab] = useState<'week' | 'scheduled' | 'in_call'>('week');
 
   const outlookStatusQuery = useQuery<{
     platform: string;
@@ -119,12 +120,20 @@ export function LiveMeetings() {
       return apiFetch<any>('/api/atlas/integrations/outlook/calendar/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ daysAhead: 14 }),
+        body: JSON.stringify({ daysAhead: 7 }),
       });
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
-      alert(`Outlook Calendar Sync Complete!\n\nIngested ${data.count || 0} active meetings from Outlook calendar into your digital twin.`);
+      if (data.alertMessage) {
+        alert(`Outlook Calendar Status Notice:\n\n${data.alertMessage}\n\nCurrently showing ${data.upcomingCount ?? data.count ?? 0} meeting(s) for the next 7 days.`);
+      } else if (data.isCloud) {
+        alert(`Outlook Calendar Refreshed (Next 7 Days)!\n\nShowing ${data.upcomingCount ?? data.count ?? 0} upcoming meeting(s) synced continuously from your workstation Outlook desktop app.`);
+      } else {
+        const added = data.added ?? data.count ?? 0;
+        const scanned = data.scanned ?? added;
+        alert(`Outlook Calendar Sync Complete (Next 7 Days)!\n\nScanned ${scanned} upcoming meeting(s) | Added ${added} new meeting(s).`);
+      }
     },
     onError: (err: any) => {
       alert(`Calendar Sync Notice: ${err.message}`);
@@ -256,18 +265,23 @@ export function LiveMeetings() {
   if (meetingsQuery.isLoading) return <Load count={4} />;
   if (meetingsQuery.isError) return <ErrorState retry={() => meetingsQuery.refetch()} />;
 
-  const meetings = meetingsQuery.data?.liveMeetings ?? [];
+  const rawMeetings = meetingsQuery.data?.liveMeetings ?? [];
   const linkedAccounts = accountsQuery.data?.accounts ?? [];
+
+  // Strictly display meetings for the next 7 days only (plus any active in-call session)
+  const nowMs = Date.now();
+  const minWindowMs = nowMs - 60 * 60 * 1000;
+  const maxWindowMs = nowMs + 7 * 24 * 60 * 60 * 1000;
+  const meetings = rawMeetings.filter((m) => {
+    if (m.botStatus === 'in_call') return true;
+    if (!m.scheduledAt) return false;
+    const t = new Date(m.scheduledAt).getTime();
+    return !Number.isNaN(t) && t >= minWindowMs && t <= maxWindowMs;
+  });
 
   const filteredMeetings = meetings.filter((m) => {
     if (filterTab === 'scheduled') return m.botStatus === 'scheduled';
     if (filterTab === 'in_call') return m.botStatus === 'in_call';
-    if (filterTab === 'week') {
-      if (!m.scheduledAt) return false;
-      const d = new Date(m.scheduledAt).getTime();
-      const now = Date.now();
-      return d >= now - 86400000 && d <= now + 7 * 86400000;
-    }
     return true;
   });
 
@@ -425,7 +439,7 @@ export function LiveMeetings() {
         {/* Left Column: Meeting Sessions List */}
         <div>
           <div className="section-heading" style={{ marginTop: 0 }}>
-            <h2>Upcoming & Active Meetings ({filteredMeetings.length})</h2>
+            <h2>Upcoming Meetings — Next 7 Days ({filteredMeetings.length})</h2>
             <span>OUTLOOK & TEAMS SYNC</span>
           </div>
 
@@ -433,11 +447,11 @@ export function LiveMeetings() {
           <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap' }}>
             <button
               type="button"
-              className={`btn ${filterTab === 'all' ? 'btn-primary' : 'btn-outline'}`}
+              className={`btn ${filterTab === 'week' ? 'btn-primary' : 'btn-outline'}`}
               style={{ fontSize: 12, padding: '4px 10px' }}
-              onClick={() => setFilterTab('all')}
+              onClick={() => setFilterTab('week')}
             >
-              All Meetings ({meetings.length})
+              📅 Next 7 Days ({meetings.length})
             </button>
             <button
               type="button"
@@ -446,19 +460,6 @@ export function LiveMeetings() {
               onClick={() => setFilterTab('scheduled')}
             >
               🤖 Scheduled for Bot ({meetings.filter((m) => m.botStatus === 'scheduled').length})
-            </button>
-            <button
-              type="button"
-              className={`btn ${filterTab === 'week' ? 'btn-primary' : 'btn-outline'}`}
-              style={{ fontSize: 12, padding: '4px 10px' }}
-              onClick={() => setFilterTab('week')}
-            >
-              📅 Next 7 Days ({meetings.filter((m) => {
-                if (!m.scheduledAt) return false;
-                const d = new Date(m.scheduledAt).getTime();
-                const now = Date.now();
-                return d >= now - 86400000 && d <= now + 7 * 86400000;
-              }).length})
             </button>
             <button
               type="button"

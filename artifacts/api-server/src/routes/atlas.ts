@@ -1823,11 +1823,23 @@ router.get("/atlas/live-meetings", async (req, res): Promise<void> => {
     const context = await workspaceContext(req, res);
     if (!context) return;
 
-    const liveMeetings = await db
+    const allMeetings = await db
       .select()
       .from(atlasLiveMeetingsTable)
       .where(eq(atlasLiveMeetingsTable.workspaceId, context.workspaceId))
       .orderBy(asc(atlasLiveMeetingsTable.scheduledAt), desc(atlasLiveMeetingsTable.createdAt));
+
+    // Only display upcoming meetings for the next 7 days (plus any currently active in-call session)
+    const nowMs = Date.now();
+    const minWindowMs = nowMs - 60 * 60 * 1000; // allow ongoing meetings that started up to 1h ago
+    const maxWindowMs = nowMs + 7 * 24 * 60 * 60 * 1000;
+
+    const liveMeetings = allMeetings.filter((m) => {
+      if (m.botStatus === "in_call") return true;
+      if (!m.scheduledAt) return false;
+      const t = new Date(m.scheduledAt).getTime();
+      return !Number.isNaN(t) && t >= minWindowMs && t <= maxWindowMs;
+    });
 
     res.json(GetLiveMeetingsResponse.parse({ liveMeetings }));
   } catch (err: any) {
