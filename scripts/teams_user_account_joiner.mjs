@@ -90,20 +90,150 @@ async function recordCaptionTrigger(workspaceId, meetingId, speaker, text) {
   }
 }
 
+/**
+ * Patch Chromium/Edge profile Preferences BEFORE launch so the browser NEVER pops up
+ * "This site is trying to open Microsoft Teams" or silently hands off to ms-teams.exe.
+ */
+function disableExternalTeamsProtocolInProfile() {
+  try {
+    const defaultDir = path.join(PROFILE_DIR, "Default");
+    fs.mkdirSync(defaultDir, { recursive: true });
+    const prefPath = path.join(defaultDir, "Preferences");
+    let prefs = {};
+    if (fs.existsSync(prefPath)) {
+      try {
+        prefs = JSON.parse(fs.readFileSync(prefPath, "utf8"));
+      } catch {
+        prefs = {};
+      }
+    }
+
+    if (!prefs.protocol_handler || typeof prefs.protocol_handler !== "object") {
+      prefs.protocol_handler = {};
+    }
+    if (!prefs.protocol_handler.excluded_schemes || typeof prefs.protocol_handler.excluded_schemes !== "object") {
+      prefs.protocol_handler.excluded_schemes = {};
+    }
+
+    // Block all Teams desktop URI schemes inside this web profile
+    prefs.protocol_handler.excluded_schemes["msteams"] = true;
+    prefs.protocol_handler.excluded_schemes["web+msteams"] = true;
+    prefs.protocol_handler.excluded_schemes["ms-teams"] = true;
+    prefs.protocol_handler.excluded_schemes["msteams-live"] = true;
+
+    // Remove any previously saved "Always allow teams.microsoft.com to open links of this type"
+    if (prefs.protocol_handler.allowed_origin_protocol_pairs) {
+      delete prefs.protocol_handler.allowed_origin_protocol_pairs["https://teams.microsoft.com"];
+      delete prefs.protocol_handler.allowed_origin_protocol_pairs["https://teams.live.com"];
+    }
+
+    fs.writeFileSync(prefPath, JSON.stringify(prefs), "utf8");
+    console.log("[TeamsJoiner] Sanitized Edge/Chrome profile protocol_handler to suppress 'Open Microsoft Teams' dialog.");
+  } catch (err) {
+    console.warn("[TeamsJoiner] Could not update browser protocol preferences:", err?.message || err);
+  }
+}
+
+/**
+ * Fallback Windows UIA guard: if Edge/Chrome STILL displays a native OS modal dialog
+ * ("This site is trying to open Microsoft Teams [Open] [Cancel]"), click Cancel immediately
+ * so Playwright is never blocked.
+ */
+function dismissNativeBrowserProtocolDialog() {
+  if (process.platform !== "win32") return Promise.resolve(false);
+  const ps = `
+$ErrorActionPreference = "SilentlyContinue"
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+
+$pids = @(Get-Process -Name msedge, chrome, chromium | Select-Object -ExpandProperty Id)
+if ($pids.Count -eq 0) { Write-Output "NO_BROWSER"; exit 0 }
+
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$winCond = New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::Window
+)
+$windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+foreach ($w in $windows) {
+  if ($pids -notcontains $w.Current.ProcessId) { continue }
+  $paneCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Button
+  )
+  $textCond = New-Object System.Windows.Automation.PropertyCondition(
+    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+    [System.Windows.Automation.ControlType]::Text
+  )
+  $texts = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
+  $hasProtocolPrompt = $false
+  foreach ($t in $texts) {
+    $tn = ""
+    try { $tn = [string]$t.Current.Name } catch { }
+    if ($tn -match "trying to open Microsoft Teams|wants to open this application|open links of this type") {
+      $hasProtocolPrompt = $true
+      break
+    }
+  }
+  if ($hasProtocolPrompt) {
+    $buttons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $paneCond)
+    foreach ($b in $buttons) {
+      $bn = ""
+      try { $bn = [string]$b.Current.Name } catch { }
+      if ($bn -eq "Cancel") {
+        try {
+          $inv = $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
+          $inv.Invoke()
+          Write-Output "DISMISSED_CANCEL"
+          exit 0
+        } catch { }
+      }
+    }
+  }
+}
+Write-Output "NONE"
+`;
+  return new Promise((resolve) => {
+    const encoded = Buffer.from(ps, "utf16le").toString("base64");
+    const child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+      { windowsHide: true },
+    );
+    let out = "";
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      resolve(false);
+    }, 6000);
+    child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.on("close", () => {
+      clearTimeout(timer);
+      const dismissed = out.includes("DISMISSED_CANCEL");
+      if (dismissed) {
+        console.log("[TeamsJoiner] Auto-dismissed native browser 'Open Microsoft Teams' dialog via Cancel.");
+      }
+      resolve(dismissed);
+    });
+  });
+}
+
 async function launchPersistentBrowser(headless = false) {
   const { chromium } = requireRoot("playwright");
   fs.mkdirSync(PROFILE_DIR, { recursive: true });
+  disableExternalTeamsProtocolInProfile();
 
   const commonOpts = {
     headless,
     viewport: { width: 1280, height: 800 },
     permissions: ["microphone", "camera"],
+    ignoreDefaultArgs: ["--enable-automation"],
     args: [
       "--use-fake-ui-for-media-stream",
       "--use-fake-device-for-media-stream",
       "--disable-notifications",
       "--no-first-run",
       "--no-default-browser-check",
+      "--disable-features=ExternalProtocolDialog",
     ],
   };
 
@@ -113,6 +243,45 @@ async function launchPersistentBrowser(headless = false) {
         PROFILE_DIR,
         channel ? { ...commonOpts, channel } : commonOpts,
       );
+
+      // Neutralize any JS attempt by teams.microsoft.com to invoke msteams:// or web+msteams://
+      await ctx.addInitScript(() => {
+        const isTeamsProto = (val) =>
+          typeof val === "string" && /^\s*(web\+)?ms-?teams/i.test(val);
+
+        const origOpen = window.open;
+        window.open = function (url, ...rest) {
+          if (isTeamsProto(url)) return null;
+          return origOpen.call(this, url, ...rest);
+        };
+
+        const origSetAttr = Element.prototype.setAttribute;
+        Element.prototype.setAttribute = function (name, value) {
+          if ((name === "src" || name === "href") && isTeamsProto(String(value))) {
+            return;
+          }
+          return origSetAttr.call(this, name, value);
+        };
+
+        const iframeSrcDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, "src");
+        if (iframeSrcDesc && iframeSrcDesc.set) {
+          Object.defineProperty(HTMLIFrameElement.prototype, "src", {
+            get: iframeSrcDesc.get,
+            set(v) {
+              if (isTeamsProto(String(v))) return;
+              return iframeSrcDesc.set.call(this, v);
+            },
+            configurable: true,
+          });
+        }
+
+        const origAnchorClick = HTMLAnchorElement.prototype.click;
+        HTMLAnchorElement.prototype.click = function () {
+          if (isTeamsProto(this.href || this.getAttribute("href") || "")) return;
+          return origAnchorClick.call(this);
+        };
+      });
+
       console.log(`[TeamsJoiner] Launched persistent browser (${channel || "bundled-chromium"}) using profile: ${PROFILE_DIR}`);
       return ctx;
     } catch (err) {
@@ -141,9 +310,6 @@ async function runSetupLogin() {
   await pool.end();
 }
 
-/**
- * Helper: collect all active targets (all open tabs and all their frames).
- */
 function getAllFrames(context) {
   const frames = [];
   for (const p of context.pages()) {
@@ -155,10 +321,6 @@ function getAllFrames(context) {
   return frames;
 }
 
-/**
- * Helper: find first visible locator across all open pages and iframes.
- * Uses count() + isVisible() inside a real polling loop (since isVisible() does NOT wait on its own).
- */
 async function findVisibleAcrossFrames(context, selectors) {
   const targets = getAllFrames(context);
   for (const { page, frame } of targets) {
@@ -174,9 +336,6 @@ async function findVisibleAcrossFrames(context, selectors) {
   return null;
 }
 
-/**
- * Helper: robustly click a button (normal click -> force click -> DOM click fallback).
- */
 async function robustClick(locator, label) {
   try {
     await locator.scrollIntoViewIfNeeded({ timeout: 2000 }).catch(() => {});
@@ -207,20 +366,35 @@ async function disableMediaBeforeJoin(frame) {
       try {
         const el = frame.locator(sel).first();
         if ((await el.count()) === 0 || !(await el.isVisible())) continue;
-        const checked = await el.getAttribute("aria-checked").catch(() => null);
-        const pressed = await el.getAttribute("aria-pressed").catch(() => null);
-        const title = ((await el.getAttribute("title").catch(() => "")) || "").toLowerCase();
-        const ariaLabel = ((await el.getAttribute("aria-label").catch(() => "")) || "").toLowerCase();
+
+        const state = await el
+          .evaluate((node) => {
+            const input = node.tagName === "INPUT" ? node : node.querySelector('input[type="checkbox"]');
+            const checkedProp = input ? Boolean(input.checked) : null;
+            const ariaChecked = node.getAttribute("aria-checked") || (input && input.getAttribute("aria-checked"));
+            const ariaPressed = node.getAttribute("aria-pressed");
+            const title = (node.getAttribute("title") || "").toLowerCase();
+            const ariaLabel = (node.getAttribute("aria-label") || "").toLowerCase();
+            return { checkedProp, ariaChecked, ariaPressed, title, ariaLabel };
+          })
+          .catch(() => null);
+
+        if (!state) continue;
+
         const isCurrentlyOn =
-          checked === "true" ||
-          pressed === "true" ||
-          title.includes("turn camera off") ||
-          ariaLabel.includes("turn camera off") ||
-          ((title.includes("mute") || ariaLabel.includes("mute")) &&
-            !title.includes("unmute") &&
-            !ariaLabel.includes("unmute"));
+          state.checkedProp === true ||
+          state.ariaChecked === "true" ||
+          state.ariaPressed === "true" ||
+          state.title.includes("turn camera off") ||
+          state.ariaLabel.includes("turn camera off") ||
+          ((state.title.includes("mute") || state.ariaLabel.includes("mute")) &&
+            !state.title.includes("unmute") &&
+            !state.ariaLabel.includes("unmute"));
+
         if (isCurrentlyOn) {
           await robustClick(el, `disable ${label}`);
+        } else {
+          console.log(`[TeamsJoiner] ${label} already off/muted.`);
         }
         return;
       } catch {}
@@ -231,8 +405,8 @@ async function disableMediaBeforeJoin(frame) {
     [
       '[data-tid="toggle-video"]',
       'input[data-tid="toggle-video"]',
-      'button[aria-label*="camera" i]',
       '[role="switch"][aria-label*="camera" i]',
+      'button[aria-label*="camera" i]',
     ],
     "camera",
   );
@@ -240,16 +414,32 @@ async function disableMediaBeforeJoin(frame) {
     [
       '[data-tid="toggle-mute"]',
       'input[data-tid="toggle-mute"]',
+      '[role="switch"][aria-label*="mic" i]',
+      '[role="switch"][aria-label*="microphone" i]',
+      'input[type="checkbox"][aria-label*="mic" i]',
       'button[aria-label*="microphone" i]',
       'button[aria-label*="mute" i]',
-      '[role="switch"][aria-label*="mic" i]',
     ],
     "microphone",
   );
 }
 
+function addWebJoinHint(url) {
+  try {
+    const u = new URL(url);
+    if (u.hostname.includes("teams.microsoft.com") && u.pathname.includes("/l/meetup-join/")) {
+      if (!u.searchParams.has("webjoin")) {
+        u.searchParams.set("webjoin", "true");
+      }
+      return u.toString();
+    }
+  } catch {}
+  return url;
+}
+
 async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure }) {
-  console.log(`[TeamsJoiner] Mode: teams_web_auth | Account: ${ownerEmail} | Meeting: ${meetingUrl}`);
+  const targetUrl = addWebJoinHint(meetingUrl);
+  console.log(`[TeamsJoiner] Mode: teams_web_auth | Account: ${ownerEmail} | Meeting: ${targetUrl}`);
   await updateMeetingState(meetingId, {
     alarm_status: "joining",
     bot_display_name: ownerEmail,
@@ -259,9 +449,11 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
   const context = await launchPersistentBrowser(false);
   try {
     const page = context.pages()[0] || (await context.newPage());
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
 
-    // Suppress external protocol prompts (e.g. "Open Microsoft Teams?") so browser stays on web
-    await page.goto(meetingUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    // Immediately check & dismiss any native external protocol prompt just in case
+    await page.waitForTimeout(1200);
+    await dismissNativeBrowserProtocolDialog();
 
     const continueBrowserSelectors = [
       'button:has-text("Continue on this browser")',
@@ -304,13 +496,14 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
     let activeFrame = page.mainFrame();
     let loginNotified = false;
     let joinClickAttempts = 0;
+    let continueBrowserClicks = 0;
 
-    // Poll up to 90 seconds (Teams Web v2 SPA + SSO redirects can take 15-35s!)
-    const deadlineMs = Date.now() + 90_000;
+    // Poll up to 120 seconds across ALL tabs and iframes until actually inside the meeting room / lobby
+    const deadlineMs = Date.now() + 120_000;
     while (Date.now() < deadlineMs) {
       await page.waitForTimeout(1500);
 
-      // 1. Check if we are already inside the call or waiting in lobby
+      // 1. Confirm if we already entered the call or lobby
       const inCallHit = await findVisibleAcrossFrames(context, inCallOrLobbySelectors);
       if (inCallHit) {
         activePage = inCallHit.page;
@@ -320,11 +513,16 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         break;
       }
 
-      // 2. Check if launcher page asks "Continue on this browser"
+      // 2. If launcher page shows "Continue on this browser", dismiss any native dialog first then click it
       const browserHit = await findVisibleAcrossFrames(context, continueBrowserSelectors);
       if (browserHit) {
+        if (continueBrowserClicks > 0) {
+          // If the button is still visible after a click, ensure no native Edge modal is blocking input
+          await dismissNativeBrowserProtocolDialog();
+        }
         await robustClick(browserHit.locator, "Continue on this browser");
-        await page.waitForTimeout(2500);
+        continueBrowserClicks++;
+        await page.waitForTimeout(3000);
         continue;
       }
 
@@ -335,7 +533,6 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         return u.includes("login.microsoftonline.com") || u.includes("login.live.com");
       });
       if (anyLoginPage) {
-        // Click saved account tile if shown ("Pick an account")
         const accountTile = anyLoginPage
           .locator(`[data-test-id="${ownerEmail}"], div[role="button"]:has-text("${ownerEmail}"), small:has-text("${ownerEmail}")`)
           .first();
@@ -345,7 +542,6 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
           continue;
         }
 
-        // Click "Stay signed in? -> Yes"
         const staySignedInYes = anyLoginPage.locator('#idSIButton9[value="Yes"], button:has-text("Yes")').first();
         const kmsiHeading = anyLoginPage.locator('text=/Stay signed in/i').first();
         if (
@@ -358,7 +554,6 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
           continue;
         }
 
-        // If full login/MFA form is shown, prefill email and alert user once
         if (!loginNotified) {
           loginNotified = true;
           console.warn("[TeamsJoiner] Microsoft SSO / MFA sign-in required in persistent Teams Web profile.");
@@ -389,28 +584,35 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         continue;
       }
 
-      // 5. Look for the pre-join "Join now" button across all open tabs and iframes!
+      // 5. Look for the pre-join "Join now" button across ALL open tabs and iframes
       const joinHit = await findVisibleAcrossFrames(context, joinSelectors);
       if (joinHit) {
         activePage = joinHit.page;
         activeFrame = joinHit.frame;
-        console.log(`[TeamsJoiner] Found Join button via '${joinHit.selector}' on ${activePage.url()}`);
 
-        // Mute mic and turn off camera right before clicking Join now
-        if (joinClickAttempts === 0) {
-          await disableMediaBeforeJoin(activeFrame);
-          await activePage.waitForTimeout(600);
+        // Wait until button is actually enabled (Teams disables Join now briefly while initializing audio)
+        const isDisabled = await joinHit.locator.isDisabled().catch(() => false);
+        if (isDisabled) {
+          console.log("[TeamsJoiner] 'Join now' visible but initializing (disabled) — waiting...");
+          continue;
         }
 
-        // Re-locate and click Join now
+        console.log(`[TeamsJoiner] Found enabled Join button via '${joinHit.selector}' on ${activePage.url()}`);
+
+        if (joinClickAttempts === 0) {
+          await disableMediaBeforeJoin(activeFrame);
+          await activePage.waitForTimeout(500);
+        }
+
+        // Bring browser tab to front and click Join now
+        await activePage.bringToFront().catch(() => {});
         const clicked = await robustClick(joinHit.locator, "Join now");
         if (clicked) {
           clickedJoin = true;
           joinClickAttempts++;
-          await activePage.waitForTimeout(3500);
+          await activePage.waitForTimeout(3000);
         }
 
-        // If button is still there after 3 attempts, try pressing Enter while focused
         if (joinClickAttempts >= 2) {
           try {
             await joinHit.locator.focus();
@@ -420,7 +622,7 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         continue;
       }
 
-      // 6. If a "Sign in" button appears on a Teams guest pre-join screen (not signed in yet!), click it instead of joining as guest
+      // 6. If Teams Web pre-join shows a "Sign in" button (unauthenticated), click it to authenticate with user's corporate account
       const signInBtn = await findVisibleAcrossFrames(context, [
         'button[data-tid="prejoin-signin-button"]',
         'a:has-text("Sign in")',
@@ -434,7 +636,6 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
     }
 
     if (!enteredCall && !clickedJoin) {
-      // Log diagnostic info about what buttons WERE visible so troubleshooting is instant
       const visibleButtons = [];
       for (const { page: p, frame: f } of getAllFrames(context)) {
         try {
@@ -464,7 +665,7 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
       joined_at: new Date(),
       last_alarm_error: null,
     });
-    console.log("[TeamsJoiner] Meeting status updated to IN_CALL in database!");
+    console.log("[TeamsJoiner] Entered meeting room! Status updated to IN_CALL in database.");
 
     // Optional disclosure note in meeting chat
     if (postDisclosure) {
@@ -544,7 +745,6 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         break;
       }
 
-      // Scrape live captions across all frames
       for (const { frame } of getAllFrames(context)) {
         try {
           const captionItems = await frame
@@ -615,10 +815,11 @@ public class AtlasWin32 {
 "@
 
 function Click-Element($el) {
+  $clicked = $false
   try {
     $inv = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     $inv.Invoke()
-    return $true
+    $clicked = $true
   } catch { }
   try {
     $rect = $el.Current.BoundingRectangle
@@ -630,14 +831,16 @@ function Click-Element($el) {
       [AtlasWin32]::mouse_event(0x0002, 0, 0, 0, 0)
       Start-Sleep -Milliseconds 60
       [AtlasWin32]::mouse_event(0x0004, 0, 0, 0, 0)
-      return $true
+      $clicked = $true
     }
   } catch { }
-  return $false
+  return $clicked
 }
 
 $deepLink = $env:ATLAS_TEAMS_DEEPLINK
 $webUrl = $env:ATLAS_TEAMS_WEBURL
+$postDisclosure = $env:ATLAS_POST_DISCLOSURE -eq "true"
+$disclosureMsg = $env:ATLAS_DISCLOSURE_MSG
 
 try {
   Start-Process $deepLink
@@ -645,58 +848,87 @@ try {
   Start-Process $webUrl
 }
 
-Start-Sleep -Seconds 5
+Start-Sleep -Seconds 4
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $joined = $false
+$joinedWin = $null
 
-for ($attempt = 0; $attempt -lt 22; $attempt++) {
+for ($attempt = 0; $attempt -lt 30; $attempt++) {
+  $teamsPids = @(Get-Process -Name "ms-teams", "Teams" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
   $winCond = New-Object System.Windows.Automation.PropertyCondition(
     [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
     [System.Windows.Automation.ControlType]::Window
   )
   $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
   foreach ($w in $windows) {
-    $name = ""
-    try { $name = [string]$w.Current.Name } catch { }
-    if ($name -notmatch "Teams|Microsoft Teams") { continue }
-
-    try {
-      $hwnd = [IntPtr]$w.Current.NativeWindowHandle
-      if ($hwnd -ne [IntPtr]::Zero) {
-        [AtlasWin32]::ShowWindow($hwnd, 9) | Out-Null
-        [AtlasWin32]::SetForegroundWindow($hwnd) | Out-Null
-      }
-    } catch { }
+    $wpid = 0
+    $wname = ""
+    try { $wpid = $w.Current.ProcessId; $wname = [string]$w.Current.Name } catch { }
+    if (($teamsPids -notcontains $wpid) -and ($wname -notmatch "Teams|Microsoft Teams")) { continue }
 
     $btnCond = New-Object System.Windows.Automation.PropertyCondition(
       [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
       [System.Windows.Automation.ControlType]::Button
     )
+    $chkCond = New-Object System.Windows.Automation.PropertyCondition(
+      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+      [System.Windows.Automation.ControlType]::CheckBox
+    )
     $buttons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $checks = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $chkCond)
 
-    # Disable camera and mute mic first
+    # Locate Join now button first so we know we are on the pre-join window
+    $joinBtn = $null
+    foreach ($b in $buttons) {
+      $bn = ""
+      try { $bn = [string]$b.Current.Name } catch { }
+      if ($bn -match "^(Join now|Join meeting)$" -or $bn -match "^Join now") {
+        $joinBtn = $b
+        break
+      }
+    }
+    if (-not $joinBtn) { continue }
+
+    # Bring the pre-join window to the foreground
+    try {
+      $hwnd = [IntPtr]$w.Current.NativeWindowHandle
+      if ($hwnd -ne [IntPtr]::Zero) {
+        [AtlasWin32]::ShowWindow($hwnd, 9) | Out-Null
+        [AtlasWin32]::SetForegroundWindow($hwnd) | Out-Null
+        Start-Sleep -Milliseconds 300
+      }
+    } catch { }
+
+    # Turn OFF camera/mic toggle switches ONLY if currently ON
+    foreach ($c in $checks) {
+      $cn = ""
+      try { $cn = [string]$c.Current.Name } catch { }
+      if ($cn -match "mic|microphone|camera|video") {
+        try {
+          $tp = $c.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+          if ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
+            $tp.Toggle()
+            Start-Sleep -Milliseconds 300
+          }
+        } catch { }
+      }
+    }
     foreach ($b in $buttons) {
       $bn = ""
       try { $bn = [string]$b.Current.Name } catch { }
       if ($bn -match "^(Turn camera off|Mute mic|Mute microphone)") {
         Click-Element $b | Out-Null
-        Start-Sleep -Milliseconds 350
+        Start-Sleep -Milliseconds 300
       }
     }
 
-    # Click "Join now" or "Join meeting"
-    foreach ($b in $buttons) {
-      $bn = ""
-      try { $bn = [string]$b.Current.Name } catch { }
-      if ($bn -match "^(Join now|Join meeting)$" -or $bn -match "^Join now") {
-        if (Click-Element $b) {
-          $joined = $true
-          break
-        }
-      }
+    # Click Join now!
+    if (Click-Element $joinBtn) {
+      $joined = $true
+      $joinedWin = $w
+      break
     }
-    if ($joined) { break }
   }
   if ($joined) { break }
   Start-Sleep -Seconds 2
