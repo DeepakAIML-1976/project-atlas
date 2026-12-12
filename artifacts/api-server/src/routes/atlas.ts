@@ -1860,7 +1860,14 @@ router.post("/atlas/live-meetings", async (req, res): Promise<void> => {
   }
 
   const targetUrl = parsed.data.meetingUrl || "https://teams.live.com/meet/9316037901950?p=SSIGbvBMKPS7lxh5OZ";
-  const sanitizedBotName = (parsed.data.botDisplayName || "Deepak AI Representative Atlas").replace(/[()'"]/g, "").trim();
+  const joinMode = parsed.data.joinMode === "teams_desktop_app" ? "teams_desktop_app" : "teams_web_auth";
+  const alarmLeadMinutes = parsed.data.alarmLeadMinutes ?? 2;
+  const postDisclosure = parsed.data.postDisclosure ?? true;
+  const scheduledAt = parsed.data.scheduledAt ? new Date(parsed.data.scheduledAt) : new Date();
+  const isFutureMeeting = scheduledAt.getTime() > Date.now() + alarmLeadMinutes * 60 * 1000;
+  const alarmAt = isFutureMeeting
+    ? new Date(scheduledAt.getTime() - alarmLeadMinutes * 60 * 1000)
+    : new Date();
 
   const [created] = await db
     .insert(atlasLiveMeetingsTable)
@@ -1869,22 +1876,33 @@ router.post("/atlas/live-meetings", async (req, res): Promise<void> => {
       meetingTitle: parsed.data.meetingTitle,
       platform: parsed.data.platform || "teams",
       meetingUrl: targetUrl,
-      botStatus: "in_call",
-      botDisplayName: sanitizedBotName,
-      joinedAt: new Date(),
+      scheduledAt,
+      botStatus: "scheduled",
+      botDisplayName: context.ownerEmail,
+      alarmAt,
+      alarmStatus: "armed",
+      alarmLeadMinutes,
+      joinMode,
+      postDisclosure,
+      lastAlarmError: null,
     })
     .returning();
 
-  // Automatically trigger the real-world Playwright browser worker to join the live call
-  try {
-    const { deployTeamsWebBrowserBot } = await import("../lib/integrations/teamsBrowserBot");
-    await deployTeamsWebBrowserBot({
-      workspaceId: context.workspaceId,
-      meetingUrl: targetUrl,
-      botDisplayName: sanitizedBotName,
-    });
-  } catch (err: any) {
-    console.warn("Browser bot background launch warning:", err?.message);
+  // If on Windows and immediate (not future), trigger user-account join right away; on cloud/future, the workstation companion alarm watcher will trigger at alarmAt.
+  if (!isFutureMeeting && process.platform === "win32") {
+    try {
+      const { deployTeamsWebBrowserBot } = await import("../lib/integrations/teamsBrowserBot");
+      await deployTeamsWebBrowserBot({
+        workspaceId: context.workspaceId,
+        liveMeetingId: created.id,
+        meetingUrl: targetUrl,
+        ownerEmail: context.ownerEmail,
+        joinMode,
+        postDisclosure,
+      });
+    } catch (err: any) {
+      console.warn("User-account Teams join launch warning:", err?.message);
+    }
   }
 
   await activity(context.workspaceId, context.userId, "created", "live_meeting", created.id);
@@ -2004,11 +2022,48 @@ router.patch("/atlas/live-meetings/:id/bot-assignment", async (req, res): Promis
 
   const { id } = req.params;
   const botStatus = req.body?.botStatus === "scheduled" ? "scheduled" : "idle";
+  const joinMode = req.body?.joinMode === "teams_desktop_app" ? "teams_desktop_app" : "teams_web_auth";
+  const requestedLead = Number(req.body?.alarmLeadMinutes);
+  const alarmLeadMinutes = Number.isFinite(requestedLead) && requestedLead >= 0 && requestedLead <= 30 ? Math.round(requestedLead) : 2;
+  const postDisclosure = typeof req.body?.postDisclosure === "boolean" ? req.body.postDisclosure : true;
+
+  const [existing] = await db
+    .select()
+    .from(atlasLiveMeetingsTable)
+    .where(
+      and(
+        eq(atlasLiveMeetingsTable.id, id),
+        eq(atlasLiveMeetingsTable.workspaceId, context.workspaceId),
+      ),
+    )
+    .limit(1);
+
+  if (!existing) {
+    res.status(404).json({ error: "Live meeting session not found" });
+    return;
+  }
+
+  let alarmAt: Date | null = null;
+  let alarmStatus = "none";
+
+  if (botStatus === "scheduled") {
+    const baseTime = existing.scheduledAt ? new Date(existing.scheduledAt).getTime() : Date.now();
+    const triggerMs = baseTime - alarmLeadMinutes * 60 * 1000;
+    alarmAt = new Date(triggerMs);
+    alarmStatus = "armed";
+  }
 
   const [updated] = await db
     .update(atlasLiveMeetingsTable)
     .set({
       botStatus,
+      botDisplayName: context.ownerEmail,
+      alarmAt,
+      alarmStatus,
+      alarmLeadMinutes,
+      joinMode,
+      postDisclosure,
+      lastAlarmError: null,
     })
     .where(
       and(
@@ -2018,12 +2073,13 @@ router.patch("/atlas/live-meetings/:id/bot-assignment", async (req, res): Promis
     )
     .returning();
 
-  if (!updated) {
-    res.status(404).json({ error: "Live meeting session not found" });
-    return;
-  }
-
-  await activity(context.workspaceId, context.userId, botStatus === "scheduled" ? "assigned_live_bot" : "unassigned_live_bot", "live_meeting", id);
+  await activity(
+    context.workspaceId,
+    context.userId,
+    botStatus === "scheduled" ? "armed_meeting_alarm" : "disarmed_meeting_alarm",
+    "live_meeting",
+    id,
+  );
 
   res.json({ success: true, meeting: updated });
 });

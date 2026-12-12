@@ -1,6 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play } from 'lucide-react';
+import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
 import { Link } from 'wouter';
@@ -15,9 +15,30 @@ interface LiveMeeting {
   botDisplayName: string;
   scheduledAt?: string | null;
   location?: string | null;
+  alarmAt?: string | null;
+  alarmStatus?: string | null;
+  alarmLeadMinutes?: number | null;
+  joinMode?: 'teams_web_auth' | 'teams_desktop_app' | string | null;
+  postDisclosure?: boolean | null;
+  lastAlarmError?: string | null;
   joinedAt?: string | null;
   leftAt?: string | null;
   createdAt: string;
+}
+
+function formatAlarmCountdown(alarmIso?: string | null, nowTs: number = Date.now()): string {
+  if (!alarmIso) return '';
+  const diffMs = new Date(alarmIso).getTime() - nowTs;
+  if (Number.isNaN(diffMs)) return '';
+  if (diffMs <= 0) return 'Triggering now…';
+  const totalMins = Math.ceil(diffMs / 60000);
+  if (totalMins < 60) return `in ${totalMins}m`;
+  const hours = Math.floor(totalMins / 60);
+  const mins = totalMins % 60;
+  if (hours < 24) return mins > 0 ? `in ${hours}h ${mins}m` : `in ${hours}h`;
+  const days = Math.floor(hours / 24);
+  const remHours = hours % 24;
+  return remHours > 0 ? `in ${days}d ${remHours}h` : `in ${days}d`;
 }
 
 interface TriggerAlert {
@@ -58,7 +79,16 @@ export function LiveMeetings() {
   const [meetingTitle, setMeetingTitle] = useState('');
   const [platform, setPlatform] = useState('teams');
   const [meetingUrl, setMeetingUrl] = useState('');
-  const [botDisplayName, setBotDisplayName] = useState("Deepak AI Representative Atlas");
+  const [manualScheduledAt, setManualScheduledAt] = useState('');
+  const [botDisplayName] = useState('deepak.paranjape@kentplc.com');
+  const [preferredJoinMode, setPreferredJoinMode] = useState<'teams_web_auth' | 'teams_desktop_app'>('teams_web_auth');
+  const [postDisclosure, setPostDisclosure] = useState(true);
+  const [clockNow, setClockNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    const id = setInterval(() => setClockNow(Date.now()), 15000);
+    return () => clearInterval(id);
+  }, []);
 
   // Account Linking Form state
   const [accountType, setAccountType] = useState<'teams_personal' | 'teams_company'>('teams_company');
@@ -156,11 +186,26 @@ export function LiveMeetings() {
   });
 
   const toggleBotAssignmentMutation = useMutation({
-    mutationFn: async ({ meetingId, newStatus }: { meetingId: string; newStatus: 'scheduled' | 'idle' }) => {
+    mutationFn: async ({
+      meetingId,
+      newStatus,
+      joinMode,
+      postDisclosure: disclosureFlag,
+    }: {
+      meetingId: string;
+      newStatus: 'scheduled' | 'idle';
+      joinMode: 'teams_web_auth' | 'teams_desktop_app';
+      postDisclosure: boolean;
+    }) => {
       return apiFetch(`/api/atlas/live-meetings/${meetingId}/bot-assignment`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ botStatus: newStatus }),
+        body: JSON.stringify({
+          botStatus: newStatus,
+          joinMode,
+          alarmLeadMinutes: 2,
+          postDisclosure: disclosureFlag,
+        }),
       });
     },
     onSuccess: () => {
@@ -211,7 +256,15 @@ export function LiveMeetings() {
   });
 
   const deployMutation = useMutation({
-    mutationFn: async (payload: { meetingTitle: string; platform: string; meetingUrl?: string; botDisplayName: string }) => {
+    mutationFn: async (payload: {
+      meetingTitle: string;
+      platform: string;
+      meetingUrl?: string;
+      scheduledAt?: string;
+      joinMode: 'teams_web_auth' | 'teams_desktop_app';
+      alarmLeadMinutes: number;
+      postDisclosure: boolean;
+    }) => {
       return apiFetch('/api/atlas/live-meetings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -224,7 +277,14 @@ export function LiveMeetings() {
       setSelectedMeetingId(data.id);
       setMeetingTitle('');
       setMeetingUrl('');
-      alert(`Bot Deployment Initiated!\n\n${data.botDisplayName} is actively navigating to your Teams meeting URL.\n\nOpen your Teams call window and click 'Admit' when you see the lobby notification.`);
+      setManualScheduledAt('');
+      const modeLabel =
+        data.joinMode === 'teams_desktop_app'
+          ? 'Native Teams Desktop App'
+          : 'Authenticated Teams Web Profile';
+      alert(
+        `Meeting Alarm Armed!\n\nAtlas will monitor the date/time and join using YOUR Teams account (${data.botDisplayName}) via ${modeLabel} 2 minutes before start.`,
+      );
     },
   });
 
@@ -291,7 +351,10 @@ export function LiveMeetings() {
       meetingTitle: meetingTitle.trim(),
       platform,
       meetingUrl: meetingUrl.trim() || undefined,
-      botDisplayName: botDisplayName.trim(),
+      scheduledAt: manualScheduledAt ? new Date(manualScheduledAt).toISOString() : undefined,
+      joinMode: preferredJoinMode,
+      alarmLeadMinutes: 2,
+      postDisclosure,
     });
   };
 
@@ -443,6 +506,49 @@ export function LiveMeetings() {
             <span>OUTLOOK & TEAMS SYNC</span>
           </div>
 
+          {/* User Teams Account Join Mode & 2-Min Alarm Preferences */}
+          <div
+            style={{
+              background: '#f8fafc',
+              border: '1px solid #cbd5e1',
+              borderRadius: 8,
+              padding: '10px 12px',
+              marginBottom: 14,
+              fontSize: 12,
+            }}
+          >
+            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+              <span style={{ fontWeight: 700, color: '#0f172a', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <Bell size={13} color="#2563eb" /> Auto-Join Alarm (2 mins before start) — Uses Your Teams Account
+              </span>
+              <span style={{ fontSize: 11, color: '#475569' }}>
+                No cloned/guest account • Workstation companion monitors 24/7
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <select
+                className="input"
+                style={{ fontSize: 12, padding: '4px 8px', width: 'auto', minWidth: 260 }}
+                value={preferredJoinMode}
+                onChange={(e) => setPreferredJoinMode(e.target.value as 'teams_web_auth' | 'teams_desktop_app')}
+                title="Choose how your workstation companion joins Teams using your account"
+              >
+                <option value="teams_web_auth">🌐 Authenticated Teams Web Profile (Auto-join + Live Captions)</option>
+                <option value="teams_desktop_app">💻 Native Teams Desktop App (Uses open ms-teams.exe)</option>
+              </select>
+
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#334155', cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={postDisclosure}
+                  onChange={(e) => setPostDisclosure(e.target.checked)}
+                />
+                Post disclosure note in chat
+              </label>
+            </div>
+          </div>
+
           {/* Filter Tabs */}
           <div style={{ display: 'flex', gap: 6, marginBottom: 14, flexWrap: 'wrap' }}>
             <button
@@ -536,10 +642,69 @@ export function LiveMeetings() {
                       </div>
                     )}
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#666', marginBottom: 10 }}>
-                      <Bot size={13} color="#c65131" />
-                      <span>Identity: <strong>{m.botDisplayName}</strong></span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#666', marginBottom: 8 }}>
+                      <UserCheck size={13} color="#c65131" />
+                      <span>
+                        Teams Account: <strong>{m.botDisplayName}</strong>
+                        {m.joinMode && isScheduled && (
+                          <span style={{ marginLeft: 6, color: '#475569' }}>
+                            ({m.joinMode === 'teams_desktop_app' ? 'Native Teams App' : 'Teams Web Auth'})
+                          </span>
+                        )}
+                      </span>
                     </div>
+
+                    {isScheduled && m.alarmStatus && m.alarmStatus !== 'none' && (
+                      <div
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                          padding: '6px 10px',
+                          borderRadius: 6,
+                          marginBottom: 8,
+                          fontSize: 11,
+                          fontWeight: 600,
+                          background:
+                            m.alarmStatus === 'failed'
+                              ? '#fef2f2'
+                              : m.alarmStatus === 'triggered' || m.alarmStatus === 'joining'
+                              ? '#fffbeb'
+                              : '#eff6ff',
+                          border: `1px solid ${
+                            m.alarmStatus === 'failed'
+                              ? '#fecaca'
+                              : m.alarmStatus === 'triggered' || m.alarmStatus === 'joining'
+                              ? '#fde68a'
+                              : '#bfdbfe'
+                          }`,
+                          color:
+                            m.alarmStatus === 'failed'
+                              ? '#991b1b'
+                              : m.alarmStatus === 'triggered' || m.alarmStatus === 'joining'
+                              ? '#92400e'
+                              : '#1d4ed8',
+                        }}
+                      >
+                        <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                          <Clock size={12} />
+                          {m.alarmStatus === 'armed' && m.alarmAt
+                            ? `Alarm Armed (${m.alarmLeadMinutes ?? 2}m prior): ${new Date(m.alarmAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })} — ${formatAlarmCountdown(m.alarmAt, clockNow)}`
+                            : m.alarmStatus === 'triggered'
+                            ? 'Alarm Triggered — Launching your Teams account…'
+                            : m.alarmStatus === 'joining'
+                            ? 'Joining meeting via your Teams account…'
+                            : m.alarmStatus === 'joined'
+                            ? 'Joined using your Teams account'
+                            : `Alarm Error: ${m.lastAlarmError || 'Check workstation companion'}`}
+                        </span>
+                        {m.postDisclosure !== false && (
+                          <span style={{ fontSize: 10, opacity: 0.85 }}>Chat disclosure ON</span>
+                        )}
+                      </div>
+                    )}
 
                     {/* Action buttons row */}
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid #f0eae1', paddingTop: 8, marginTop: 4 }}>
@@ -561,16 +726,18 @@ export function LiveMeetings() {
                             toggleBotAssignmentMutation.mutate({
                               meetingId: m.id,
                               newStatus: isScheduled ? 'idle' : 'scheduled',
+                              joinMode: preferredJoinMode,
+                              postDisclosure,
                             });
                           }}
                         >
                           {isScheduled ? (
                             <>
-                              <CheckCircle2 size={12} /> Live Bot Scheduled
+                              <CheckCircle2 size={12} /> Alarm Armed (Click to Cancel)
                             </>
                           ) : (
                             <>
-                              <Bot size={12} /> Attend with AI Live Bot
+                              <Bell size={12} /> Attend with AI Bot (Set 2m Alarm)
                             </>
                           )}
                         </button>
@@ -630,10 +797,12 @@ export function LiveMeetings() {
                         toggleBotAssignmentMutation.mutate({
                           meetingId: detailQuery.data.meeting.id,
                           newStatus: 'idle',
+                          joinMode: preferredJoinMode,
+                          postDisclosure,
                         })
                       }
                     >
-                      <CheckCircle2 size={14} /> Bot Scheduled (Click to Unassign)
+                      <CheckCircle2 size={14} /> Alarm Armed (Click to Cancel)
                     </button>
                   ) : (
                     <button
@@ -643,10 +812,12 @@ export function LiveMeetings() {
                         toggleBotAssignmentMutation.mutate({
                           meetingId: detailQuery.data.meeting.id,
                           newStatus: 'scheduled',
+                          joinMode: preferredJoinMode,
+                          postDisclosure,
                         })
                       }
                     >
-                      <Bot size={14} /> Attend with AI Live Bot
+                      <Bell size={14} /> Attend with AI Bot (Set 2m Alarm)
                     </button>
                   )}
                 </div>
@@ -654,10 +825,30 @@ export function LiveMeetings() {
 
               <div style={{ background: '#f4f1eb', padding: '12px 16px', borderRadius: 8, fontSize: 13, marginBottom: 20 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: '#166534', fontWeight: 600, marginBottom: 4 }}>
-                  <UserCheck size={16} /> Transparent AI Identity Enforced:
+                  <UserCheck size={16} /> Joins Using Your Real Teams Account (No Cloned Account):
                 </div>
-                <div style={{ color: '#374151' }}>
-                  Bot is broadcasting display name: <strong>"{detailQuery.data.meeting.botDisplayName}"</strong>
+                <div style={{ color: '#374151', lineHeight: 1.5 }}>
+                  Account: <strong>{detailQuery.data.meeting.botDisplayName}</strong> • Mode:{' '}
+                  <strong>
+                    {detailQuery.data.meeting.joinMode === 'teams_desktop_app'
+                      ? 'Native Teams Desktop App'
+                      : 'Authenticated Teams Web Profile'}
+                  </strong>
+                  {detailQuery.data.meeting.alarmAt && detailQuery.data.meeting.alarmStatus === 'armed' && (
+                    <>
+                      <br />
+                      Alarm Armed ({detailQuery.data.meeting.alarmLeadMinutes ?? 2} mins prior):{' '}
+                      <strong>
+                        {new Date(detailQuery.data.meeting.alarmAt).toLocaleString()} (
+                        {formatAlarmCountdown(detailQuery.data.meeting.alarmAt, clockNow)})
+                      </strong>
+                    </>
+                  )}
+                  {detailQuery.data.meeting.lastAlarmError && (
+                    <div style={{ color: '#991b1b', marginTop: 6, fontSize: 12 }}>
+                      ⚠ {detailQuery.data.meeting.lastAlarmError}
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -897,11 +1088,11 @@ export function LiveMeetings() {
         </Modal>
       )}
 
-      {/* Deploy Bot Modal */}
+      {/* Deploy / Schedule Meeting Modal */}
       {isDeploying && (
         <Modal
-          title="Deploy Digital Twin Bot to Live Meeting"
-          subtitle="Your twin will join as an explicitly identified AI representative to take notes and route name wake-up queries to your inbox."
+          title="Schedule AI Attendance (Your Teams Account)"
+          subtitle="Arm a 2-minute pre-meeting alarm. When triggered, your workstation companion joins using your own signed-in Teams account — no cloned/guest account."
           onClose={() => setIsDeploying(false)}
         >
           <form onSubmit={handleDeploySubmit}>
@@ -927,29 +1118,53 @@ export function LiveMeetings() {
             </div>
 
             <div className="field">
-              <label className="label" htmlFor="m-url">Meeting Join URL (Optional)</label>
+              <label className="label" htmlFor="m-url">Meeting Join URL</label>
               <input
                 id="m-url"
                 className="input"
                 placeholder="e.g. https://teams.microsoft.com/l/meetup-join/..."
                 value={meetingUrl}
                 onChange={(e) => setMeetingUrl(e.target.value)}
-              />
-            </div>
-
-            <div className="field">
-              <label className="label" htmlFor="m-name">Bot Transparent Display Name</label>
-              <input
-                id="m-name"
-                className="input"
-                value={botDisplayName}
-                onChange={(e) => setBotDisplayName(e.target.value)}
                 required
               />
             </div>
 
+            <div className="field">
+              <label className="label" htmlFor="m-scheduled">Meeting Date & Time (Leave blank to join immediately)</label>
+              <input
+                id="m-scheduled"
+                type="datetime-local"
+                className="input"
+                value={manualScheduledAt}
+                onChange={(e) => setManualScheduledAt(e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label className="label">Join Mode (Uses Your Real Teams Account)</label>
+              <select
+                className="input"
+                value={preferredJoinMode}
+                onChange={(e) => setPreferredJoinMode(e.target.value as 'teams_web_auth' | 'teams_desktop_app')}
+              >
+                <option value="teams_web_auth">Authenticated Teams Web Profile (Auto-join + Live Captions)</option>
+                <option value="teams_desktop_app">Native Teams Desktop App (Uses running ms-teams.exe)</option>
+              </select>
+            </div>
+
+            <div className="field">
+              <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 13, cursor: 'pointer' }}>
+                <input
+                  type="checkbox"
+                  checked={postDisclosure}
+                  onChange={(e) => setPostDisclosure(e.target.checked)}
+                />
+                Post a brief disclosure note in meeting chat upon joining
+              </label>
+            </div>
+
             <GoverningNote>
-              Ethical Governance Rule: The AI bot will always display "{botDisplayName}" in the participant list to prevent any impersonation or ambiguity.
+              Alarm fires 2 minutes before start. Joins via <strong>{botDisplayName}</strong> with microphone muted and camera off. Keep your workstation awake so the background companion can trigger the join.
             </GoverningNote>
 
             <div className="dialog-actions">
@@ -957,7 +1172,7 @@ export function LiveMeetings() {
                 Cancel
               </button>
               <button className="btn btn-primary" disabled={deployMutation.isPending}>
-                {deployMutation.isPending ? 'Deploying Bot…' : 'Deploy Bot to Call'}
+                {deployMutation.isPending ? 'Arming Alarm…' : 'Arm 2-Min Alarm & Schedule'}
               </button>
             </div>
           </form>

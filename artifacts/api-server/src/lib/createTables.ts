@@ -49,6 +49,16 @@ export async function ensurePCOSTablesExist() {
       );
     `);
 
+    // Ensure alarm & user-account join columns on atlas_live_meetings
+    await db.execute(sql`
+      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "alarm_at" timestamp with time zone;
+      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "alarm_status" text NOT NULL DEFAULT 'none';
+      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "alarm_lead_minutes" integer NOT NULL DEFAULT 2;
+      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "join_mode" text NOT NULL DEFAULT 'teams_web_auth';
+      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "post_disclosure" boolean NOT NULL DEFAULT true;
+      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "last_alarm_error" text;
+    `);
+
     // Ensure owner_email on atlas_twins
     await db.execute(sql`
       ALTER TABLE "atlas_twins" ADD COLUMN IF NOT EXISTS "owner_email" text;

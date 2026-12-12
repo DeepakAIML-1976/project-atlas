@@ -844,6 +844,12 @@ export const GetLiveMeetingsResponse = zod.object({
   "scheduledAt": zod.coerce.date().nullish(),
   "botStatus": zod.string(),
   "botDisplayName": zod.string(),
+  "alarmAt": zod.coerce.date().nullish(),
+  "alarmStatus": zod.string().nullish(),
+  "alarmLeadMinutes": zod.number().int().nullish(),
+  "joinMode": zod.string().nullish(),
+  "postDisclosure": zod.boolean().nullish(),
+  "lastAlarmError": zod.string().nullish(),
   "joinedAt": zod.coerce.date().nullish(),
   "leftAt": zod.coerce.date().nullish(),
   "createdAt": zod.coerce.date()
@@ -861,7 +867,11 @@ export const CreateLiveMeetingBody = zod.object({
   "meetingTitle": zod.string().min(1),
   "platform": zod.string().optional(),
   "meetingUrl": zod.string().nullish(),
-  "botDisplayName": zod.string().optional()
+  "botDisplayName": zod.string().optional(),
+  "scheduledAt": zod.coerce.date().nullish(),
+  "joinMode": zod.enum(["teams_web_auth", "teams_desktop_app"]).optional(),
+  "alarmLeadMinutes": zod.number().int().min(0).max(30).optional(),
+  "postDisclosure": zod.boolean().optional()
 })
 
 export const CreateLiveMeetingResponse = zod.object({
@@ -890,8 +900,16 @@ export const GetLiveMeetingDetailResponse = zod.object({
   "meetingTitle": zod.string(),
   "platform": zod.string(),
   "meetingUrl": zod.string().nullish(),
+  "location": zod.string().nullish(),
+  "scheduledAt": zod.coerce.date().nullish(),
   "botStatus": zod.string(),
   "botDisplayName": zod.string(),
+  "alarmAt": zod.coerce.date().nullish(),
+  "alarmStatus": zod.string().nullish(),
+  "alarmLeadMinutes": zod.number().int().nullish(),
+  "joinMode": zod.string().nullish(),
+  "postDisclosure": zod.boolean().nullish(),
+  "lastAlarmError": zod.string().nullish(),
   "joinedAt": zod.coerce.date().nullish(),
   "leftAt": zod.coerce.date().nullish(),
   "createdAt": zod.coerce.date()

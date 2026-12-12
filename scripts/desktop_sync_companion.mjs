@@ -2,7 +2,9 @@ import { execSync, spawn } from "node:child_process";
 import { createRequire } from "module";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
 
 const require = createRequire(new URL("../lib/db/package.json", import.meta.url));
 const { Pool } = require("pg");
@@ -677,7 +679,7 @@ async function outlookSyncCycle() {
             m.meetingUrl || null,
             m.location || null,
             scheduledDate,
-            "Deepak's AI Representative (Atlas)",
+            TARGET_ACCOUNT,
           ],
         );
         existingByKey.set(key, { id: "inserted", meeting_url: m.meetingUrl || null, location: m.location || null });
@@ -720,20 +722,138 @@ async function outlookSyncCycle() {
   }
 }
 
+// 4. Continuous Meeting Alarm Monitor (Runs every 10 seconds)
+// Watches all meetings where the user armed the AI bot, tracks date/time,
+// and triggers user-account Teams join automatically at alarm_at (default 2 mins before start).
+let alarmCheckInProgress = false;
+const loggedArmedAlarms = new Set();
+
+async function meetingAlarmMonitorCycle() {
+  if (alarmCheckInProgress) return;
+  alarmCheckInProgress = true;
+  const timestamp = new Date().toLocaleTimeString();
+  let client = null;
+
+  try {
+    client = await pool.connect();
+    const res = await client.query(
+      `SELECT id, meeting_title, meeting_url, scheduled_at, alarm_at, alarm_status, alarm_lead_minutes, join_mode, post_disclosure, bot_display_name
+       FROM atlas_live_meetings
+       WHERE workspace_id = $1 AND bot_status = 'scheduled' AND alarm_status = 'armed'`,
+      [WORKSPACE_ID],
+    );
+
+    const nowMs = Date.now();
+    const scriptDir = path.dirname(fileURLToPath(import.meta.url));
+    const joinerScript = path.join(scriptDir, "teams_user_account_joiner.mjs");
+
+    for (const m of res.rows) {
+      const leadMins = Number.isFinite(Number(m.alarm_lead_minutes)) ? Number(m.alarm_lead_minutes) : 2;
+      const scheduledMs = m.scheduled_at ? new Date(m.scheduled_at).getTime() : null;
+      const alarmMs = m.alarm_at
+        ? new Date(m.alarm_at).getTime()
+        : scheduledMs !== null
+          ? scheduledMs - leadMins * 60 * 1000
+          : null;
+
+      if (alarmMs === null || Number.isNaN(alarmMs)) continue;
+
+      const alarmKey = `${m.id}:::${alarmMs}`;
+      if (!loggedArmedAlarms.has(alarmKey)) {
+        loggedArmedAlarms.add(alarmKey);
+        const minsLeft = Math.max(0, Math.round((alarmMs - nowMs) / 60000));
+        console.log(
+          `[${timestamp}] Alarm Armed -> "${m.meeting_title}" | Trigger: ${new Date(alarmMs).toLocaleString()} (in ~${minsLeft} min) | Mode: ${m.join_mode || "teams_web_auth"}`,
+        );
+      }
+
+      // Skip if alarm time has not arrived yet
+      if (nowMs < alarmMs) continue;
+
+      // Expire missed alarms whose meeting started more than 45 minutes ago
+      if (scheduledMs !== null && nowMs > scheduledMs + 45 * 60 * 1000) {
+        await client.query(
+          `UPDATE atlas_live_meetings
+           SET alarm_status = 'failed', last_alarm_error = 'Meeting start window passed (>45 min ago) before workstation alarm could trigger.'
+           WHERE id = $1 AND alarm_status = 'armed'`,
+          [m.id],
+        );
+        continue;
+      }
+
+      // Atomically claim the alarm trigger so it can never double-fire
+      const claim = await client.query(
+        `UPDATE atlas_live_meetings
+         SET alarm_status = 'triggered', last_alarm_error = NULL
+         WHERE id = $1 AND alarm_status = 'armed'
+         RETURNING id`,
+        [m.id],
+      );
+      if (claim.rowCount === 0) continue;
+
+      if (!m.meeting_url) {
+        console.warn(`[${timestamp}] Alarm Triggered for "${m.meeting_title}" but no Teams meeting URL is attached.`);
+        await client.query(
+          `UPDATE atlas_live_meetings
+           SET alarm_status = 'failed', last_alarm_error = 'No Microsoft Teams join URL found on this calendar invite.'
+           WHERE id = $1`,
+          [m.id],
+        );
+        continue;
+      }
+
+      const joinMode = m.join_mode === "teams_desktop_app" ? "teams_desktop_app" : "teams_web_auth";
+      const ownerEmail = m.bot_display_name && m.bot_display_name.includes("@") ? m.bot_display_name : TARGET_ACCOUNT;
+      const postDisclosure = m.post_disclosure !== false;
+
+      console.log(
+        `[${timestamp}] ALARM TRIGGERED -> Joining "${m.meeting_title}" via ${joinMode} using account ${ownerEmail}`,
+      );
+
+      const joinLogPath = path.join(os.tmpdir(), "atlas_teams_joiner.log");
+      const logFd = fs.openSync(joinLogPath, "a");
+      const child = spawn(process.execPath, [joinerScript], {
+        detached: true,
+        stdio: ["ignore", logFd, logFd],
+        env: {
+          ...process.env,
+          TARGET_MEETING_URL: m.meeting_url,
+          OWNER_EMAIL: ownerEmail,
+          JOIN_MODE: joinMode,
+          POST_DISCLOSURE: String(postDisclosure),
+          WORKSPACE_ID,
+          LIVE_MEETING_ID: m.id,
+        },
+      });
+      child.unref();
+    }
+  } catch (err) {
+    console.warn(`[${timestamp}] Meeting alarm monitor notice:`, err?.message || err);
+  } finally {
+    if (client) {
+      try { client.release(); } catch {}
+    }
+    alarmCheckInProgress = false;
+  }
+}
+
 async function main() {
   console.log("===============================================================");
   console.log("   DIGITAL TWIN SUITE - CONTINUOUS DESKTOP SYNC COMPANION      ");
   console.log("===============================================================");
   console.log("Monitoring system tasks: OUTLOOK.EXE, ms-teams.exe, Zoom.exe");
   console.log("Syncing directly from desktop applications to cloud database...");
+  console.log("Monitoring armed meeting alarms (2-min lead time, user Teams account join)...");
   console.log("Press Ctrl+C to terminate at any time.\n");
 
-  // Initial immediate heartbeat
+  // Initial immediate heartbeat & alarm check
   await heartbeatCycle().catch(console.error);
+  meetingAlarmMonitorCycle().catch(console.error);
 
-  // Heartbeat loop every 10 seconds (Guaranteed fast <100ms)
+  // Heartbeat + Meeting Alarm Monitor loop every 10 seconds
   setInterval(() => {
     heartbeatCycle().catch(console.error);
+    meetingAlarmMonitorCycle().catch(console.error);
   }, 10000);
 
   // Initial ingest cycles

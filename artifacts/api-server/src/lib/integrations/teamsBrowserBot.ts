@@ -1,14 +1,22 @@
-import { db, atlasLiveMeetingsTable, atlasActionsTable, atlasMeetingsTable } from "@workspace/db";
+import { db, atlasLiveMeetingsTable } from "@workspace/db";
+import { eq } from "drizzle-orm";
 import { logger } from "../logger";
 import { processLiveTranscriptChunk } from "../atlasMeetingBot";
 import { spawn } from "node:child_process";
 import path from "node:path";
 import fs from "node:fs";
+import os from "node:os";
+
+export type TeamsJoinMode = "teams_web_auth" | "teams_desktop_app";
 
 export interface TeamsBrowserBotConfig {
   workspaceId: string;
+  liveMeetingId?: string;
   meetingUrl: string;
+  ownerEmail?: string;
   botDisplayName?: string;
+  joinMode?: TeamsJoinMode;
+  postDisclosure?: boolean;
   autoQnA?: boolean;
   trackAttendance?: boolean;
   extractActions?: boolean;
@@ -22,87 +30,114 @@ export interface AttendanceRecord {
 }
 
 /**
- * Microsoft Teams Web Browser Live Meeting Listener Suite
- * 
- * Capabilities:
- * 1. Attendance & Roster Tracking: Log participant entry/exit times.
- * 2. Live Transcription & Summarization: Capture captions and generate meeting notes.
- * 3. AI Representative Q&A: Respond to technical questions using Deepak's Digital Twin context.
- * 4. Action Item & Task Extraction: Auto-create dashboard tasks from meeting discussions.
+ * Joins a Microsoft Teams meeting using the user's own signed-in Teams account
+ * (either via an authenticated Teams Web browser profile or the native Windows
+ * MS Teams desktop app) instead of creating a cloned/guest bot identity.
  */
 export async function deployTeamsWebBrowserBot(config: TeamsBrowserBotConfig) {
-  const botDisplayName = config.botDisplayName || "Deepak AI Representative Atlas";
+  const ownerEmail = config.ownerEmail || config.botDisplayName || "deepak.paranjape@kentplc.com";
+  const joinMode: TeamsJoinMode = config.joinMode === "teams_desktop_app" ? "teams_desktop_app" : "teams_web_auth";
+  const postDisclosure = config.postDisclosure ?? true;
 
   try {
-    // 1. Create live meeting session record in database
-    const [meeting] = await db
-      .insert(atlasLiveMeetingsTable)
-      .values({
-        workspaceId: config.workspaceId,
-        meetingTitle: "Live Microsoft Teams Call",
-        platform: "teams",
-        meetingUrl: config.meetingUrl,
-        botStatus: "in_call",
-        botDisplayName,
-        joinedAt: new Date(),
-      })
-      .returning();
+    let meetingId = config.liveMeetingId;
 
-    logger.info({ meetingId: meeting.id, url: config.meetingUrl }, "Deploying Teams Web Browser Bot Automation Suite");
-
-    // 2. Launch background Playwright automation worker script
-    let scriptPath = path.resolve(process.cwd(), "scratch/join_live_teams_meeting.js");
-    if (!fs.existsSync(scriptPath)) {
-      scriptPath = path.resolve(process.cwd(), "../../scratch/join_live_teams_meeting.js");
+    if (meetingId) {
+      await db
+        .update(atlasLiveMeetingsTable)
+        .set({
+          botStatus: "scheduled",
+          botDisplayName: ownerEmail,
+          joinMode,
+          postDisclosure,
+          alarmStatus: "joining",
+          lastAlarmError: null,
+        })
+        .where(eq(atlasLiveMeetingsTable.id, meetingId));
+    } else {
+      const [meeting] = await db
+        .insert(atlasLiveMeetingsTable)
+        .values({
+          workspaceId: config.workspaceId,
+          meetingTitle: "Live Microsoft Teams Call",
+          platform: "teams",
+          meetingUrl: config.meetingUrl,
+          botStatus: "scheduled",
+          botDisplayName: ownerEmail,
+          joinMode,
+          postDisclosure,
+          alarmAt: new Date(),
+          alarmStatus: "joining",
+        })
+        .returning();
+      meetingId = meeting.id;
     }
-    if (!fs.existsSync(scriptPath)) {
-      scriptPath = "C:\\Users\\dpeng\\Documents\\Digital-Twin-Suite\\scratch\\join_live_teams_meeting.js";
+
+    if (process.platform !== "win32") {
+      return {
+        success: true,
+        meetingId,
+        ownerEmail,
+        joinMode,
+        status: "armed",
+        message: `Alarm armed for workstation companion (${ownerEmail} via ${joinMode}).`,
+      };
     }
 
-    logger.info({ scriptPath, meetingUrl: config.meetingUrl }, "Resolved script path for Playwright worker");
+    const candidates = [
+      path.resolve(process.cwd(), "scripts/teams_user_account_joiner.mjs"),
+      path.resolve(process.cwd(), "../../scripts/teams_user_account_joiner.mjs"),
+    ];
+    const scriptPath = candidates.find((p) => fs.existsSync(p));
+    if (!scriptPath) {
+      throw new Error("Could not locate scripts/teams_user_account_joiner.mjs");
+    }
 
-    const outLogPath = "C:\\Users\\dpeng\\.gemini\\antigravity\\brain\\a6139213-1b01-4be2-a990-f6942830b6a6\\teams_bot_spawn.log";
+    const outLogPath = path.join(os.tmpdir(), "atlas_teams_joiner.log");
     const outLogStream = fs.openSync(outLogPath, "a");
 
-    // Spawn detached process for continuous meeting listening
-    const child = spawn("node", [scriptPath], {
+    const child = spawn(process.execPath, [scriptPath], {
       detached: true,
       stdio: ["ignore", outLogStream, outLogStream],
       env: {
         ...process.env,
         TARGET_MEETING_URL: config.meetingUrl,
-        BOT_DISPLAY_NAME: botDisplayName,
+        OWNER_EMAIL: ownerEmail,
+        JOIN_MODE: joinMode,
+        POST_DISCLOSURE: String(postDisclosure),
         WORKSPACE_ID: config.workspaceId,
-        LIVE_MEETING_ID: meeting.id,
+        LIVE_MEETING_ID: meetingId,
       },
     });
     child.unref();
 
+    logger.info({ meetingId, joinMode, ownerEmail, url: config.meetingUrl }, "Launched user-account Teams meeting join worker");
+
     return {
       success: true,
-      meetingId: meeting.id,
-      botDisplayName,
-      status: "in_call",
+      meetingId,
+      botDisplayName: ownerEmail,
+      joinMode,
+      status: "joining",
       featuresEnabled: {
         attendanceTracking: config.trackAttendance ?? true,
-        liveTranscription: true,
+        liveTranscription: joinMode === "teams_web_auth",
         aiRepresentativeQnA: config.autoQnA ?? true,
         actionItemExtraction: config.extractActions ?? true,
       },
-      message: `Successfully deployed ${botDisplayName} to live Teams meeting!`,
-      instructions: "The bot will log participants, record live transcripts, extract action items, and respond to queries addressed to Deepak.",
+      message: `Joining Teams meeting using your account (${ownerEmail}) via ${joinMode === "teams_desktop_app" ? "Native Teams Desktop App" : "Authenticated Teams Web Profile"}.`,
     };
   } catch (err: any) {
-    logger.error({ err }, "Failed to deploy Teams Web Browser Bot");
+    logger.error({ err }, "Failed to launch Teams user-account join worker");
     return {
       success: false,
-      error: err?.message || "Failed to launch Teams Web Meeting Listener",
+      error: err?.message || "Failed to launch Teams user-account join worker",
     };
   }
 }
 
 /**
- * Handle incoming live meeting transcript chunk from web scraper worker
+ * Handle incoming live meeting transcript chunk from web listener worker
  */
 export async function handleLiveMeetingChunk(
   workspaceId: string,
