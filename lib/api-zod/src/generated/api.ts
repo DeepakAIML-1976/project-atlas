@@ -749,12 +749,18 @@ export const AuthorizeInboxItemResponse = zod.object({
  */
 export const GetKnowledgeUnitsQueryParams = zod.object({
   "domain": zod.coerce.string().optional(),
-  "query": zod.coerce.string().optional()
+  "query": zod.coerce.string().optional(),
+  "status": zod.coerce.string().optional(),
+  "priority": zod.coerce.string().optional(),
+  "scope": zod.coerce.string().optional(),
+  "usage": zod.coerce.string().optional(),
+  "sort": zod.coerce.string().optional(),
+  "semantic": zod.coerce.string().optional(),
 })
 
-export const GetKnowledgeUnitsResponse = zod.object({
-  "knowledgeUnits": zod.array(zod.object({
+export const KnowledgeUnitSchema = zod.object({
   "id": zod.string(),
+  "workspaceId": zod.string().optional(),
   "domain": zod.string(),
   "topic": zod.string(),
   "problem": zod.string().nullish(),
@@ -767,19 +773,45 @@ export const GetKnowledgeUnitsResponse = zod.object({
   "heuristic": zod.string().nullish(),
   "exception": zod.string().nullish(),
   "sourceRecordId": zod.string().nullish(),
+  "sourceDraftId": zod.string().nullish(),
+  "isGlobal": zod.boolean().optional(),
+  "isActive": zod.boolean().optional(),
+  "priority": zod.string().optional(),
+  "unitType": zod.string().optional(),
   "confidence": zod.number(),
   "validationStatus": zod.string(),
-  "createdAt": zod.coerce.date()
-}))
+  "usageCount": zod.number().int().optional(),
+  "lastUsedAt": zod.coerce.date().nullish(),
+  "lastUsedChannel": zod.string().nullish(),
+  "updatedAt": zod.coerce.date().optional(),
+  "createdAt": zod.coerce.date(),
+  "canEdit": zod.boolean().optional(),
+  "provenanceLabel": zod.string().nullish(),
+})
+
+export const GetKnowledgeUnitsResponse = zod.object({
+  "knowledgeUnits": zod.array(KnowledgeUnitSchema),
+  "domains": zod.array(zod.object({
+    "domain": zod.string(),
+    "count": zod.number().int(),
+  })).optional(),
+  "stats": zod.object({
+    "total": zod.number().int(),
+    "active": zod.number().int(),
+    "archived": zod.number().int(),
+    "pendingReview": zod.number().int(),
+    "safetyCritical": zod.number().int(),
+    "globalCount": zod.number().int(),
+    "totalUses": zod.number().int(),
+    "usedUnits": zod.number().int(),
+    "unusedUnits": zod.number().int(),
+  }).optional(),
 })
 
 
 /**
  * @summary Manually teach or add a tacit knowledge unit / heuristic to the twin
  */
-
-
-
 
 export const CreateKnowledgeUnitBody = zod.object({
   "domain": zod.string().min(1),
@@ -792,13 +824,17 @@ export const CreateKnowledgeUnitBody = zod.object({
   "outcome": zod.string().nullish(),
   "lesson": zod.string().nullish(),
   "heuristic": zod.string().nullish(),
-  "exception": zod.string().nullish()
+  "exception": zod.string().nullish(),
+  "isGlobal": zod.boolean().optional(),
+  "isActive": zod.boolean().optional(),
+  "priority": zod.enum(["standard", "high", "safety_critical"]).optional(),
+  "confidence": zod.number().min(0).max(1).optional(),
+  "validationStatus": zod.enum(["validated", "pending_review", "archived"]).optional(),
 })
 
-export const CreateKnowledgeUnitResponse = zod.object({
-  "id": zod.string(),
-  "domain": zod.string(),
-  "topic": zod.string(),
+export const UpdateKnowledgeUnitBody = zod.object({
+  "domain": zod.string().min(1).optional(),
+  "topic": zod.string().min(1).optional(),
   "problem": zod.string().nullish(),
   "context": zod.string().nullish(),
   "experience": zod.string().nullish(),
@@ -808,11 +844,14 @@ export const CreateKnowledgeUnitResponse = zod.object({
   "lesson": zod.string().nullish(),
   "heuristic": zod.string().nullish(),
   "exception": zod.string().nullish(),
-  "sourceRecordId": zod.string().nullish(),
-  "confidence": zod.number(),
-  "validationStatus": zod.string(),
-  "createdAt": zod.coerce.date()
+  "isGlobal": zod.boolean().optional(),
+  "isActive": zod.boolean().optional(),
+  "priority": zod.enum(["standard", "high", "safety_critical"]).optional(),
+  "confidence": zod.number().min(0).max(1).optional(),
+  "validationStatus": zod.enum(["validated", "pending_review", "archived"]).optional(),
 })
+
+export const CreateKnowledgeUnitResponse = KnowledgeUnitSchema
 
 
 /**

@@ -1,6 +1,8 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, or } from "drizzle-orm";
 import { atlasBenchmarkResultsTable, atlasDecisionsTable, atlasKnowledgeUnitsTable, db } from "@workspace/db";
 import { getLLMConfig } from "./atlasLLM.js";
+import { recordKnowledgeUnitsUsage } from "./contextVerificationEngine.js";
+import { scoreKnowledgeUnitSearch } from "./knowledgeHubEngine.js";
 
 export interface DecisionOption {
   optionName: string;
@@ -20,14 +22,35 @@ export interface EvaluateDecisionParams {
 export async function evaluateDecisionTradeOffs(params: EvaluateDecisionParams) {
   const { workspaceId, projectContext, problemStatement, options } = params;
 
-  // Retrieve SME heuristics for workspace
-  const knowledgeUnits = await db
+  // Retrieve active validated SME heuristics for workspace + global
+  const allUnits = await db
     .select()
     .from(atlasKnowledgeUnitsTable)
-    .where(eq(atlasKnowledgeUnitsTable.workspaceId, workspaceId));
+    .where(or(eq(atlasKnowledgeUnitsTable.workspaceId, workspaceId), eq(atlasKnowledgeUnitsTable.isGlobal, true)));
 
-  const heuristicsText = knowledgeUnits
-    .map((ku) => `[Domain: ${ku.domain}] Topic: ${ku.topic} -> Heuristic: ${ku.heuristic || ku.reasoning || ""}`)
+  const activeUnits = allUnits.filter((ku) => ku.isActive !== false && ku.validationStatus === "validated");
+  const decisionQuery = `${projectContext} ${problemStatement}`;
+  const matchedUnits = activeUnits
+    .map((ku) => ({ ku, ...scoreKnowledgeUnitSearch(ku, decisionQuery, true) }))
+    .filter((x) => x.matched)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 15)
+    .map((x) => x.ku);
+
+  const selectedUnits = matchedUnits.length > 0 ? matchedUnits : activeUnits.slice(0, 15);
+  if (matchedUnits.length > 0) {
+    void recordKnowledgeUnitsUsage(
+      matchedUnits.map((u) => u.id),
+      "decision",
+    );
+  }
+
+  const heuristicsText = selectedUnits
+    .map((ku) => {
+      const pTag = ku.priority === "safety_critical" ? "[SAFETY-CRITICAL] " : ku.priority === "high" ? "[HIGH PRIORITY] " : "";
+      const exc = ku.exception ? ` (Exception: ${ku.exception})` : "";
+      return `${pTag}[Domain: ${ku.domain}] Topic: ${ku.topic} -> Heuristic: ${ku.heuristic || ku.reasoning || ""}${exc}`;
+    })
     .join("\n");
 
   let selectedOption = options[0]?.optionName || "Option A";

@@ -47,6 +47,7 @@ import {
   GetKnowledgeUnitsQueryParams,
   GetKnowledgeUnitsResponse,
   CreateKnowledgeUnitBody,
+  UpdateKnowledgeUnitBody,
   GetLiveMeetingsResponse,
   CreateLiveMeetingBody,
   GetLiveMeetingDetailResponse,
@@ -97,6 +98,14 @@ import { processLiveTranscriptChunk } from "../lib/atlasMeetingBot";
 import { processIncomingEmail, regenerateEmailDraft } from "../lib/atlasEmailIngest.js";
 import { getLLMConfig } from "../lib/atlasLLM.js";
 import { TOP_100_HEURISTICS } from "../lib/top100HeuristicsData";
+import {
+  detectKnowledgeConflicts,
+  formatKnowledgeExport,
+  normalizeKnowledgeDomain,
+  normalizePriority,
+  parseBulkKnowledgeImport,
+  scoreKnowledgeUnitSearch,
+} from "../lib/knowledgeHubEngine";
 import { logger } from "../lib/logger";
 
 const router: IRouter = Router();
@@ -1366,9 +1375,11 @@ router.post("/atlas/authorization-inbox/authorize", async (req, res): Promise<vo
         .values({
           workspaceId: context.workspaceId,
           ...extracted,
+          domain: normalizeKnowledgeDomain(extracted.domain),
           sourceRecordId: draft.id,
+          unitType: action === "reject" ? "rejection_learned" : "correction_learned",
           confidence: 1.0,
-          validationStatus: "validated",
+          validationStatus: action === "reject" ? "pending_review" : "validated",
         })
         .returning();
       learnedKnowledgeUnit = ku;
@@ -1379,7 +1390,7 @@ router.post("/atlas/authorization-inbox/authorize", async (req, res): Promise<vo
         .values({
           workspaceId: context.workspaceId,
           topic: `Subject: ${draft.subject.replace(/^(re:\s*|fw:\s*)/i, '').trim() || 'Piping Engineering Query'}`,
-          domain: "Oil & Gas Piping Engineering",
+          domain: "Piping Engineering",
           heuristic: finalDraftResponse.replace(/^.*?:/i, '').replace(/\[Draft generated via.*?\]/i, '').trim(),
           reasoning: `Owner-approved engineering resolution generated via LLM First-Principles Fallback (Original email from ${draft.sender})`,
           confidence: 1.0,
@@ -1428,9 +1439,11 @@ router.post("/atlas/authorization-inbox/authorize", async (req, res): Promise<vo
         .values({
           workspaceId: context.workspaceId,
           ...extracted,
+          domain: normalizeKnowledgeDomain(extracted.domain),
           sourceRecordId: contrib.id,
+          unitType: action === "reject" ? "rejection_learned" : "correction_learned",
           confidence: 1.0,
-          validationStatus: "validated",
+          validationStatus: action === "reject" ? "pending_review" : "validated",
         })
         .returning();
       learnedKnowledgeUnit = ku;
@@ -1475,9 +1488,11 @@ router.post("/atlas/authorization-inbox/authorize", async (req, res): Promise<vo
         .values({
           workspaceId: context.workspaceId,
           ...extracted,
+          domain: normalizeKnowledgeDomain(extracted.domain),
           sourceRecordId: decision.id,
+          unitType: action === "reject" ? "rejection_learned" : "correction_learned",
           confidence: 1.0,
-          validationStatus: "validated",
+          validationStatus: action === "reject" ? "pending_review" : "validated",
         })
         .returning();
       learnedKnowledgeUnit = ku;
@@ -1519,9 +1534,11 @@ router.post("/atlas/authorization-inbox/authorize", async (req, res): Promise<vo
         .values({
           workspaceId: context.workspaceId,
           ...extracted,
+          domain: normalizeKnowledgeDomain(extracted.domain),
           sourceRecordId: trig.id,
+          unitType: action === "reject" ? "rejection_learned" : "correction_learned",
           confidence: 1.0,
-          validationStatus: "validated",
+          validationStatus: action === "reject" ? "pending_review" : "validated",
         })
         .returning();
       learnedKnowledgeUnit = ku;
@@ -1580,9 +1597,11 @@ router.post("/atlas/authorization-inbox/authorize", async (req, res): Promise<vo
         .values({
           workspaceId: context.workspaceId,
           ...extracted,
+          domain: normalizeKnowledgeDomain(extracted.domain),
           sourceRecordId: draft.id,
+          unitType: action === "reject" ? "rejection_learned" : "correction_learned",
           confidence: 1.0,
-          validationStatus: "validated",
+          validationStatus: action === "reject" ? "pending_review" : "validated",
         })
         .returning();
       learnedKnowledgeUnit = ku;
@@ -1593,7 +1612,7 @@ router.post("/atlas/authorization-inbox/authorize", async (req, res): Promise<vo
         .values({
           workspaceId: context.workspaceId,
           topic: `Teams Chat: ${draft.incomingMessage.slice(0, 80)}`,
-          domain: "Oil & Gas Piping Engineering",
+          domain: "Piping Engineering",
           heuristic: finalResponse.replace(/^.*?:/i, '').replace(/\[Draft generated via.*?\]/i, '').trim(),
           reasoning: `Owner-approved Teams response generated via LLM First-Principles Fallback (Question from ${draft.senderName}: ${draft.incomingMessage})`,
           confidence: 1.0,
@@ -1626,42 +1645,384 @@ router.get("/atlas/knowledge-units", async (req, res): Promise<void> => {
     const parsed = GetKnowledgeUnitsQueryParams.safeParse(req.query);
     const domainFilter = parsed.success ? parsed.data.domain : undefined;
     const searchFilter = parsed.success ? parsed.data.query : undefined;
+    const statusFilter = parsed.success ? parsed.data.status : undefined;
+    const priorityFilter = parsed.success ? parsed.data.priority : undefined;
+    const scopeFilter = parsed.success ? parsed.data.scope : undefined;
+    const usageFilter = parsed.success ? parsed.data.usage : undefined;
+    const sortBy = parsed.success ? parsed.data.sort : "newest";
+    const semanticEnabled = parsed.success ? parsed.data.semantic !== "false" : true;
 
-    const items = await db
-      .select()
+    const [items, sources] = await Promise.all([
+      db
+        .select()
+        .from(atlasKnowledgeUnitsTable)
+        .where(
+          or(
+            eq(atlasKnowledgeUnitsTable.workspaceId, context.workspaceId),
+            eq(atlasKnowledgeUnitsTable.isGlobal, true),
+          ),
+        )
+        .orderBy(desc(atlasKnowledgeUnitsTable.createdAt)),
+      db
+        .select({ id: atlasSourcesTable.id, title: atlasSourcesTable.title })
+        .from(atlasSourcesTable)
+        .where(eq(atlasSourcesTable.workspaceId, context.workspaceId)),
+    ]);
+
+    const sourceTitleMap = new Map(sources.map((s) => [s.id, s.title]));
+
+    const enriched = items.map((item) => {
+      const normalizedDomain = normalizeKnowledgeDomain(item.domain);
+      const isActive = item.isActive !== false;
+      const priority = normalizePriority(item.priority);
+      const usageCount = Number(item.usageCount || 0);
+      let provenanceLabel: string | null = null;
+      if (item.sourceRecordId && sourceTitleMap.has(item.sourceRecordId)) {
+        provenanceLabel = `Source: ${sourceTitleMap.get(item.sourceRecordId)}`;
+      } else if (item.unitType === "socratic_interview") {
+        provenanceLabel = "Socratic Tacit Interview";
+      } else if (item.unitType === "correction_learned") {
+        provenanceLabel = "Executive Inbox Edit";
+      } else if (item.unitType === "rejection_learned") {
+        provenanceLabel = "Executive Inbox Rejection";
+      } else if (item.unitType === "llm_learned_heuristic") {
+        provenanceLabel = "Approved LLM Fallback";
+      } else if (item.unitType === "bulk_imported") {
+        provenanceLabel = "Bulk Document Import";
+      } else if (item.experience?.includes("Top 100")) {
+        provenanceLabel = "Top 100 SME Golden Rules";
+      } else if (item.experience?.includes("Directly taught")) {
+        provenanceLabel = "Directly Taught by SME";
+      }
+
+      return {
+        ...item,
+        domain: normalizedDomain,
+        isActive,
+        priority,
+        usageCount,
+        canEdit: item.workspaceId === context.workspaceId,
+        provenanceLabel,
+      };
+    });
+
+    // Compute stats & dynamic domain counts over full visible corpus
+    const domainCountsMap = new Map<string, number>();
+    let activeCount = 0;
+    let archivedCount = 0;
+    let pendingReviewCount = 0;
+    let safetyCriticalCount = 0;
+    let globalCount = 0;
+    let totalUses = 0;
+    let usedUnits = 0;
+
+    for (const u of enriched) {
+      domainCountsMap.set(u.domain, (domainCountsMap.get(u.domain) || 0) + 1);
+      if (u.isActive) activeCount++;
+      else archivedCount++;
+      if (u.validationStatus === "pending_review") pendingReviewCount++;
+      if (u.priority === "safety_critical") safetyCriticalCount++;
+      if (u.isGlobal) globalCount++;
+      totalUses += u.usageCount;
+      if (u.usageCount > 0) usedUnits++;
+    }
+
+    const dynamicDomains = Array.from(domainCountsMap.entries())
+      .map(([domain, count]) => ({ domain, count }))
+      .sort((a, b) => b.count - a.count || a.domain.localeCompare(b.domain));
+
+    let filtered = enriched;
+
+    if (domainFilter && domainFilter !== "all") {
+      const targetDom = normalizeKnowledgeDomain(domainFilter).toLowerCase();
+      filtered = filtered.filter((item) => item.domain.toLowerCase() === targetDom);
+    }
+
+    if (statusFilter && statusFilter !== "all") {
+      if (statusFilter === "active") {
+        filtered = filtered.filter((item) => item.isActive && item.validationStatus !== "pending_review");
+      } else if (statusFilter === "pending_review") {
+        filtered = filtered.filter((item) => item.validationStatus === "pending_review");
+      } else if (statusFilter === "archived") {
+        filtered = filtered.filter((item) => !item.isActive || item.validationStatus === "archived");
+      }
+    }
+
+    if (priorityFilter && priorityFilter !== "all") {
+      filtered = filtered.filter((item) => item.priority === priorityFilter);
+    }
+
+    if (scopeFilter && scopeFilter !== "all") {
+      if (scopeFilter === "global") filtered = filtered.filter((item) => item.isGlobal);
+      else if (scopeFilter === "workspace") filtered = filtered.filter((item) => !item.isGlobal);
+    }
+
+    if (usageFilter && usageFilter !== "all") {
+      if (usageFilter === "used") filtered = filtered.filter((item) => item.usageCount > 0);
+      else if (usageFilter === "unused") filtered = filtered.filter((item) => item.usageCount === 0);
+    }
+
+    const searchScores = new Map<string, number>();
+    if (searchFilter && searchFilter.trim()) {
+      filtered = filtered.filter((item) => {
+        const resScore = scoreKnowledgeUnitSearch(item, searchFilter, semanticEnabled);
+        if (resScore.matched) {
+          searchScores.set(item.id, resScore.score);
+          return true;
+        }
+        return false;
+      });
+    }
+
+    // Sorting
+    const priorityRank = (p?: string | null) => (p === "safety_critical" ? 3 : p === "high" ? 2 : 1);
+    filtered.sort((a, b) => {
+      if (searchFilter && searchFilter.trim() && (!sortBy || sortBy === "relevance" || sortBy === "newest")) {
+        const scoreDiff = (searchScores.get(b.id) || 0) - (searchScores.get(a.id) || 0);
+        if (scoreDiff !== 0) return scoreDiff;
+      }
+      if (sortBy === "most_used") {
+        const diff = b.usageCount - a.usageCount;
+        if (diff !== 0) return diff;
+      } else if (sortBy === "priority") {
+        const diff = priorityRank(b.priority) - priorityRank(a.priority);
+        if (diff !== 0) return diff;
+      } else if (sortBy === "domain") {
+        const diff = a.domain.localeCompare(b.domain);
+        if (diff !== 0) return diff;
+      } else if (sortBy === "topic") {
+        return a.topic.localeCompare(b.topic);
+      }
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
+
+    res.json(
+      GetKnowledgeUnitsResponse.parse({
+        knowledgeUnits: filtered,
+        domains: dynamicDomains,
+        stats: {
+          total: enriched.length,
+          active: activeCount,
+          archived: archivedCount,
+          pendingReview: pendingReviewCount,
+          safetyCritical: safetyCriticalCount,
+          globalCount,
+          totalUses,
+          usedUnits,
+          unusedUnits: enriched.length - usedUnits,
+        },
+      }),
+    );
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, "Fallback in /atlas/knowledge-units");
+    res.json({ knowledgeUnits: [], domains: [] });
+  }
+});
+
+router.get("/atlas/knowledge-units/export", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  const formatParam = String(req.query.format || "csv").toLowerCase();
+  const format: "csv" | "json" | "md" =
+    formatParam === "json" ? "json" : formatParam === "md" || formatParam === "markdown" ? "md" : "csv";
+
+  const domainFilter = typeof req.query.domain === "string" ? req.query.domain : undefined;
+  const searchFilter = typeof req.query.query === "string" ? req.query.query : undefined;
+
+  const items = await db
+    .select()
+    .from(atlasKnowledgeUnitsTable)
+    .where(
+      or(
+        eq(atlasKnowledgeUnitsTable.workspaceId, context.workspaceId),
+        eq(atlasKnowledgeUnitsTable.isGlobal, true),
+      ),
+    )
+    .orderBy(desc(atlasKnowledgeUnitsTable.createdAt));
+
+  let filtered = items.map((u) => ({ ...u, domain: normalizeKnowledgeDomain(u.domain) }));
+  if (domainFilter && domainFilter !== "all") {
+    const target = normalizeKnowledgeDomain(domainFilter).toLowerCase();
+    filtered = filtered.filter((u) => u.domain.toLowerCase() === target);
+  }
+  if (searchFilter && searchFilter.trim()) {
+    filtered = filtered.filter((u) => scoreKnowledgeUnitSearch(u, searchFilter, true).matched);
+  }
+
+  const formatted = formatKnowledgeExport(filtered, format);
+  const stamp = new Date().toISOString().slice(0, 10);
+  res.setHeader("Content-Type", formatted.contentType);
+  res.setHeader("Content-Disposition", `attachment; filename="atlas-knowledge-heuristics-${stamp}.${formatted.extension}"`);
+  res.send(formatted.body);
+});
+
+router.post("/atlas/knowledge-units/check-conflicts", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  const { domain, topic, heuristic, reasoning, exception, excludeId, useLlm } = req.body || {};
+  if (!topic || typeof topic !== "string") {
+    res.status(400).json({ error: "topic is required" });
+    return;
+  }
+
+  const existingUnits = await db
+    .select({
+      id: atlasKnowledgeUnitsTable.id,
+      domain: atlasKnowledgeUnitsTable.domain,
+      topic: atlasKnowledgeUnitsTable.topic,
+      heuristic: atlasKnowledgeUnitsTable.heuristic,
+      reasoning: atlasKnowledgeUnitsTable.reasoning,
+      isActive: atlasKnowledgeUnitsTable.isActive,
+    })
+    .from(atlasKnowledgeUnitsTable)
+    .where(
+      or(
+        eq(atlasKnowledgeUnitsTable.workspaceId, context.workspaceId),
+        eq(atlasKnowledgeUnitsTable.isGlobal, true),
+      ),
+    );
+
+  const conflicts = await detectKnowledgeConflicts(
+    {
+      domain: domain ? normalizeKnowledgeDomain(domain) : undefined,
+      topic,
+      heuristic: heuristic ?? null,
+      reasoning: reasoning ?? null,
+      exception: exception ?? null,
+      excludeId: typeof excludeId === "string" ? excludeId : undefined,
+    },
+    existingUnits,
+    Boolean(useLlm),
+  );
+
+  res.json({ conflicts, hasConflicts: conflicts.length > 0 });
+});
+
+router.post("/atlas/knowledge-units/import/preview", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  try {
+    const { format, content, base64Content, fileName, defaultDomain } = req.body || {};
+    const validFormats = new Set(["csv", "json", "text", "markdown", "docx", "pdf"]);
+    const fmt = validFormats.has(String(format)) ? (String(format) as any) : "text";
+
+    const parsed = await parseBulkKnowledgeImport({
+      format: fmt,
+      content: typeof content === "string" ? content : undefined,
+      base64Content: typeof base64Content === "string" ? base64Content : undefined,
+      fileName: typeof fileName === "string" ? fileName : undefined,
+      defaultDomain: typeof defaultDomain === "string" ? defaultDomain : undefined,
+    });
+
+    const existingUnits = await db
+      .select({
+        id: atlasKnowledgeUnitsTable.id,
+        domain: atlasKnowledgeUnitsTable.domain,
+        topic: atlasKnowledgeUnitsTable.topic,
+        heuristic: atlasKnowledgeUnitsTable.heuristic,
+        reasoning: atlasKnowledgeUnitsTable.reasoning,
+        isActive: atlasKnowledgeUnitsTable.isActive,
+      })
       .from(atlasKnowledgeUnitsTable)
       .where(
         or(
           eq(atlasKnowledgeUnitsTable.workspaceId, context.workspaceId),
           eq(atlasKnowledgeUnitsTable.isGlobal, true),
         ),
-      )
-      .orderBy(desc(atlasKnowledgeUnitsTable.createdAt));
-
-    let filtered = items;
-    if (domainFilter) {
-      filtered = filtered.filter((item) => item.domain.toLowerCase() === domainFilter.toLowerCase());
-    }
-    if (searchFilter) {
-      const q = searchFilter.toLowerCase();
-      filtered = filtered.filter(
-        (item) =>
-          item.topic.toLowerCase().includes(q) ||
-          (item.heuristic && item.heuristic.toLowerCase().includes(q)) ||
-          (item.reasoning && item.reasoning.toLowerCase().includes(q)) ||
-          (item.domain && item.domain.toLowerCase().includes(q)),
       );
-    }
 
-    res.json(
-      GetKnowledgeUnitsResponse.parse({
-        knowledgeUnits: filtered,
+    const enrichedCandidates = await Promise.all(
+      parsed.candidates.map(async (cand) => {
+        const conflicts = await detectKnowledgeConflicts(cand, existingUnits, false);
+        return {
+          ...cand,
+          conflicts,
+          isDuplicate: conflicts.some((c) => c.conflictType === "duplicate"),
+          hasContradiction: conflicts.some((c) => c.conflictType === "contradiction"),
+        };
       }),
     );
+
+    res.json({
+      candidates: enrichedCandidates,
+      totalParsed: enrichedCandidates.length,
+      duplicateCount: enrichedCandidates.filter((c) => c.isDuplicate).length,
+      contradictionCount: enrichedCandidates.filter((c) => c.hasContradiction).length,
+      extractedTextPreview: parsed.extractedTextPreview || null,
+    });
   } catch (err: any) {
-    logger.warn({ err: err?.message }, "Fallback in /atlas/knowledge-units");
-    res.json({ knowledgeUnits: [] });
+    res.status(400).json({ error: err?.message || "Failed to parse import content" });
   }
+});
+
+router.post("/atlas/knowledge-units/import/commit", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+  if (!requireSharedWrite(context, res)) return;
+
+  const { rules, fileName, validationStatus, isGlobal } = req.body || {};
+  if (!Array.isArray(rules) || rules.length === 0) {
+    res.status(400).json({ error: "At least one rule is required to import." });
+    return;
+  }
+
+  const targetStatus = validationStatus === "validated" ? "validated" : "pending_review";
+  const targetGlobal = Boolean(isGlobal);
+  const sourceTitle = fileName ? `Imported Knowledge: ${String(fileName).slice(0, 120)}` : "Bulk Imported Engineering Heuristics";
+
+  const [sourceRecord] = await db
+    .insert(atlasSourcesTable)
+    .values({
+      workspaceId: context.workspaceId,
+      creatorId: context.userId,
+      title: sourceTitle,
+      kind: "document",
+      content: `Bulk imported ${rules.length} engineering heuristics on ${new Date().toISOString()}.`,
+      permissionConfirmed: true,
+      profileAnalysisConsent: true,
+    })
+    .returning();
+
+  const insertValues = rules.slice(0, 200).map((r: any) => ({
+    workspaceId: context.workspaceId,
+    domain: normalizeKnowledgeDomain(r.domain),
+    topic: String(r.topic || "Imported Engineering Rule").trim(),
+    problem: r.problem ? String(r.problem).trim() : null,
+    context: r.context ? String(r.context).trim() : sourceTitle,
+    experience: `Bulk Imported (${fileName || "Direct Import"})`,
+    reasoning: r.reasoning ? String(r.reasoning).trim() : null,
+    decision: r.decision ? String(r.decision).trim() : null,
+    outcome: r.outcome ? String(r.outcome).trim() : null,
+    lesson: r.lesson ? String(r.lesson).trim() : null,
+    heuristic: String(r.heuristic || r.topic || "").trim(),
+    exception: r.exception ? String(r.exception).trim() : null,
+    sourceRecordId: sourceRecord.id,
+    isGlobal: Boolean(r.isGlobal ?? targetGlobal),
+    isActive: true,
+    priority: normalizePriority(r.priority),
+    unitType: "bulk_imported",
+    confidence: targetStatus === "validated" ? 1.0 : 0.85,
+    validationStatus: targetStatus,
+  }));
+
+  let insertedCount = 0;
+  for (let i = 0; i < insertValues.length; i += 25) {
+    const batch = insertValues.slice(i, i + 25);
+    await db.insert(atlasKnowledgeUnitsTable).values(batch);
+    insertedCount += batch.length;
+  }
+
+  await activity(context.workspaceId, context.userId, "imported", "knowledge_units", sourceRecord.id);
+
+  res.status(201).json({
+    importedCount: insertedCount,
+    sourceId: sourceRecord.id,
+    validationStatus: targetStatus,
+    message: `Imported ${insertedCount} knowledge unit(s) as ${targetStatus === "pending_review" ? "Pending Review" : "Validated"}.`,
+  });
 });
 
 router.post("/atlas/knowledge-units", async (req, res): Promise<void> => {
@@ -1679,8 +2040,8 @@ router.post("/atlas/knowledge-units", async (req, res): Promise<void> => {
     .insert(atlasKnowledgeUnitsTable)
     .values({
       workspaceId: context.workspaceId,
-      domain: parsed.data.domain,
-      topic: parsed.data.topic,
+      domain: normalizeKnowledgeDomain(parsed.data.domain),
+      topic: parsed.data.topic.trim(),
       problem: parsed.data.problem ?? null,
       context: parsed.data.context ?? null,
       experience: parsed.data.experience ?? "Directly taught by human SME",
@@ -1690,14 +2051,82 @@ router.post("/atlas/knowledge-units", async (req, res): Promise<void> => {
       lesson: parsed.data.lesson ?? null,
       heuristic: parsed.data.heuristic ?? null,
       exception: parsed.data.exception ?? null,
-      confidence: 1.0,
-      validationStatus: "validated",
+      isGlobal: parsed.data.isGlobal ?? false,
+      isActive: parsed.data.isActive ?? true,
+      priority: normalizePriority(parsed.data.priority),
+      confidence: parsed.data.confidence ?? 1.0,
+      validationStatus: parsed.data.validationStatus ?? "validated",
+      updatedAt: new Date(),
     })
     .returning();
 
   await activity(context.workspaceId, context.userId, "created", "knowledge_unit", created.id);
 
-  res.status(201).json(created);
+  res.status(201).json({ ...created, canEdit: true });
+});
+
+router.patch("/atlas/knowledge-units/:id", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+  if (!requireSharedWrite(context, res)) return;
+
+  const id = req.params.id;
+  const parsed = UpdateKnowledgeUnitBody.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: parsed.error.message });
+    return;
+  }
+
+  const [existing] = await db
+    .select()
+    .from(atlasKnowledgeUnitsTable)
+    .where(eq(atlasKnowledgeUnitsTable.id, id))
+    .limit(1);
+
+  if (!existing) {
+    res.status(404).json({ error: "Knowledge unit not found" });
+    return;
+  }
+
+  if (existing.workspaceId !== context.workspaceId) {
+    res.status(403).json({ error: "This global rule is owned by another workspace and cannot be modified here." });
+    return;
+  }
+
+  const updateFields: Record<string, any> = { updatedAt: new Date() };
+  if (parsed.data.domain !== undefined) updateFields.domain = normalizeKnowledgeDomain(parsed.data.domain);
+  if (parsed.data.topic !== undefined) updateFields.topic = parsed.data.topic.trim();
+  if (parsed.data.problem !== undefined) updateFields.problem = parsed.data.problem;
+  if (parsed.data.context !== undefined) updateFields.context = parsed.data.context;
+  if (parsed.data.experience !== undefined) updateFields.experience = parsed.data.experience;
+  if (parsed.data.reasoning !== undefined) updateFields.reasoning = parsed.data.reasoning;
+  if (parsed.data.decision !== undefined) updateFields.decision = parsed.data.decision;
+  if (parsed.data.outcome !== undefined) updateFields.outcome = parsed.data.outcome;
+  if (parsed.data.lesson !== undefined) updateFields.lesson = parsed.data.lesson;
+  if (parsed.data.heuristic !== undefined) updateFields.heuristic = parsed.data.heuristic;
+  if (parsed.data.exception !== undefined) updateFields.exception = parsed.data.exception;
+  if (parsed.data.isGlobal !== undefined) updateFields.isGlobal = parsed.data.isGlobal;
+  if (parsed.data.isActive !== undefined) updateFields.isActive = parsed.data.isActive;
+  if (parsed.data.priority !== undefined) updateFields.priority = normalizePriority(parsed.data.priority);
+  if (parsed.data.confidence !== undefined) updateFields.confidence = parsed.data.confidence;
+  if (parsed.data.validationStatus !== undefined) {
+    updateFields.validationStatus = parsed.data.validationStatus;
+    if (parsed.data.validationStatus === "validated" && parsed.data.confidence === undefined) {
+      updateFields.confidence = 1.0;
+    }
+    if (parsed.data.validationStatus === "archived" && parsed.data.isActive === undefined) {
+      updateFields.isActive = false;
+    }
+  }
+
+  const [updated] = await db
+    .update(atlasKnowledgeUnitsTable)
+    .set(updateFields)
+    .where(and(eq(atlasKnowledgeUnitsTable.id, id), eq(atlasKnowledgeUnitsTable.workspaceId, context.workspaceId)))
+    .returning();
+
+  await activity(context.workspaceId, context.userId, "updated", "knowledge_unit", id);
+  res.json({ ...updated, canEdit: true });
 });
 
 router.delete("/atlas/knowledge-units/:id", async (req, res): Promise<void> => {
@@ -1706,6 +2135,22 @@ router.delete("/atlas/knowledge-units/:id", async (req, res): Promise<void> => {
   if (!requireSharedWrite(context, res)) return;
 
   const id = req.params.id;
+  const [existing] = await db
+    .select({ id: atlasKnowledgeUnitsTable.id, workspaceId: atlasKnowledgeUnitsTable.workspaceId })
+    .from(atlasKnowledgeUnitsTable)
+    .where(eq(atlasKnowledgeUnitsTable.id, id))
+    .limit(1);
+
+  if (!existing) {
+    res.status(404).json({ error: "Knowledge unit not found" });
+    return;
+  }
+
+  if (existing.workspaceId !== context.workspaceId) {
+    res.status(403).json({ error: "This global rule is owned by another workspace and cannot be deleted from here." });
+    return;
+  }
+
   await db
     .delete(atlasKnowledgeUnitsTable)
     .where(
@@ -2317,21 +2762,43 @@ router.delete("/atlas/delegation-rules/:id", async (req, res): Promise<void> => 
 router.get("/atlas/tacit-capture/question", async (req, res): Promise<void> => {
   const context = await workspaceContext(req, res);
   if (!context) return;
+  const focusDomain = typeof req.query.focusDomain === "string" ? req.query.focusDomain : undefined;
   const { generateSocraticQuestion } = await import("../lib/atlasTacitEngine");
-  const interview = await generateSocraticQuestion(context.workspaceId);
+  const interview = await generateSocraticQuestion(context.workspaceId, { focusDomain });
   res.json(interview);
+});
+
+router.get("/atlas/tacit-capture/history", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+  const { getSocraticInterviewHistory } = await import("../lib/atlasTacitEngine");
+  const interviews = await getSocraticInterviewHistory(context.workspaceId);
+  res.json({ interviews });
+});
+
+router.post("/atlas/tacit-capture/preview", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+  const { interviewId, smeAnswer } = req.body || {};
+  if (!interviewId || !smeAnswer) {
+    res.status(400).json({ error: "interviewId and smeAnswer are required" });
+    return;
+  }
+  const { previewSocraticAnswer } = await import("../lib/atlasTacitEngine");
+  const preview = await previewSocraticAnswer(context.workspaceId, interviewId, smeAnswer);
+  res.json({ preview });
 });
 
 router.post("/atlas/tacit-capture/answer", async (req, res): Promise<void> => {
   const context = await workspaceContext(req, res);
   if (!context) return;
-  const { interviewId, smeAnswer } = req.body;
+  const { interviewId, smeAnswer, overrides } = req.body || {};
   if (!interviewId || !smeAnswer) {
     res.status(400).json({ error: "interviewId and smeAnswer are required" });
     return;
   }
   const { processSocraticAnswer } = await import("../lib/atlasTacitEngine");
-  const result = await processSocraticAnswer(context.workspaceId, interviewId, smeAnswer);
+  const result = await processSocraticAnswer(context.workspaceId, interviewId, smeAnswer, overrides);
   await activity(context.workspaceId, context.userId, "created", "knowledge_unit", result.knowledgeUnit.id);
   res.json(result);
 });

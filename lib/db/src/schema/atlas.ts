@@ -223,15 +223,24 @@ export const atlasKnowledgeUnitsTable = pgTable(
     sourceRecordId: text("source_record_id"),
     sourceDraftId: text("source_draft_id"),
     isGlobal: boolean("is_global").notNull().default(false),
+    isActive: boolean("is_active").notNull().default(true),
+    priority: text("priority").notNull().default("standard"),
     unitType: text("unit_type").notNull().default("heuristic"),
     confidence: doublePrecision("confidence").notNull().default(1.0),
     validationStatus: text("validation_status").notNull().default("validated"),
+    usageCount: integer("usage_count").notNull().default(0),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+    lastUsedChannel: text("last_used_channel"),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
     createdAt: createdAt(),
   },
   (table) => [
     index("atlas_knowledge_units_workspace_idx").on(table.workspaceId),
     index("atlas_knowledge_units_domain_idx").on(table.domain),
     index("atlas_knowledge_units_global_idx").on(table.isGlobal),
+    index("atlas_knowledge_units_active_idx").on(table.isActive),
   ],
 );
 

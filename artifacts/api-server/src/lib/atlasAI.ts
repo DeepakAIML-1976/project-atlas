@@ -1,5 +1,6 @@
 import { TWIN_FIELD_KEYS } from "./atlas.js";
 import { getLLMConfig } from "./atlasLLM.js";
+import { CANONICAL_DOMAINS, normalizeKnowledgeDomain, normalizePriority, type KnowledgePriority } from "./knowledgeHubEngine.js";
 
 export interface ProfileSuggestion {
   key: typeof TWIN_FIELD_KEYS[number];
@@ -64,6 +65,8 @@ export interface ExtractedKnowledgeUnit {
   reasoning?: string;
   heuristic?: string;
   lesson?: string;
+  exception?: string;
+  priority?: KnowledgePriority;
 }
 
 export async function extractCorrectionKnowledgeUnit(
@@ -89,13 +92,15 @@ Analyze the difference between what the twin proposed and what the human specifi
 
 Return ONLY a JSON object with this format:
 {
-  "domain": "e.g. Piping Engineering / Project Governance / Materials & Integrity",
+  "domain": "One of: ${CANONICAL_DOMAINS.join(", ")}",
   "topic": "e.g. Flange Rating Selection / Sour Gas Material Spec",
   "problem": "Brief summary of the engineering problem or query context",
   "context": "Context information",
   "reasoning": "The underlying rationale behind the human's edit or rejection",
   "heuristic": "A clear, actionable rule/heuristic for future AI decisions (e.g. 'Always require NACE MR0175 compliance for sour gas service (>0.05 psia H2S partial pressure)')",
-  "lesson": "Key lesson learned for the AI Digital Twin"
+  "lesson": "Key lesson learned for the AI Digital Twin",
+  "exception": "Any boundary condition or exception if applicable (or null)",
+  "priority": "standard" | "high" | "safety_critical"
 }`,
           },
           {
@@ -112,13 +117,15 @@ Human Edit/Rejection: ${correctionOrReason}`,
         const parsed = JSON.parse(raw);
         if (parsed.domain && parsed.topic) {
           return {
-            domain: String(parsed.domain),
+            domain: normalizeKnowledgeDomain(String(parsed.domain)),
             topic: String(parsed.topic),
             problem: parsed.problem ? String(parsed.problem) : undefined,
             context: parsed.context ? String(parsed.context) : contextInfo,
             reasoning: parsed.reasoning ? String(parsed.reasoning) : undefined,
             heuristic: parsed.heuristic ? String(parsed.heuristic) : undefined,
             lesson: parsed.lesson ? String(parsed.lesson) : undefined,
+            exception: parsed.exception ? String(parsed.exception) : undefined,
+            priority: normalizePriority(parsed.priority),
           };
         }
       }

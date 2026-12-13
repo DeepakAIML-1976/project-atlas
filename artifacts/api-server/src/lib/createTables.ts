@@ -117,9 +117,16 @@ export async function ensurePCOSTablesExist() {
       CREATE INDEX IF NOT EXISTS "atlas_chat_drafts_chat_idx" ON "atlas_chat_drafts" ("chat_id");
     `);
 
-    // Make standard 103 heuristics global so they serve as common engineering brain across all engineers
+    // Ensure Knowledge Units lifecycle, priority, and usage analytics columns exist
     await db.execute(sql`
-      UPDATE "atlas_knowledge_units" SET "is_global" = true WHERE "is_global" IS NOT TRUE;
+      ALTER TABLE "atlas_knowledge_units"
+        ADD COLUMN IF NOT EXISTS "is_active" boolean NOT NULL DEFAULT true,
+        ADD COLUMN IF NOT EXISTS "priority" text NOT NULL DEFAULT 'standard',
+        ADD COLUMN IF NOT EXISTS "usage_count" integer NOT NULL DEFAULT 0,
+        ADD COLUMN IF NOT EXISTS "last_used_at" timestamp with time zone,
+        ADD COLUMN IF NOT EXISTS "last_used_channel" text,
+        ADD COLUMN IF NOT EXISTS "updated_at" timestamp with time zone NOT NULL DEFAULT now();
+      CREATE INDEX IF NOT EXISTS "atlas_knowledge_units_active_idx" ON "atlas_knowledge_units" ("is_active");
     `);
 
     // Ensure atlas_users table exists for database-driven authentication & consent audit

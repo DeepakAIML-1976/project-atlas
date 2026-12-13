@@ -1,4 +1,4 @@
-import { eq, or, and, desc } from "drizzle-orm";
+import { eq, or, and, desc, inArray, sql } from "drizzle-orm";
 import {
   db,
   atlasKnowledgeUnitsTable,
@@ -18,6 +18,28 @@ import {
 import { getLLMConfig } from "./atlasLLM.js";
 import { logger } from "./logger.js";
 import { dispatchCalendarMeetingInvite } from "./integrations/msGraph.js";
+import { scoreKnowledgeUnitSearch } from "./knowledgeHubEngine.js";
+
+/**
+ * Increments usage_count and updates last_used_at / last_used_channel for heuristics
+ * actually matched and injected into a twin response.
+ */
+export async function recordKnowledgeUnitsUsage(unitIds: string[], channel: string): Promise<void> {
+  const uniqueIds = Array.from(new Set(unitIds.filter(Boolean)));
+  if (uniqueIds.length === 0) return;
+  try {
+    await db
+      .update(atlasKnowledgeUnitsTable)
+      .set({
+        usageCount: sql`COALESCE(${atlasKnowledgeUnitsTable.usageCount}, 0) + 1`,
+        lastUsedAt: new Date(),
+        lastUsedChannel: channel,
+      })
+      .where(inArray(atlasKnowledgeUnitsTable.id, uniqueIds));
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, "Failed to record knowledge unit usage analytics");
+  }
+}
 
 export interface VerificationQuery {
   workspaceId: string;
@@ -95,6 +117,8 @@ export interface HierarchyEvidence {
     domain?: string;
     topic: string;
     heuristic: string;
+    priority?: string;
+    exception?: string | null;
   }>;
   matchedHeuristicsCount?: number;
   tier5Sources: Array<{
@@ -573,6 +597,10 @@ export async function gather8TierHierarchyContext(
         reasoning: atlasKnowledgeUnitsTable.reasoning,
         decision: atlasKnowledgeUnitsTable.decision,
         lesson: atlasKnowledgeUnitsTable.lesson,
+        exception: atlasKnowledgeUnitsTable.exception,
+        isActive: atlasKnowledgeUnitsTable.isActive,
+        priority: atlasKnowledgeUnitsTable.priority,
+        validationStatus: atlasKnowledgeUnitsTable.validationStatus,
       })
       .from(atlasKnowledgeUnitsTable)
       .where(or(eq(atlasKnowledgeUnitsTable.workspaceId, workspaceId), eq(atlasKnowledgeUnitsTable.isGlobal, true))),
@@ -826,15 +854,27 @@ export async function gather8TierHierarchyContext(
     }));
 
   // =========================================================================
-  // LAYER 5: KNOWLEDGE & GOLDEN ENGINEERING HEURISTICS (Workspace + Global)
+  // LAYER 5: KNOWLEDGE & GOLDEN ENGINEERING HEURISTICS (Active & Validated Only, Semantic + Priority Weighted)
   // =========================================================================
-  const scoredHeuristics = allHeuristics
+  const combinedQueryForSemantic = `${options?.subject || ""} ${messageText}`.trim();
+  const activeValidatedHeuristics = allHeuristics.filter(
+    (ku) => ku.isActive !== false && ku.validationStatus === "validated",
+  );
+
+  const scoredHeuristics = activeValidatedHeuristics
     .map((ku) => {
-      const fullKuText = [ku.problem, ku.context, ku.heuristic, ku.reasoning, ku.decision, ku.lesson]
+      const fullKuText = [ku.problem, ku.context, ku.heuristic, ku.reasoning, ku.decision, ku.lesson, ku.exception]
         .filter(Boolean)
         .join(" | ");
       const rel = scoreRecordRelevance(`${ku.domain} ${ku.topic}`, fullKuText, signals);
-      return { ku, score: rel.score, isRelevant: rel.isRelevant };
+      const sem = scoreKnowledgeUnitSearch(ku, combinedQueryForSemantic, true);
+      const isRelevant = rel.isRelevant || (sem.matched && sem.score >= 18);
+      let combinedScore = rel.score + (sem.matched ? Math.round(sem.score * 0.45) : 0);
+      if (isRelevant) {
+        if (ku.priority === "safety_critical") combinedScore += 30;
+        else if (ku.priority === "high") combinedScore += 12;
+      }
+      return { ku, score: combinedScore, isRelevant };
     })
     .filter((x) => x.isRelevant)
     .sort((a, b) => b.score - a.score);
@@ -845,6 +885,7 @@ export async function gather8TierHierarchyContext(
     const details = [
       ku.heuristic || ku.decision,
       ku.reasoning && ku.reasoning !== ku.heuristic ? `Reasoning: ${ku.reasoning}` : null,
+      ku.exception ? `Exception / Boundary Condition: ${ku.exception}` : null,
       ku.lesson ? `Lesson: ${ku.lesson}` : null,
     ]
       .filter(Boolean)
@@ -853,7 +894,9 @@ export async function gather8TierHierarchyContext(
       id: ku.id,
       domain: ku.domain,
       topic: ku.topic,
-      heuristic: details.slice(0, 900),
+      priority: ku.priority || "standard",
+      exception: ku.exception ?? null,
+      heuristic: details.slice(0, 950),
     };
   });
 
@@ -1079,7 +1122,15 @@ export function format8TierHierarchyPrompt(evidence: HierarchyEvidence): string 
   const t5Heuristics =
     evidence.tier4Heuristics.length > 0
       ? evidence.tier4Heuristics
-          .map((h) => `  - [${h.domain ? `${h.domain} — ` : ""}${h.topic}]: ${h.heuristic}`)
+          .map((h) => {
+            const pTag =
+              h.priority === "safety_critical"
+                ? "[SAFETY-CRITICAL MANDATORY RULE] "
+                : h.priority === "high"
+                  ? "[HIGH PRIORITY] "
+                  : "";
+            return `  - ${pTag}[${h.domain ? `${h.domain} — ` : ""}${h.topic}]: ${h.heuristic}`;
+          })
           .join("\n")
       : "  - (No specific heuristic rule matched; apply standard ASME B31.3 / B16.5 / API 570 piping SME principles where relevant)";
 
@@ -1195,6 +1246,14 @@ export async function verifyContextAndResolve(query: VerificationQuery): Promise
     referenceDate,
     chatId,
   });
+
+  // Record runtime usage analytics for matched active heuristics
+  if (hierarchy.tier4Heuristics.length > 0) {
+    void recordKnowledgeUnitsUsage(
+      hierarchy.tier4Heuristics.map((h) => h.id),
+      channel,
+    );
+  }
 
   const combinedText = `${subject || ""}\n${fullConversationContext}\n${senderName}: ${messageText}`;
 
