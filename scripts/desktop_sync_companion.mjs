@@ -649,7 +649,7 @@ async function outlookSyncCycle() {
       for (const m of meetings) {
         const scheduledDate = m.start ? new Date(m.start) : null;
         if (!scheduledDate || Number.isNaN(scheduledDate.getTime())) continue;
-        if (scheduledDate.getTime() > maxWindowMs) continue;
+        if (scheduledDate.getTime() < nowMs || scheduledDate.getTime() > maxWindowMs) continue;
 
         const key = `${(m.subject || "Untitled Meeting").trim().toLowerCase()}:::${scheduledDate.toISOString()}`;
         activeCalendarKeys.add(key);
@@ -686,20 +686,32 @@ async function outlookSyncCycle() {
         newMeetings++;
       }
 
-      // Prune canceled or out-of-window idle meetings so the 7-day calendar stays accurate
+      // Automatically delete past meetings (all statuses past their time, plus stale in_call >3h),
+      // out-of-window idle meetings, and meetings removed/canceled in Outlook
+      const pastDeleteRes = await client.query(
+        `DELETE FROM atlas_live_meetings
+         WHERE workspace_id = $1
+           AND (
+             (bot_status <> 'in_call' AND COALESCE(alarm_status, 'none') <> 'armed' AND scheduled_at IS NOT NULL AND scheduled_at < NOW())
+             OR (bot_status <> 'in_call' AND alarm_status = 'armed' AND scheduled_at IS NOT NULL AND scheduled_at < NOW() - INTERVAL '10 minutes')
+             OR (bot_status = 'in_call' AND COALESCE(joined_at, scheduled_at) < NOW() - INTERVAL '3 hours')
+           )`,
+        [WORKSPACE_ID],
+      );
+      prunedMeetings += pastDeleteRes.rowCount || 0;
+
       for (const r of existingMeetingsRes.rows) {
         if (r.bot_status !== "idle") continue;
         const t = r.scheduled_at ? new Date(r.scheduled_at).getTime() : null;
         const k = `${(r.meeting_title || "").trim().toLowerCase()}:::${r.scheduled_at ? new Date(r.scheduled_at).toISOString() : ""}`;
-        const isPast = t !== null && t < nowMs - 2 * 60 * 60 * 1000;
         const isBeyondWeek = t !== null && t > maxWindowMs;
         const isRemovedFromOutlook = t !== null && t >= nowMs && t <= maxWindowMs && !activeCalendarKeys.has(k);
-        if (isPast || isBeyondWeek || isRemovedFromOutlook) {
-          await client.query(
-            "DELETE FROM atlas_live_meetings WHERE id = $1 AND NOT EXISTS (SELECT 1 FROM atlas_meeting_triggers WHERE live_meeting_id = $1)",
+        if (isBeyondWeek || isRemovedFromOutlook) {
+          const delRes = await client.query(
+            "DELETE FROM atlas_live_meetings WHERE id = $1",
             [r.id],
           );
-          prunedMeetings++;
+          prunedMeetings += delRes.rowCount || 0;
         }
       }
     }
@@ -736,6 +748,19 @@ async function meetingAlarmMonitorCycle() {
 
   try {
     client = await pool.connect();
+
+    // Auto-delete past meetings even when Outlook is closed
+    await client.query(
+      `DELETE FROM atlas_live_meetings
+       WHERE workspace_id = $1
+         AND (
+           (bot_status <> 'in_call' AND COALESCE(alarm_status, 'none') <> 'armed' AND scheduled_at IS NOT NULL AND scheduled_at < NOW())
+           OR (bot_status <> 'in_call' AND alarm_status = 'armed' AND scheduled_at IS NOT NULL AND scheduled_at < NOW() - INTERVAL '10 minutes')
+           OR (bot_status = 'in_call' AND COALESCE(joined_at, scheduled_at) < NOW() - INTERVAL '3 hours')
+         )`,
+      [WORKSPACE_ID],
+    );
+
     const res = await client.query(
       `SELECT id, meeting_title, meeting_url, scheduled_at, alarm_at, alarm_status, alarm_lead_minutes, join_mode, post_disclosure, bot_display_name
        FROM atlas_live_meetings

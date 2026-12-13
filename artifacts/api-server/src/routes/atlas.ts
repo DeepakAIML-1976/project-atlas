@@ -2263,10 +2263,67 @@ router.post("/atlas/knowledge-units/seed-top100", async (req, res): Promise<void
   );
 });
 
+/**
+ * Automatically deletes live meetings whose scheduled date & time have already passed:
+ * - Any idle/left/failed/unarmed meeting with scheduled_at < NOW()
+ * - Any armed scheduled meeting past a 10-minute join grace window
+ * - Any stale in_call session older than 3 hours
+ */
+async function prunePastLiveMeetings(workspaceId: string): Promise<number> {
+  const now = new Date();
+  const armedGraceCutoff = new Date(now.getTime() - 10 * 60 * 1000);
+  const staleCallCutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+
+  const deleted = await db
+    .delete(atlasLiveMeetingsTable)
+    .where(
+      and(
+        eq(atlasLiveMeetingsTable.workspaceId, workspaceId),
+        or(
+          // Non-in_call and not currently armed within 10-minute join grace window
+          and(
+            sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
+            sql`(${atlasLiveMeetingsTable.alarmStatus} IS NULL OR ${atlasLiveMeetingsTable.alarmStatus} <> 'armed')`,
+            sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${now}`,
+          ),
+          // Armed scheduled meetings that missed start by more than 10 minutes
+          and(
+            sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
+            sql`${atlasLiveMeetingsTable.alarmStatus} = 'armed'`,
+            sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${armedGraceCutoff}`,
+          ),
+          // Stale in_call sessions older than 3 hours
+          and(
+            eq(atlasLiveMeetingsTable.botStatus, "in_call"),
+            sql`COALESCE(${atlasLiveMeetingsTable.joinedAt}, ${atlasLiveMeetingsTable.scheduledAt}) < ${staleCallCutoff}`,
+          ),
+        ),
+      ),
+    )
+    .returning({ id: atlasLiveMeetingsTable.id });
+
+  return deleted.length;
+}
+
+router.delete("/atlas/live-meetings/past", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+  if (!requireSharedWrite(context, res)) return;
+  const deletedCount = await prunePastLiveMeetings(context.workspaceId);
+  res.json({ deletedCount });
+});
+
 router.get("/atlas/live-meetings", async (req, res): Promise<void> => {
   try {
     const context = await workspaceContext(req, res);
     if (!context) return;
+
+    // Automatically remove past meetings whose date and time have passed
+    try {
+      await prunePastLiveMeetings(context.workspaceId);
+    } catch (pruneErr: any) {
+      logger.warn({ err: pruneErr?.message }, "Past live meeting auto-prune warning");
+    }
 
     const allMeetings = await db
       .select()
@@ -2274,16 +2331,22 @@ router.get("/atlas/live-meetings", async (req, res): Promise<void> => {
       .where(eq(atlasLiveMeetingsTable.workspaceId, context.workspaceId))
       .orderBy(asc(atlasLiveMeetingsTable.scheduledAt), desc(atlasLiveMeetingsTable.createdAt));
 
-    // Only display upcoming meetings for the next 7 days (plus any currently active in-call session)
+    // Only display upcoming meetings for the next 7 days (plus any active in-call session within 3h)
     const nowMs = Date.now();
-    const minWindowMs = nowMs - 60 * 60 * 1000; // allow ongoing meetings that started up to 1h ago
+    const armedGraceMs = nowMs - 10 * 60 * 1000;
+    const staleCallMs = nowMs - 3 * 60 * 60 * 1000;
     const maxWindowMs = nowMs + 7 * 24 * 60 * 60 * 1000;
 
     const liveMeetings = allMeetings.filter((m) => {
-      if (m.botStatus === "in_call") return true;
+      if (m.botStatus === "in_call") {
+        const refMs = m.joinedAt ? new Date(m.joinedAt).getTime() : m.scheduledAt ? new Date(m.scheduledAt).getTime() : nowMs;
+        return !Number.isNaN(refMs) && refMs >= staleCallMs;
+      }
       if (!m.scheduledAt) return false;
       const t = new Date(m.scheduledAt).getTime();
-      return !Number.isNaN(t) && t >= minWindowMs && t <= maxWindowMs;
+      if (Number.isNaN(t) || t > maxWindowMs) return false;
+      if (m.alarmStatus === "armed") return t >= armedGraceMs;
+      return t >= nowMs;
     });
 
     res.json(GetLiveMeetingsResponse.parse({ liveMeetings }));

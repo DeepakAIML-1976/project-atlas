@@ -1,5 +1,5 @@
 import { spawn, execSync } from "node:child_process";
-import { and, eq } from "drizzle-orm";
+import { and, eq, or, sql } from "drizzle-orm";
 import { db, atlasLiveMeetingsTable } from "@workspace/db";
 import { logger } from "../logger.js";
 
@@ -178,6 +178,34 @@ export async function syncOutlookCalendar(
     const meetings = await readOutlookCalendar(daysAhead, targetAccount);
     logger.info({ count: meetings.length, workspaceId }, "Scanned Outlook calendar items");
 
+    // Automatically prune past meetings whose date and time have already passed
+    const now = new Date();
+    const armedGraceCutoff = new Date(now.getTime() - 10 * 60 * 1000);
+    const staleCallCutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
+    await db
+      .delete(atlasLiveMeetingsTable)
+      .where(
+        and(
+          eq(atlasLiveMeetingsTable.workspaceId, workspaceId),
+          or(
+            and(
+              sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
+              sql`(${atlasLiveMeetingsTable.alarmStatus} IS NULL OR ${atlasLiveMeetingsTable.alarmStatus} <> 'armed')`,
+              sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${now}`,
+            ),
+            and(
+              sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
+              sql`${atlasLiveMeetingsTable.alarmStatus} = 'armed'`,
+              sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${armedGraceCutoff}`,
+            ),
+            and(
+              eq(atlasLiveMeetingsTable.botStatus, "in_call"),
+              sql`COALESCE(${atlasLiveMeetingsTable.joinedAt}, ${atlasLiveMeetingsTable.scheduledAt}) < ${staleCallCutoff}`,
+            ),
+          ),
+        ),
+      );
+
     // Load existing live meetings for workspace to deduplicate
     const existing = await db
       .select({
@@ -197,9 +225,14 @@ export async function syncOutlookCalendar(
 
     let added = 0;
     const syncedMeetings = [];
+    const nowMs = now.getTime();
+    const maxWindowMs = nowMs + daysAhead * 24 * 60 * 60 * 1000;
 
     for (const m of meetings) {
       const scheduledDate = m.start ? new Date(m.start) : new Date();
+      if (scheduledDate.getTime() < nowMs || scheduledDate.getTime() > maxWindowMs) {
+        continue;
+      }
       const key = `${m.subject.trim().toLowerCase()}:::${scheduledDate.toISOString()}`;
 
       if (existingKeys.has(key)) {
