@@ -752,5 +752,50 @@ router.post("/atlas/integrations/chat/sync", async (req, res): Promise<void> => 
   }
 });
 
+// POST workstation companion live utterance evaluation (Smart Speak vs Type decision engine)
+router.post("/atlas/integrations/companion/live-evaluate", async (req, res): Promise<void> => {
+  try {
+    const { workspaceId, liveMeetingId, speakerName, text, sourceChannel, roomActive } = req.body || {};
+    if (!workspaceId || !liveMeetingId || !text) {
+      res.status(400).json({ error: "workspaceId, liveMeetingId, and text are required." });
+      return;
+    }
+
+    const { atlasLiveMeetingsTable } = await import("@workspace/db");
+    const [meeting] = await db
+      .select({ id: atlasLiveMeetingsTable.id, botStatus: atlasLiveMeetingsTable.botStatus })
+      .from(atlasLiveMeetingsTable)
+      .where(
+        and(
+          eq(atlasLiveMeetingsTable.id, String(liveMeetingId)),
+          eq(atlasLiveMeetingsTable.workspaceId, String(workspaceId)),
+        ),
+      )
+      .limit(1);
+
+    if (!meeting || (meeting.botStatus !== "in_call" && meeting.botStatus !== "scheduled")) {
+      res.status(404).json({ error: "Active live meeting session not found." });
+      return;
+    }
+
+    const { processLiveTranscriptChunk } = await import("../lib/atlasMeetingBot.js");
+    const result = await processLiveTranscriptChunk(
+      String(workspaceId),
+      String(liveMeetingId),
+      String(speakerName || "Meeting Speaker"),
+      String(text),
+      {
+        sourceChannel: sourceChannel === "chat" ? "chat" : "voice",
+        roomActive: Boolean(roomActive),
+      },
+    );
+
+    res.json(result);
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, "Companion live-evaluate notice");
+    res.status(500).json({ error: err?.message || "Evaluation failed" });
+  }
+});
+
 export default router;
 

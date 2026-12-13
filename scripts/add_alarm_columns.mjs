@@ -18,9 +18,11 @@ async function run() {
       ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "alarm_at" timestamp with time zone;
       ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "alarm_status" text NOT NULL DEFAULT 'none';
       ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "alarm_lead_minutes" integer NOT NULL DEFAULT 2;
-      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "join_mode" text NOT NULL DEFAULT 'teams_web_auth';
+      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "join_mode" text NOT NULL DEFAULT 'teams_desktop_app';
+      ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "interaction_mode_override" text NOT NULL DEFAULT 'use_global';
       ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "post_disclosure" boolean NOT NULL DEFAULT true;
       ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "last_alarm_error" text;
+      ALTER TABLE "atlas_twin_preferences" ADD COLUMN IF NOT EXISTS "meeting_interaction_policy" jsonb;
     `);
     console.log("Successfully ensured alarm & join-mode columns on atlas_live_meetings.");
   } finally {

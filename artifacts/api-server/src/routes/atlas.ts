@@ -1861,6 +1861,7 @@ router.post("/atlas/live-meetings", async (req, res): Promise<void> => {
 
   const targetUrl = parsed.data.meetingUrl || "https://teams.live.com/meet/9316037901950?p=SSIGbvBMKPS7lxh5OZ";
   const joinMode = parsed.data.joinMode === "teams_web_auth" ? "teams_web_auth" : "teams_desktop_app";
+  const interactionModeOverride = parsed.data.interactionModeOverride || "use_global";
   const alarmLeadMinutes = parsed.data.alarmLeadMinutes ?? 2;
   const postDisclosure = parsed.data.postDisclosure ?? true;
   const scheduledAt = parsed.data.scheduledAt ? new Date(parsed.data.scheduledAt) : new Date();
@@ -1883,6 +1884,7 @@ router.post("/atlas/live-meetings", async (req, res): Promise<void> => {
       alarmStatus: "armed",
       alarmLeadMinutes,
       joinMode,
+      interactionModeOverride,
       postDisclosure,
       lastAlarmError: null,
     })
@@ -1967,12 +1969,22 @@ router.post("/atlas/live-meetings/:id/transcript", async (req, res): Promise<voi
     id,
     parsed.data.speakerName,
     parsed.data.text,
+    {
+      sourceChannel: parsed.data.sourceChannel,
+      roomActive: parsed.data.roomActive,
+    },
   );
 
   res.json(
     IngestLiveTranscriptResponse.parse({
       processed: result.processed,
       triggerDetected: result.triggerDetected,
+      actionDecision: result.actionDecision,
+      replyText: result.replyText ?? null,
+      confidence: result.confidence ?? null,
+      riskLevel: result.riskLevel ?? null,
+      decisionReason: result.decisionReason ?? null,
+      autonomousDelivered: result.autonomousDelivered,
       triggeredAlert: result.triggeredAlert ?? null,
       extractedNote: result.extractedNote ?? null,
     }),
@@ -2023,6 +2035,14 @@ router.patch("/atlas/live-meetings/:id/bot-assignment", async (req, res): Promis
   const { id } = req.params;
   const botStatus = req.body?.botStatus === "scheduled" ? "scheduled" : "idle";
   const joinMode = req.body?.joinMode === "teams_web_auth" ? "teams_web_auth" : "teams_desktop_app";
+  const rawOverride = String(req.body?.interactionModeOverride || "use_global");
+  const interactionModeOverride =
+    rawOverride === "listen_only" ||
+    rawOverride === "chat_only" ||
+    rawOverride === "voice_only" ||
+    rawOverride === "smart_auto"
+      ? rawOverride
+      : "use_global";
   const requestedLead = Number(req.body?.alarmLeadMinutes);
   const alarmLeadMinutes = Number.isFinite(requestedLead) && requestedLead >= 0 && requestedLead <= 30 ? Math.round(requestedLead) : 2;
   const postDisclosure = typeof req.body?.postDisclosure === "boolean" ? req.body.postDisclosure : true;
@@ -2062,6 +2082,7 @@ router.patch("/atlas/live-meetings/:id/bot-assignment", async (req, res): Promis
       alarmStatus,
       alarmLeadMinutes,
       joinMode,
+      interactionModeOverride,
       postDisclosure,
       lastAlarmError: null,
     })

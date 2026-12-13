@@ -848,6 +848,7 @@ export const GetLiveMeetingsResponse = zod.object({
   "alarmStatus": zod.string().nullish(),
   "alarmLeadMinutes": zod.number().int().nullish(),
   "joinMode": zod.string().nullish(),
+  "interactionModeOverride": zod.string().nullish(),
   "postDisclosure": zod.boolean().nullish(),
   "lastAlarmError": zod.string().nullish(),
   "joinedAt": zod.coerce.date().nullish(),
@@ -870,6 +871,7 @@ export const CreateLiveMeetingBody = zod.object({
   "botDisplayName": zod.string().optional(),
   "scheduledAt": zod.coerce.date().nullish(),
   "joinMode": zod.enum(["teams_web_auth", "teams_desktop_app"]).optional(),
+  "interactionModeOverride": zod.enum(["use_global", "listen_only", "chat_only", "voice_only", "smart_auto"]).optional(),
   "alarmLeadMinutes": zod.number().int().min(0).max(30).optional(),
   "postDisclosure": zod.boolean().optional()
 })
@@ -908,6 +910,7 @@ export const GetLiveMeetingDetailResponse = zod.object({
   "alarmStatus": zod.string().nullish(),
   "alarmLeadMinutes": zod.number().int().nullish(),
   "joinMode": zod.string().nullish(),
+  "interactionModeOverride": zod.string().nullish(),
   "postDisclosure": zod.boolean().nullish(),
   "lastAlarmError": zod.string().nullish(),
   "joinedAt": zod.coerce.date().nullish(),
@@ -941,12 +944,20 @@ export const IngestLiveTranscriptParams = zod.object({
 
 export const IngestLiveTranscriptBody = zod.object({
   "speakerName": zod.string(),
-  "text": zod.string().min(1)
+  "text": zod.string().min(1),
+  "sourceChannel": zod.enum(["voice", "chat"]).optional(),
+  "roomActive": zod.boolean().optional()
 })
 
 export const IngestLiveTranscriptResponse = zod.object({
   "processed": zod.boolean(),
   "triggerDetected": zod.boolean(),
+  "actionDecision": zod.enum(["speak", "chat", "defer", "silent"]).optional(),
+  "replyText": zod.string().nullish(),
+  "confidence": zod.number().nullish(),
+  "riskLevel": zod.enum(["low", "medium", "high"]).nullish(),
+  "decisionReason": zod.string().nullish(),
+  "autonomousDelivered": zod.boolean().optional(),
   "triggeredAlert": zod.object({
   "id": zod.string(),
   "liveMeetingId": zod.string(),

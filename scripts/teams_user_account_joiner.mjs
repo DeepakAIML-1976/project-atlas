@@ -4,6 +4,9 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import crypto from "node:crypto";
+import { speakText } from "./tts_voice_engine.mjs";
+
+const ATLAS_API_BASE = (process.env.ATLAS_API_BASE_URL || "https://digital-twin-suite.onrender.com").replace(/\/$/, "");
 
 const requireDb = createRequire(new URL("../lib/db/package.json", import.meta.url));
 const requireRoot = createRequire(new URL("../package.json", import.meta.url));
@@ -57,6 +60,54 @@ async function updateMeetingState(meetingId, fields) {
       try {
         client.release();
       } catch {}
+    }
+  }
+}
+
+async function evaluateUtteranceWithAtlas({
+  workspaceId,
+  liveMeetingId,
+  speakerName,
+  text,
+  sourceChannel = "voice",
+  roomActive = false,
+}) {
+  if (!workspaceId || !liveMeetingId || !text) return null;
+  try {
+    const res = await fetch(`${ATLAS_API_BASE}/api/atlas/integrations/companion/live-evaluate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        workspaceId,
+        liveMeetingId,
+        speakerName,
+        text,
+        sourceChannel,
+        roomActive,
+      }),
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch (err) {
+    console.warn("[TeamsJoiner] Cloud live-evaluate notice:", err?.message || err);
+    return null;
+  }
+}
+
+async function loadWorkspaceMeetingPolicy(workspaceId) {
+  let client = null;
+  try {
+    client = await pool.connect();
+    const res = await client.query(
+      "SELECT meeting_interaction_policy FROM atlas_twin_preferences WHERE workspace_id = $1 LIMIT 1",
+      [workspaceId],
+    );
+    return res.rows[0]?.meeting_interaction_policy || {};
+  } catch {
+    return {};
+  } finally {
+    if (client) {
+      try { client.release(); } catch {}
     }
   }
 }
@@ -581,6 +632,7 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
             const fallbackOk = await tryFallbackToNativeTeamsDesktop({
               meetingUrl,
               meetingId,
+              workspaceId,
               ownerEmail,
               postDisclosure,
               reason: "Teams Web profile needs one-time sign-in — automatically joined via your signed-in Native Teams Desktop app.",
@@ -642,6 +694,7 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
             const fallbackOk = await tryFallbackToNativeTeamsDesktop({
               meetingUrl,
               meetingId,
+              workspaceId,
               ownerEmail,
               postDisclosure,
               reason: "Teams Web profile not signed in yet — automatically switched to your signed-in Native Teams Desktop app.",
@@ -781,9 +834,64 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
     // Monitor live captions & call status until meeting ends (up to 3 hours)
     const seenCaptions = new Set();
     const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
+    const policy = await loadWorkspaceMeetingPolicy(workspaceId);
+    const cooldownMs = Math.max(5, Number(policy.cooldownSeconds || 15)) * 1000;
+    const silenceWaitMs = Math.max(0.5, Number(policy.silencePauseSeconds || 2)) * 1000;
+    let lastAutoReplyMs = 0;
+    let lastCaptionActivityMs = 0;
+
+    const sendWebChatMessage = async (msgText) => {
+      try {
+        const chatHit = await findVisibleAcrossFrames(context, [
+          '[data-tid="chat-button"]',
+          '#chat-button',
+          'button[aria-label*="Chat" i]',
+        ]);
+        if (chatHit) {
+          const boxExisting = await findVisibleAcrossFrames(context, [
+            '[data-tid="ckeditor"]',
+            '[role="textbox"][aria-label*="message" i]',
+            '[role="textbox"][contenteditable="true"]',
+          ]);
+          if (!boxExisting) {
+            await robustClick(chatHit.locator, "Chat button");
+            await activePage.waitForTimeout(1500);
+          }
+        }
+        const boxHit = await findVisibleAcrossFrames(context, [
+          '[data-tid="ckeditor"]',
+          '[role="textbox"][aria-label*="message" i]',
+          '[role="textbox"][contenteditable="true"]',
+          'div[contenteditable="true"]',
+        ]);
+        if (boxHit) {
+          await boxHit.locator.click();
+          await boxHit.locator.fill(msgText);
+          await boxHit.page.keyboard.press("Enter");
+          console.log(`[TeamsJoiner] Sent autonomous Teams Web chat reply: ${msgText.slice(0, 80)}`);
+        }
+      } catch (err) {
+        console.warn("[TeamsJoiner] Web chat send error:", err?.message || err);
+      }
+    };
+
+    const toggleWebMute = async (wantMuted) => {
+      const muteHit = await findVisibleAcrossFrames(context, [
+        '[data-tid="toggle-mute"]',
+        '#microphone-button',
+        'button[aria-label*="Mute" i]',
+        'button[aria-label*="Unmute" i]',
+      ]);
+      if (!muteHit) return;
+      const label = ((await muteHit.locator.getAttribute("aria-label").catch(() => "")) || "").toLowerCase();
+      const isCurrentlyMuted = label.includes("unmute");
+      if ((wantMuted && !isCurrentlyMuted) || (!wantMuted && isCurrentlyMuted)) {
+        await robustClick(muteHit.locator, wantMuted ? "Mute mic" : "Unmute mic");
+      }
+    };
 
     while (Date.now() < maxEndMs) {
-      await activePage.waitForTimeout(5000);
+      await activePage.waitForTimeout(3000);
       if (context.pages().every((p) => p.isClosed())) break;
 
       const endedHit = await findVisibleAcrossFrames(context, [
@@ -804,14 +912,47 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
             const text = (raw || "").replace(/\s+/g, " ").trim();
             if (text.length < 12 || seenCaptions.has(text)) continue;
             seenCaptions.add(text);
-            const lower = text.toLowerCase();
-            if (
-              WAKE_KEYWORDS.some((kw) => lower.includes(kw)) ||
-              lower.includes("action item") ||
-              lower.includes("assigned to")
-            ) {
-              await recordCaptionTrigger(workspaceId, meetingId, "Meeting Speaker", text);
-              console.log(`[TeamsJoiner] Recorded live caption trigger: ${text.slice(0, 80)}`);
+            const roomActive = Date.now() - lastCaptionActivityMs < silenceWaitMs;
+            lastCaptionActivityMs = Date.now();
+
+            const evalRes = await evaluateUtteranceWithAtlas({
+              workspaceId,
+              liveMeetingId: meetingId,
+              speakerName: "Meeting Speaker",
+              text,
+              sourceChannel: "voice",
+              roomActive,
+            });
+
+            if (evalRes?.triggerDetected && evalRes.replyText) {
+              if (Date.now() - lastAutoReplyMs < cooldownMs) {
+                console.log("[TeamsJoiner] Cooldown active — skipped duplicate autonomous reply.");
+                continue;
+              }
+              lastAutoReplyMs = Date.now();
+              console.log(
+                `[TeamsJoiner] Decision: ${evalRes.actionDecision?.toUpperCase()} (${evalRes.decisionReason || ""})`,
+              );
+
+              if (evalRes.actionDecision === "speak") {
+                await activePage.waitForTimeout(silenceWaitMs);
+                await toggleWebMute(false);
+                await activePage.waitForTimeout(350);
+                await speakText(evalRes.replyText, evalRes.voiceConfig || policy);
+                await activePage.waitForTimeout(250);
+                await toggleWebMute(true);
+              } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
+                await sendWebChatMessage(evalRes.replyText);
+              }
+            } else if (!evalRes) {
+              const lower = text.toLowerCase();
+              if (
+                WAKE_KEYWORDS.some((kw) => lower.includes(kw)) ||
+                lower.includes("action item") ||
+                lower.includes("assigned to")
+              ) {
+                await recordCaptionTrigger(workspaceId, meetingId, "Meeting Speaker", text);
+              }
             }
           }
         } catch {}
@@ -849,18 +990,306 @@ async function isNativeTeamsRunning() {
   });
 }
 
-async function tryFallbackToNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, postDisclosure, reason }) {
+async function tryFallbackToNativeTeamsDesktop({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure, reason }) {
   const teamsOpen = await isNativeTeamsRunning();
   if (!teamsOpen) {
     console.warn("[TeamsJoiner] Native Teams Desktop fallback skipped: ms-teams.exe is not running.");
     return false;
   }
   console.log(`[TeamsJoiner] ${reason}`);
-  await joinViaNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, postDisclosure });
+  await joinViaNativeTeamsDesktop({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure });
   return true;
 }
 
-async function joinViaNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, postDisclosure }) {
+function runNativeTeamsAction(action, textPayload = "") {
+  const ps = String.raw`
+$ErrorActionPreference = "SilentlyContinue"
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class AtlasCallWin32 {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
+}
+"@
+
+function Wake-Win($w) {
+  try {
+    $h = [IntPtr]$w.Current.NativeWindowHandle
+    if ($h -ne [IntPtr]::Zero) {
+      $r = [UIntPtr]::Zero
+      [AtlasCallWin32]::SendMessageTimeout($h, 0x003D, [UIntPtr]::Zero, [IntPtr](-4), 2, 800, [ref]$r) | Out-Null
+    }
+  } catch { }
+}
+
+$action = $env:ATLAS_CALL_ACTION
+$payload = $env:ATLAS_CALL_PAYLOAD
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$teamsPids = @(Get-Process -Name "ms-teams", "Teams" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+$winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)
+$btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+
+$callWin = $null
+$callBtns = $null
+foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
+  if ($teamsPids -notcontains $w.Current.ProcessId) { continue }
+  Wake-Win $w
+  $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+  foreach ($b in $btns) {
+    $bn = ""; $ba = ""
+    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+    if ($ba -eq "hangup-button" -or $bn -match "^Leave(\s|$|\()") {
+      $callWin = $w
+      $callBtns = $btns
+      break
+    }
+  }
+  if ($callWin) { break }
+}
+
+if (-not $callWin) {
+  Write-Output '{"inCall":false,"captions":[],"chats":[]}'
+  exit 0
+}
+
+if ($action -eq "enable_captions") {
+  foreach ($b in $callBtns) {
+    $bn = ""; $ba = ""
+    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+    if ($ba -match "more|showMore" -or $bn -match "^More(\s|$)") {
+      try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+      Start-Sleep -Milliseconds 900
+      $all = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      foreach ($el in $all) {
+        $en = ""
+        try { $en = [string]$el.Current.Name } catch { }
+        if ($en -match "Language and speech") {
+          try { $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+          Start-Sleep -Milliseconds 600
+          break
+        }
+      }
+      $all2 = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      foreach ($el2 in $all2) {
+        $en2 = ""
+        try { $en2 = [string]$el2.Current.Name } catch { }
+        if ($en2 -match "Turn on live captions|Show live captions") {
+          try { $el2.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+          Write-Output '{"captionsEnabled":true}'
+          exit 0
+        }
+      }
+      break
+    }
+  }
+  Write-Output '{"captionsEnabled":false}'
+  exit 0
+}
+
+if ($action -eq "unmute" -or $action -eq "mute") {
+  $h = [IntPtr]$callWin.Current.NativeWindowHandle
+  [AtlasCallWin32]::ShowWindow($h, 9) | Out-Null
+  [AtlasCallWin32]::SetForegroundWindow($h) | Out-Null
+  foreach ($b in $callBtns) {
+    $bn = ""
+    try { $bn = [string]$b.Current.Name } catch { }
+    if ($action -eq "unmute" -and $bn -match "^Unmute") {
+      try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+      Write-Output '{"ok":true,"action":"unmute"}'
+      exit 0
+    }
+    if ($action -eq "mute" -and $bn -match "^Mute") {
+      try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+      Write-Output '{"ok":true,"action":"mute"}'
+      exit 0
+    }
+  }
+  Write-Output '{"ok":false}'
+  exit 0
+}
+
+if ($action -eq "send_chat" -and $payload) {
+  $h = [IntPtr]$callWin.Current.NativeWindowHandle
+  [AtlasCallWin32]::ShowWindow($h, 9) | Out-Null
+  [AtlasCallWin32]::SetForegroundWindow($h) | Out-Null
+  $editCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
+  $edits = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+  $targetEdit = $null
+  foreach ($ed in $edits) {
+    $en = ""
+    try { $en = [string]$ed.Current.Name } catch { }
+    if ($en -match "message|Type a message|chat") { $targetEdit = $ed; break }
+  }
+  if (-not $targetEdit) {
+    foreach ($b in $callBtns) {
+      $bn = ""; $ba = ""
+      try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+      if ($ba -eq "chat-button" -or $bn -match "^Chat(\s|$|\()") {
+        try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+        Start-Sleep -Seconds 2
+        break
+      }
+    }
+    $edits = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+    foreach ($ed in $edits) {
+      $en = ""
+      try { $en = [string]$ed.Current.Name } catch { }
+      if ($en -match "message|Type a message|chat") { $targetEdit = $ed; break }
+    }
+  }
+  if ($targetEdit) {
+    $targetEdit.SetFocus()
+    Start-Sleep -Milliseconds 250
+    [System.Windows.Forms.Clipboard]::SetText($payload)
+    [System.Windows.Forms.SendKeys]::SendWait("^v")
+    Start-Sleep -Milliseconds 250
+    [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+    Write-Output '{"sent":true}'
+    exit 0
+  }
+  Write-Output '{"sent":false}'
+  exit 0
+}
+
+# Default action: poll captions and chat texts
+$captions = New-Object System.Collections.ArrayList
+$chats = New-Object System.Collections.ArrayList
+$textCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
+$texts = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
+foreach ($t in $texts) {
+  $tn = ""; $ta = ""; $tc = ""
+  try { $tn = [string]$t.Current.Name; $ta = [string]$t.Current.AutomationId; $tc = [string]$t.Current.ClassName } catch { }
+  if (-not $tn -or $tn.Length -lt 10) { continue }
+  if ($ta -match "caption" -or $tc -match "caption") {
+    [void]$captions.Add($tn)
+  } elseif ($ta -match "message-body|chat-pane-message" -or $tc -match "message-body") {
+    [void]$chats.Add($tn)
+  }
+}
+
+$obj = [pscustomobject]@{
+  inCall = $true
+  captions = @($captions)
+  chats = @($chats)
+}
+$obj | ConvertTo-Json -Depth 3 -Compress
+`;
+  return new Promise((resolve) => {
+    const encoded = Buffer.from(ps, "utf16le").toString("base64");
+    const child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+      {
+        windowsHide: true,
+        env: {
+          ...process.env,
+          ATLAS_CALL_ACTION: action,
+          ATLAS_CALL_PAYLOAD: textPayload,
+        },
+      },
+    );
+    let out = "";
+    const timer = setTimeout(() => {
+      try { child.kill(); } catch {}
+      resolve(null);
+    }, 15000);
+    child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.on("close", () => {
+      clearTimeout(timer);
+      try {
+        resolve(JSON.parse(out.trim() || "null"));
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
+
+async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
+  console.log("[TeamsJoiner] Starting continuous live in-call monitoring (Voice + Text Smart Auto) in ms-teams.exe...");
+  const policy = await loadWorkspaceMeetingPolicy(workspaceId);
+  const cooldownMs = Math.max(5, Number(policy.cooldownSeconds || 15)) * 1000;
+  const silenceWaitMs = Math.max(0.5, Number(policy.silencePauseSeconds || 2)) * 1000;
+
+  // Try to enable Teams Live Captions once at start of call
+  await runNativeTeamsAction("enable_captions");
+
+  const seenUtterances = new Set();
+  let lastAutoReplyMs = 0;
+  let lastActivityMs = 0;
+  let missedInCallPolls = 0;
+  const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
+
+  while (Date.now() < maxEndMs) {
+    await new Promise((r) => setTimeout(r, 3000));
+    const snap = await runNativeTeamsAction("poll");
+    if (!snap || !snap.inCall) {
+      missedInCallPolls++;
+      if (missedInCallPolls >= 3) {
+        console.log("[TeamsJoiner] Native Teams call ended (Leave button no longer detected).");
+        break;
+      }
+      continue;
+    }
+    missedInCallPolls = 0;
+
+    const incoming = [
+      ...(snap.captions || []).map((text) => ({ text, sourceChannel: "voice" })),
+      ...(snap.chats || []).map((text) => ({ text, sourceChannel: "chat" })),
+    ];
+
+    for (const item of incoming) {
+      const clean = String(item.text || "").replace(/\s+/g, " ").trim();
+      if (clean.length < 10 || seenUtterances.has(clean)) continue;
+      seenUtterances.add(clean);
+
+      const roomActive = Date.now() - lastActivityMs < silenceWaitMs;
+      lastActivityMs = Date.now();
+
+      const evalRes = await evaluateUtteranceWithAtlas({
+        workspaceId,
+        liveMeetingId: meetingId,
+        speakerName: "Meeting Participant",
+        text: clean,
+        sourceChannel: item.sourceChannel,
+        roomActive,
+      });
+
+      if (!evalRes || !evalRes.triggerDetected || !evalRes.replyText) continue;
+      if (Date.now() - lastAutoReplyMs < cooldownMs) {
+        console.log("[TeamsJoiner] Cooldown active — skipped duplicate autonomous reply.");
+        continue;
+      }
+      lastAutoReplyMs = Date.now();
+      console.log(
+        `[TeamsJoiner] Smart Decision: ${evalRes.actionDecision?.toUpperCase()} | Reason: ${evalRes.decisionReason || ""}`,
+      );
+
+      if (evalRes.actionDecision === "speak") {
+        await new Promise((r) => setTimeout(r, silenceWaitMs));
+        await runNativeTeamsAction("unmute");
+        await new Promise((r) => setTimeout(r, 350));
+        await speakText(evalRes.replyText, evalRes.voiceConfig || policy);
+        await new Promise((r) => setTimeout(r, 250));
+        await runNativeTeamsAction("mute");
+      } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
+        await runNativeTeamsAction("send_chat", evalRes.replyText);
+      }
+    }
+  }
+
+  await updateMeetingState(meetingId, {
+    bot_status: "left",
+    left_at: new Date(),
+  });
+}
+
+async function joinViaNativeTeamsDesktop({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure }) {
   console.log(`[TeamsJoiner] Mode: teams_desktop_app | Account: ${ownerEmail} | Meeting: ${meetingUrl}`);
   await updateMeetingState(meetingId, {
     alarm_status: "joining",
@@ -1174,6 +1603,11 @@ if ($joined) {
       ? null
       : "Opened meeting directly in your native Teams Desktop app (if screen was locked, click 'Join now' in Teams).",
   });
+
+  // Stay attached during live call for continuous Voice + Text Smart Auto interaction (unless running short auto-leave verification test)
+  if (autoClickedJoin && process.env.ATLAS_TEST_AUTO_LEAVE !== "true" && meetingId) {
+    await monitorNativeTeamsInCall({ workspaceId, meetingId });
+  }
 }
 
 async function main() {
@@ -1200,7 +1634,7 @@ async function main() {
   }
 
   if (joinMode === "teams_desktop_app") {
-    await joinViaNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, postDisclosure });
+    await joinViaNativeTeamsDesktop({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure });
   } else {
     await joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure });
   }

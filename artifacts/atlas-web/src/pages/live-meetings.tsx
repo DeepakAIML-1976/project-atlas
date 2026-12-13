@@ -3,6 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
+import { BotInteractionGuidelinesPanel } from '@/components/BotInteractionGuidelinesPanel';
 import { Link } from 'wouter';
 import { apiFetch } from '@/lib/api-fetch';
 
@@ -19,6 +20,7 @@ interface LiveMeeting {
   alarmStatus?: string | null;
   alarmLeadMinutes?: number | null;
   joinMode?: 'teams_web_auth' | 'teams_desktop_app' | string | null;
+  interactionModeOverride?: 'use_global' | 'listen_only' | 'chat_only' | 'voice_only' | 'smart_auto' | string | null;
   postDisclosure?: boolean | null;
   lastAlarmError?: string | null;
   joinedAt?: string | null;
@@ -82,6 +84,7 @@ export function LiveMeetings() {
   const [manualScheduledAt, setManualScheduledAt] = useState('');
   const [botDisplayName] = useState('deepak.paranjape@kentplc.com');
   const [preferredJoinMode, setPreferredJoinMode] = useState<'teams_web_auth' | 'teams_desktop_app'>('teams_desktop_app');
+  const [preferredInteractionOverride, setPreferredInteractionOverride] = useState<'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'listen_only'>('use_global');
   const [postDisclosure, setPostDisclosure] = useState(true);
   const [clockNow, setClockNow] = useState(() => Date.now());
 
@@ -103,7 +106,16 @@ export function LiveMeetings() {
   // Live simulator transcript state
   const [speakerName, setSpeakerName] = useState('VP Projects');
   const [transcriptText, setTranscriptText] = useState('Deepak, what flange rating and material specification do you recommend for the wet sour gas line?');
-  const [lastTranscriptResult, setLastTranscriptResult] = useState<{ triggerDetected: boolean; note?: string } | null>(null);
+  const [lastTranscriptResult, setLastTranscriptResult] = useState<{
+    triggerDetected: boolean;
+    note?: string;
+    actionDecision?: string;
+    decisionReason?: string;
+    confidence?: number;
+    riskLevel?: string;
+    autonomousDelivered?: boolean;
+    replyText?: string;
+  } | null>(null);
 
   const meetingsQuery = useQuery<{ liveMeetings: LiveMeeting[] }>({
     queryKey: ['/api/atlas/live-meetings'],
@@ -190,11 +202,13 @@ export function LiveMeetings() {
       meetingId,
       newStatus,
       joinMode,
+      interactionModeOverride,
       postDisclosure: disclosureFlag,
     }: {
       meetingId: string;
       newStatus: 'scheduled' | 'idle';
       joinMode: 'teams_web_auth' | 'teams_desktop_app';
+      interactionModeOverride?: 'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'listen_only';
       postDisclosure: boolean;
     }) => {
       return apiFetch(`/api/atlas/live-meetings/${meetingId}/bot-assignment`, {
@@ -203,6 +217,7 @@ export function LiveMeetings() {
         body: JSON.stringify({
           botStatus: newStatus,
           joinMode,
+          interactionModeOverride: interactionModeOverride || 'use_global',
           alarmLeadMinutes: 2,
           postDisclosure: disclosureFlag,
         }),
@@ -303,6 +318,12 @@ export function LiveMeetings() {
       setLastTranscriptResult({
         triggerDetected: data.triggerDetected,
         note: data.extractedNote,
+        actionDecision: data.actionDecision,
+        decisionReason: data.decisionReason,
+        confidence: data.confidence,
+        riskLevel: data.riskLevel,
+        autonomousDelivered: data.autonomousDelivered,
+        replyText: data.replyText,
       });
     },
   });
@@ -446,6 +467,9 @@ export function LiveMeetings() {
         </div>
       )}
 
+      {/* Collapsible Global Bot Interaction Guidelines Panel (Voice & Text Rules) */}
+      <BotInteractionGuidelinesPanel />
+
       {/* Linked MS Teams Accounts Panel */}
       <div className="card card-pad" style={{ marginBottom: 24, background: '#faf8f5', borderColor: '#e2dcd2' }}>
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
@@ -529,13 +553,27 @@ export function LiveMeetings() {
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
               <select
                 className="input"
-                style={{ fontSize: 12, padding: '4px 8px', width: 'auto', minWidth: 260 }}
+                style={{ fontSize: 12, padding: '4px 8px', width: 'auto', minWidth: 240 }}
                 value={preferredJoinMode}
                 onChange={(e) => setPreferredJoinMode(e.target.value as 'teams_web_auth' | 'teams_desktop_app')}
                 title="Choose how your workstation companion joins Teams using your account"
               >
                 <option value="teams_desktop_app">💻 Native Teams Desktop App (Recommended — Uses signed-in ms-teams.exe)</option>
                 <option value="teams_web_auth">🌐 Authenticated Teams Web Profile (Browser + Live Captions)</option>
+              </select>
+
+              <select
+                className="input"
+                style={{ fontSize: 12, padding: '4px 8px', width: 'auto', minWidth: 200 }}
+                value={preferredInteractionOverride}
+                onChange={(e) => setPreferredInteractionOverride(e.target.value as any)}
+                title="Per-meeting Voice/Text interaction policy applied when arming a meeting"
+              >
+                <option value="use_global">🎛️ Interaction: Use Global Guidelines</option>
+                <option value="smart_auto">🧠 Override: Smart Auto (Voice + Chat)</option>
+                <option value="chat_only">💬 Override: Chat Only</option>
+                <option value="voice_only">🔊 Override: Voice Only</option>
+                <option value="listen_only">👂 Override: Listen &amp; Draft Only</option>
               </select>
 
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#334155', cursor: 'pointer' }}>
@@ -727,6 +765,7 @@ export function LiveMeetings() {
                               meetingId: m.id,
                               newStatus: isScheduled ? 'idle' : 'scheduled',
                               joinMode: preferredJoinMode,
+                              interactionModeOverride: preferredInteractionOverride,
                               postDisclosure,
                             });
                           }}
@@ -889,21 +928,45 @@ export function LiveMeetings() {
               {lastTranscriptResult && (
                 <div style={{ marginBottom: 20 }}>
                   {lastTranscriptResult.triggerDetected ? (
-                    <div className="notice" style={{ background: '#fef2f2', borderColor: '#fecaca', color: '#991b1b' }}>
+                    <div
+                      className="notice"
+                      style={{
+                        background: lastTranscriptResult.autonomousDelivered ? '#f0fdf4' : '#fef2f2',
+                        borderColor: lastTranscriptResult.autonomousDelivered ? '#86efac' : '#fecaca',
+                        color: lastTranscriptResult.autonomousDelivered ? '#166534' : '#991b1b',
+                      }}
+                    >
                       <AlertTriangle size={18} />
                       <div>
-                        <strong>Acoustic Trigger Activated! ("Deepak" called out in meeting)</strong>
-                        <p style={{ margin: '4px 0 0', fontSize: 12 }}>
-                          Atlas synthesized an SME response and dispatched a high-priority alert to your Executive Authorization Inbox for sign-off!
-                        </p>
-                        <Link href="/authorization-inbox" className="btn btn-outline" style={{ marginTop: 8, fontSize: 11, padding: '4px 10px' }}>
-                          Open Executive Inbox <ShieldCheck size={12} />
-                        </Link>
+                        <strong>
+                          {lastTranscriptResult.actionDecision === 'speak'
+                            ? '🔊 Smart Decision: SPEAK ALOUD (Autonomous Voice)'
+                            : lastTranscriptResult.actionDecision === 'chat'
+                            ? '💬 Smart Decision: TYPE IN CHAT (Autonomous Text)'
+                            : lastTranscriptResult.actionDecision === 'defer'
+                            ? '⏳ Smart Decision: DEFER & ESCALATE to Executive Inbox'
+                            : '👂 Logged Silently (Listen Only)'}
+                        </strong>
+                        {lastTranscriptResult.decisionReason && (
+                          <p style={{ margin: '4px 0 0', fontSize: 12 }}>
+                            {lastTranscriptResult.decisionReason}
+                          </p>
+                        )}
+                        {lastTranscriptResult.replyText && (
+                          <p style={{ margin: '6px 0 0', fontSize: 12, background: 'rgba(255,255,255,0.75)', padding: '6px 8px', borderRadius: 4 }}>
+                            <strong>Delivered / Proposed Reply:</strong> {lastTranscriptResult.replyText}
+                          </p>
+                        )}
+                        {!lastTranscriptResult.autonomousDelivered && (
+                          <Link href="/authorization-inbox" className="btn btn-outline" style={{ marginTop: 8, fontSize: 11, padding: '4px 10px' }}>
+                            Open Executive Inbox <ShieldCheck size={12} />
+                          </Link>
+                        )}
                       </div>
                     </div>
                   ) : (
                     <div style={{ background: '#f0fdf4', padding: '10px 14px', borderRadius: 6, fontSize: 12, color: '#166534' }}>
-                      ✓ Audio line processed. No name wake-up trigger detected. Notes logged automatically.
+                      ✓ Audio line processed. No trigger phrase matched your Bot Interaction Guidelines.
                     </div>
                   )}
                   {lastTranscriptResult.note && (
@@ -916,19 +979,24 @@ export function LiveMeetings() {
 
               {/* Recorded Triggers list */}
               <div className="section-heading">
-                <h2>Meeting Name Wake-Up Trigger Alerts ({detailQuery.data.triggers.length})</h2>
-                <span>HUMAN SIGN-OFF REQUIRED</span>
+                <h2>Meeting Trigger &amp; Autonomous Reply Log ({detailQuery.data.triggers.length})</h2>
+                <span>VOICE / CHAT / ESCALATED</span>
               </div>
 
               {detailQuery.data.triggers.length === 0 ? (
-                <p className="muted tiny">No wake-up alerts triggered in this meeting yet.</p>
+                <p className="muted tiny">No triggers activated in this meeting yet.</p>
               ) : (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
                   {detailQuery.data.triggers.map((t) => (
                     <div key={t.id} style={{ background: '#fffdf9', border: '1px solid #e5dfd5', padding: '12px 16px', borderRadius: 6 }}>
-                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6 }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, gap: 6, flexWrap: 'wrap' }}>
                         <span className="badge red">Speaker: {t.speakerName || 'Unknown'}</span>
-                        <span className="badge">{t.humanAlertStatus}</span>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <span className={`badge ${t.outputMode === 'voice' ? 'blue' : t.outputMode === 'chat' ? 'green' : ''}`}>
+                            {t.outputMode === 'voice' ? '🔊 Voice' : t.outputMode === 'chat' ? '💬 Chat' : t.outputMode === 'defer' ? '⏳ Deferred' : t.outputMode}
+                          </span>
+                          <span className="badge">{t.humanAlertStatus === 'auto_delivered' ? '✓ Auto-Delivered' : t.humanAlertStatus}</span>
+                        </div>
                       </div>
 
                       <div style={{ fontSize: 13, marginBottom: 8 }}>

@@ -1,7 +1,11 @@
 import { Router, type IRouter } from "express";
-import { eq } from "drizzle-orm";
-import { db, atlasTwinPreferencesTable } from "@workspace/db";
+import { and, eq } from "drizzle-orm";
+import { db, atlasTwinPreferencesTable, atlasTwinsTable, atlasTwinFieldsTable } from "@workspace/db";
 import { workspaceContext, getTwinDisplayName } from "../lib/atlas";
+import {
+  DEFAULT_MEETING_INTERACTION_POLICY,
+  normalizeMeetingPolicy,
+} from "../lib/meetingGuidelines.js";
 
 const router: IRouter = Router();
 
@@ -18,7 +22,10 @@ router.get("/atlas/preferences/rules", async (req, res): Promise<void> => {
       .limit(1);
 
     if (existing.length > 0) {
-      res.json(existing[0]);
+      res.json({
+        ...existing[0],
+        meetingInteractionPolicy: normalizeMeetingPolicy(existing[0].meetingInteractionPolicy),
+      });
       return;
     }
 
@@ -35,10 +42,14 @@ router.get("/atlas/preferences/rules", async (req, res): Promise<void> => {
         offlineCourtesyMessage: `I am ${twinName}, my twin is currently offline, I will make sure your message is replied once he is online.`,
         offlineCourtesyMode: "dms_and_mentions",
         signature: twinName,
+        meetingInteractionPolicy: DEFAULT_MEETING_INTERACTION_POLICY as unknown as Record<string, unknown>,
       })
       .returning();
 
-    res.json(newPref);
+    res.json({
+      ...newPref,
+      meetingInteractionPolicy: normalizeMeetingPolicy(newPref.meetingInteractionPolicy),
+    });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || "Failed to fetch preferences" });
   }
@@ -58,6 +69,7 @@ router.put("/atlas/preferences/rules", async (req, res): Promise<void> => {
       offlineCourtesyMode,
       signature,
       ownerIsOnline,
+      meetingInteractionPolicy,
     } = req.body;
 
     const existing = await db
@@ -67,6 +79,11 @@ router.put("/atlas/preferences/rules", async (req, res): Promise<void> => {
       .limit(1);
 
     const twinName = getTwinDisplayName(context.ownerName);
+    const nextPolicy = meetingInteractionPolicy
+      ? normalizeMeetingPolicy(meetingInteractionPolicy)
+      : existing.length > 0
+        ? normalizeMeetingPolicy(existing[0].meetingInteractionPolicy)
+        : DEFAULT_MEETING_INTERACTION_POLICY;
 
     if (existing.length > 0) {
       const [updated] = await db
@@ -79,12 +96,13 @@ router.put("/atlas/preferences/rules", async (req, res): Promise<void> => {
           offlineCourtesyMode: offlineCourtesyMode || existing[0].offlineCourtesyMode,
           signature: typeof signature === "string" && signature.trim() ? signature.trim() : existing[0].signature,
           ownerIsOnline: typeof ownerIsOnline === "boolean" ? ownerIsOnline : existing[0].ownerIsOnline,
+          meetingInteractionPolicy: nextPolicy as unknown as Record<string, unknown>,
           updatedAt: new Date(),
         })
         .where(eq(atlasTwinPreferencesTable.id, existing[0].id))
         .returning();
 
-      res.json(updated);
+      res.json({ ...updated, meetingInteractionPolicy: nextPolicy });
     } else {
       const [created] = await db
         .insert(atlasTwinPreferencesTable)
@@ -98,13 +116,102 @@ router.put("/atlas/preferences/rules", async (req, res): Promise<void> => {
           offlineCourtesyMode: offlineCourtesyMode || "dms_and_mentions",
           signature: typeof signature === "string" && signature.trim() ? signature.trim() : twinName,
           ownerIsOnline: typeof ownerIsOnline === "boolean" ? ownerIsOnline : false,
+          meetingInteractionPolicy: nextPolicy as unknown as Record<string, unknown>,
         })
         .returning();
 
-      res.json(created);
+      res.json({ ...created, meetingInteractionPolicy: nextPolicy });
     }
   } catch (err: any) {
     res.status(500).json({ error: err?.message || "Failed to update preferences" });
+  }
+});
+
+// GET /api/atlas/meetings/guidelines
+router.get("/atlas/meetings/guidelines", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  try {
+    const [pref] = await db
+      .select()
+      .from(atlasTwinPreferencesTable)
+      .where(eq(atlasTwinPreferencesTable.workspaceId, context.workspaceId))
+      .limit(1);
+
+    const policy = normalizeMeetingPolicy(pref?.meetingInteractionPolicy);
+    res.json({ guidelines: policy });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to load meeting guidelines" });
+  }
+});
+
+// PUT /api/atlas/meetings/guidelines
+router.put("/atlas/meetings/guidelines", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  try {
+    const policy = normalizeMeetingPolicy(req.body?.guidelines ?? req.body);
+
+    const [existing] = await db
+      .select()
+      .from(atlasTwinPreferencesTable)
+      .where(eq(atlasTwinPreferencesTable.workspaceId, context.workspaceId))
+      .limit(1);
+
+    if (existing) {
+      await db
+        .update(atlasTwinPreferencesTable)
+        .set({
+          meetingInteractionPolicy: policy as unknown as Record<string, unknown>,
+          updatedAt: new Date(),
+        })
+        .where(eq(atlasTwinPreferencesTable.id, existing.id));
+    } else {
+      const twinName = getTwinDisplayName(context.ownerName);
+      await db.insert(atlasTwinPreferencesTable).values({
+        workspaceId: context.workspaceId,
+        ownerEmail: context.ownerEmail,
+        signature: twinName,
+        meetingInteractionPolicy: policy as unknown as Record<string, unknown>,
+      });
+    }
+
+    // Sync customInstructions into My Twin -> meetingBehavior so the Twin profile stays aligned
+    try {
+      const [twin] = await db
+        .select()
+        .from(atlasTwinsTable)
+        .where(eq(atlasTwinsTable.workspaceId, context.workspaceId))
+        .limit(1);
+      if (twin && policy.customInstructions) {
+        const [field] = await db
+          .select()
+          .from(atlasTwinFieldsTable)
+          .where(
+            and(
+              eq(atlasTwinFieldsTable.twinId, twin.id),
+              eq(atlasTwinFieldsTable.key, "meetingBehavior"),
+            ),
+          )
+          .limit(1);
+        if (field) {
+          await db
+            .update(atlasTwinFieldsTable)
+            .set({
+              value: policy.customInstructions,
+              evidenceStatus: "confirmed",
+              updatedAt: new Date(),
+            })
+            .where(eq(atlasTwinFieldsTable.id, field.id));
+        }
+      }
+    } catch {}
+
+    res.json({ success: true, guidelines: policy });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to save meeting guidelines" });
   }
 });
 
