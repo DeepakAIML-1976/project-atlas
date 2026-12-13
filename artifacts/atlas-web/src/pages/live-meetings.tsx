@@ -20,7 +20,7 @@ interface LiveMeeting {
   alarmStatus?: string | null;
   alarmLeadMinutes?: number | null;
   joinMode?: 'teams_web_auth' | 'teams_desktop_app' | string | null;
-  interactionModeOverride?: 'use_global' | 'listen_only' | 'chat_only' | 'voice_only' | 'smart_auto' | string | null;
+  interactionModeOverride?: 'use_global' | 'listen_only' | 'chat_only' | 'voice_only' | 'voice_and_chat' | 'smart_auto' | string | null;
   postDisclosure?: boolean | null;
   lastAlarmError?: string | null;
   joinedAt?: string | null;
@@ -84,7 +84,7 @@ export function LiveMeetings() {
   const [manualScheduledAt, setManualScheduledAt] = useState('');
   const [botDisplayName] = useState('deepak.paranjape@kentplc.com');
   const [preferredJoinMode, setPreferredJoinMode] = useState<'teams_web_auth' | 'teams_desktop_app'>('teams_desktop_app');
-  const [preferredInteractionOverride, setPreferredInteractionOverride] = useState<'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'listen_only'>('use_global');
+  const [preferredInteractionOverride, setPreferredInteractionOverride] = useState<'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'voice_and_chat' | 'listen_only'>('use_global');
   const [postDisclosure, setPostDisclosure] = useState(true);
   const [clockNow, setClockNow] = useState(() => Date.now());
 
@@ -208,7 +208,7 @@ export function LiveMeetings() {
       meetingId: string;
       newStatus: 'scheduled' | 'idle';
       joinMode: 'teams_web_auth' | 'teams_desktop_app';
-      interactionModeOverride?: 'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'listen_only';
+      interactionModeOverride?: 'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'voice_and_chat' | 'listen_only';
       postDisclosure: boolean;
     }) => {
       return apiFetch(`/api/atlas/live-meetings/${meetingId}/bot-assignment`, {
@@ -569,11 +569,12 @@ export function LiveMeetings() {
                 onChange={(e) => setPreferredInteractionOverride(e.target.value as any)}
                 title="Per-meeting Voice/Text interaction policy applied when arming a meeting"
               >
-                <option value="use_global">🎛️ Interaction: Use Global Guidelines</option>
-                <option value="smart_auto">🧠 Override: Smart Auto (Voice + Chat)</option>
-                <option value="chat_only">💬 Override: Chat Only</option>
-                <option value="voice_only">🔊 Override: Voice Only</option>
-                <option value="listen_only">👂 Override: Listen &amp; Draft Only</option>
+                <option value="use_global">🎛️ Bot Response: Use Global Guidelines</option>
+                <option value="chat_only">💬 Only Type (Chat)</option>
+                <option value="voice_only">🔊 Only Speak (Voice)</option>
+                <option value="voice_and_chat">🔊+💬 Both (Speak &amp; Type)</option>
+                <option value="smart_auto">🧠 Smart Auto (Bot Decides)</option>
+                <option value="listen_only">👂 Listen Only</option>
               </select>
 
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#334155', cursor: 'pointer' }}>
@@ -940,11 +941,13 @@ export function LiveMeetings() {
                       <div>
                         <strong>
                           {lastTranscriptResult.actionDecision === 'speak'
-                            ? '🔊 Smart Decision: SPEAK ALOUD (Autonomous Voice)'
+                            ? '🔊 Decision: ONLY SPEAK (Autonomous Voice)'
+                            : lastTranscriptResult.actionDecision === 'both'
+                            ? '🔊+💬 Decision: BOTH — SPEAK ALOUD & TYPE IN CHAT'
                             : lastTranscriptResult.actionDecision === 'chat'
-                            ? '💬 Smart Decision: TYPE IN CHAT (Autonomous Text)'
+                            ? '💬 Decision: ONLY TYPE (Autonomous Chat)'
                             : lastTranscriptResult.actionDecision === 'defer'
-                            ? '⏳ Smart Decision: DEFER & ESCALATE to Executive Inbox'
+                            ? '⏳ Decision: DEFER & ESCALATE to Executive Inbox'
                             : '👂 Logged Silently (Listen Only)'}
                         </strong>
                         {lastTranscriptResult.decisionReason && (
@@ -992,8 +995,16 @@ export function LiveMeetings() {
                       <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 6, gap: 6, flexWrap: 'wrap' }}>
                         <span className="badge red">Speaker: {t.speakerName || 'Unknown'}</span>
                         <div style={{ display: 'flex', gap: 6 }}>
-                          <span className={`badge ${t.outputMode === 'voice' ? 'blue' : t.outputMode === 'chat' ? 'green' : ''}`}>
-                            {t.outputMode === 'voice' ? '🔊 Voice' : t.outputMode === 'chat' ? '💬 Chat' : t.outputMode === 'defer' ? '⏳ Deferred' : t.outputMode}
+                          <span className={`badge ${t.outputMode === 'voice' || t.outputMode === 'voice_and_chat' ? 'blue' : t.outputMode === 'chat' ? 'green' : ''}`}>
+                            {t.outputMode === 'voice'
+                              ? '🔊 Voice'
+                              : t.outputMode === 'voice_and_chat'
+                              ? '🔊+💬 Voice & Chat'
+                              : t.outputMode === 'chat'
+                              ? '💬 Chat'
+                              : t.outputMode === 'defer'
+                              ? '⏳ Deferred'
+                              : t.outputMode}
                           </span>
                           <span className="badge">{t.humanAlertStatus === 'auto_delivered' ? '✓ Auto-Delivered' : t.humanAlertStatus}</span>
                         </div>

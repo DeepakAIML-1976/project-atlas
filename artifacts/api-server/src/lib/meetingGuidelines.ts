@@ -2,6 +2,7 @@ export type MeetingInteractionMode =
   | "listen_only"
   | "chat_only"
   | "voice_only"
+  | "voice_and_chat"
   | "smart_auto";
 
 export type MeetingInteractionOverride =
@@ -76,6 +77,7 @@ const VALID_MODES = new Set<MeetingInteractionMode>([
   "listen_only",
   "chat_only",
   "voice_only",
+  "voice_and_chat",
   "smart_auto",
 ]);
 

@@ -14,7 +14,7 @@ import {
   type MeetingInteractionPolicy,
 } from "./meetingGuidelines.js";
 
-export type BotActionDecision = "speak" | "chat" | "defer" | "silent";
+export type BotActionDecision = "speak" | "chat" | "both" | "defer" | "silent";
 
 export interface ProcessTranscriptOptions {
   sourceChannel?: "voice" | "chat";
@@ -26,6 +26,7 @@ export interface ProcessTranscriptResult {
   triggerDetected: boolean;
   actionDecision: BotActionDecision;
   replyText?: string | null;
+  spokenText?: string | null;
   confidence?: number;
   riskLevel?: "low" | "medium" | "high";
   decisionReason?: string;
@@ -117,6 +118,7 @@ export async function processLiveTranscriptChunk(
     override === "listen_only" ||
     override === "chat_only" ||
     override === "voice_only" ||
+    override === "voice_and_chat" ||
     override === "smart_auto"
       ? override
       : policy.defaultMode;
@@ -164,6 +166,7 @@ export async function processLiveTranscriptChunk(
   let extractedNote: string | undefined;
   let actionDecision: BotActionDecision = "silent";
   let replyText: string | null = null;
+  let spokenText: string | null = null;
   let confidence = 0;
   let riskLevel: "low" | "medium" | "high" = "low";
   let decisionReason = "No wake-up trigger detected.";
@@ -248,11 +251,18 @@ export async function processLiveTranscriptChunk(
       if (effectiveMode === "chat_only") {
         actionDecision = "chat";
         replyText = proposedReply;
-        decisionReason = `Autonomous chat reply (${Math.round(confidence * 100)}% confidence, Chat Only mode).`;
+        spokenText = null;
+        decisionReason = `Autonomous chat reply (${Math.round(confidence * 100)}% confidence, Only Type mode).`;
       } else if (effectiveMode === "voice_only") {
         actionDecision = "speak";
         replyText = stripForSpeech(proposedReply);
-        decisionReason = `Autonomous voice reply (${Math.round(confidence * 100)}% confidence, Voice Only mode).`;
+        spokenText = replyText;
+        decisionReason = `Autonomous voice reply (${Math.round(confidence * 100)}% confidence, Only Speak mode).`;
+      } else if (effectiveMode === "voice_and_chat") {
+        actionDecision = "both";
+        replyText = proposedReply;
+        spokenText = stripForSpeech(proposedReply);
+        decisionReason = `Autonomous voice + chat reply (${Math.round(confidence * 100)}% confidence, Both mode: speaks aloud and posts in chat).`;
       } else {
         // Smart Auto: Bot decides Voice vs Text using user guidelines!
         const shouldUseChat =
@@ -264,6 +274,7 @@ export async function processLiveTranscriptChunk(
         if (shouldUseChat) {
           actionDecision = "chat";
           replyText = proposedReply;
+          spokenText = null;
           decisionReason =
             sourceChannel === "chat" && policy.alwaysTypeForChatQuestions
               ? "Smart Auto chose Chat: question originated in meeting chat."
@@ -275,13 +286,18 @@ export async function processLiveTranscriptChunk(
         } else {
           actionDecision = "speak";
           replyText = stripForSpeech(proposedReply);
+          spokenText = replyText;
           decisionReason = `Smart Auto chose Voice: concise (${wordCount} words), low-risk, high-confidence (${Math.round(confidence * 100)}%) direct answer.`;
         }
       }
     }
 
     const storedOutputMode =
-      actionDecision === "speak" ? "voice" : actionDecision;
+      actionDecision === "speak"
+        ? "voice"
+        : actionDecision === "both"
+          ? "voice_and_chat"
+          : actionDecision;
 
     const [alert] = await db
       .insert(atlasMeetingTriggersTable)
@@ -330,6 +346,7 @@ export async function processLiveTranscriptChunk(
     triggerDetected,
     actionDecision,
     replyText,
+    spokenText,
     confidence,
     riskLevel,
     decisionReason,

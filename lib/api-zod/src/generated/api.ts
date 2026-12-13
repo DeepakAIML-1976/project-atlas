@@ -871,7 +871,7 @@ export const CreateLiveMeetingBody = zod.object({
   "botDisplayName": zod.string().optional(),
   "scheduledAt": zod.coerce.date().nullish(),
   "joinMode": zod.enum(["teams_web_auth", "teams_desktop_app"]).optional(),
-  "interactionModeOverride": zod.enum(["use_global", "listen_only", "chat_only", "voice_only", "smart_auto"]).optional(),
+  "interactionModeOverride": zod.enum(["use_global", "listen_only", "chat_only", "voice_only", "voice_and_chat", "smart_auto"]).optional(),
   "alarmLeadMinutes": zod.number().int().min(0).max(30).optional(),
   "postDisclosure": zod.boolean().optional()
 })
@@ -952,8 +952,9 @@ export const IngestLiveTranscriptBody = zod.object({
 export const IngestLiveTranscriptResponse = zod.object({
   "processed": zod.boolean(),
   "triggerDetected": zod.boolean(),
-  "actionDecision": zod.enum(["speak", "chat", "defer", "silent"]).optional(),
+  "actionDecision": zod.enum(["speak", "chat", "both", "defer", "silent"]).optional(),
   "replyText": zod.string().nullish(),
+  "spokenText": zod.string().nullish(),
   "confidence": zod.number().nullish(),
   "riskLevel": zod.enum(["low", "medium", "high"]).nullish(),
   "decisionReason": zod.string().nullish(),

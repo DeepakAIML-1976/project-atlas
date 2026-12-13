@@ -14,7 +14,7 @@ import {
 import { apiFetch } from '@/lib/api-fetch';
 
 export interface MeetingInteractionPolicy {
-  defaultMode: 'listen_only' | 'chat_only' | 'voice_only' | 'smart_auto';
+  defaultMode: 'listen_only' | 'chat_only' | 'voice_only' | 'voice_and_chat' | 'smart_auto';
   wakePhrases: string[];
   respondToDirectChat: boolean;
   respondToDomainQuestionsWithoutName: boolean;
@@ -64,10 +64,11 @@ const DEFAULT_POLICY: MeetingInteractionPolicy = {
 };
 
 const MODE_LABELS: Record<MeetingInteractionPolicy['defaultMode'], string> = {
-  smart_auto: 'Smart Auto (Voice + Text)',
-  chat_only: 'Text / Chat Only',
-  voice_only: 'Voice Only',
-  listen_only: 'Listen & Draft Only',
+  chat_only: 'Only Type (Chat)',
+  voice_only: 'Only Speak (Voice)',
+  voice_and_chat: 'Both (Speak & Type)',
+  smart_auto: 'Smart Auto (Bot Decides)',
+  listen_only: 'Listen Only',
 };
 
 const PROVIDER_LABELS: Record<MeetingInteractionPolicy['voiceProvider'], string> = {
@@ -232,22 +233,39 @@ export function BotInteractionGuidelinesPanel() {
               </div>
 
               <div className="field" style={{ marginBottom: 0 }}>
-                <label className="label">Default Meeting Interaction Mode</label>
-                <select
-                  className="input"
-                  value={draft.defaultMode}
-                  onChange={(e) =>
-                    setDraft({
-                      ...draft,
-                      defaultMode: e.target.value as MeetingInteractionPolicy['defaultMode'],
-                    })
-                  }
-                >
-                  <option value="smart_auto">Smart Auto — Bot decides Voice vs. Chat per rules below</option>
-                  <option value="chat_only">Text / Chat Only — Always type replies in meeting chat</option>
-                  <option value="voice_only">Voice Only — Always speak replies aloud</option>
-                  <option value="listen_only">Listen Only — Log notes &amp; queue drafts in Executive Inbox</option>
-                </select>
+                <label className="label">How Should the Bot Respond?</label>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 6 }}>
+                  {(
+                    [
+                      ['chat_only', '💬 Only Type'],
+                      ['voice_only', '🔊 Only Speak'],
+                      ['voice_and_chat', '🔊+💬 Both (Speak & Type)'],
+                      ['smart_auto', '🧠 Smart Auto'],
+                      ['listen_only', '👂 Listen Only'],
+                    ] as const
+                  ).map(([val, label]) => (
+                    <button
+                      key={val}
+                      type="button"
+                      className={`btn ${draft.defaultMode === val ? 'btn-primary' : 'btn-outline'}`}
+                      style={{ fontSize: 12, padding: '5px 10px', fontWeight: 600 }}
+                      onClick={() => setDraft({ ...draft, defaultMode: val })}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <span style={{ fontSize: 11, color: '#64748b' }}>
+                  {draft.defaultMode === 'chat_only'
+                    ? 'Bot will only type replies in the Teams meeting chat (stays muted).'
+                    : draft.defaultMode === 'voice_only'
+                    ? 'Bot will only speak replies aloud by unmuting briefly via TTS.'
+                    : draft.defaultMode === 'voice_and_chat'
+                    ? 'Bot will BOTH speak the answer aloud AND post the written reply in Teams chat.'
+                    : draft.defaultMode === 'smart_auto'
+                    ? 'Bot automatically decides whether to speak or type based on your rules below.'
+                    : 'Bot stays silent and queues drafts in your Executive Inbox.'}
+                </span>
               </div>
 
               <div className="field" style={{ marginBottom: 0 }}>

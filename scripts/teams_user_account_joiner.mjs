@@ -938,7 +938,15 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
                 await activePage.waitForTimeout(silenceWaitMs);
                 await toggleWebMute(false);
                 await activePage.waitForTimeout(350);
-                await speakText(evalRes.replyText, evalRes.voiceConfig || policy);
+                await speakText(evalRes.spokenText || evalRes.replyText, evalRes.voiceConfig || policy);
+                await activePage.waitForTimeout(250);
+                await toggleWebMute(true);
+              } else if (evalRes.actionDecision === "both") {
+                await sendWebChatMessage(evalRes.replyText);
+                await activePage.waitForTimeout(silenceWaitMs);
+                await toggleWebMute(false);
+                await activePage.waitForTimeout(350);
+                await speakText(evalRes.spokenText || evalRes.replyText, evalRes.voiceConfig || policy);
                 await activePage.waitForTimeout(250);
                 await toggleWebMute(true);
               } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
@@ -1324,7 +1332,15 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         await new Promise((r) => setTimeout(r, silenceWaitMs));
         await runNativeTeamsAction("unmute");
         await new Promise((r) => setTimeout(r, 350));
-        await speakText(evalRes.replyText, evalRes.voiceConfig || policy);
+        await speakText(evalRes.spokenText || evalRes.replyText, evalRes.voiceConfig || policy);
+        await new Promise((r) => setTimeout(r, 250));
+        await runNativeTeamsAction("mute");
+      } else if (evalRes.actionDecision === "both") {
+        await runNativeTeamsAction("send_chat", evalRes.replyText);
+        await new Promise((r) => setTimeout(r, silenceWaitMs));
+        await runNativeTeamsAction("unmute");
+        await new Promise((r) => setTimeout(r, 350));
+        await speakText(evalRes.spokenText || evalRes.replyText, evalRes.voiceConfig || policy);
         await new Promise((r) => setTimeout(r, 250));
         await runNativeTeamsAction("mute");
       } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {

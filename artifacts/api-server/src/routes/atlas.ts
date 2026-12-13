@@ -1981,6 +1981,7 @@ router.post("/atlas/live-meetings/:id/transcript", async (req, res): Promise<voi
       triggerDetected: result.triggerDetected,
       actionDecision: result.actionDecision,
       replyText: result.replyText ?? null,
+      spokenText: result.spokenText ?? null,
       confidence: result.confidence ?? null,
       riskLevel: result.riskLevel ?? null,
       decisionReason: result.decisionReason ?? null,
@@ -2040,6 +2041,7 @@ router.patch("/atlas/live-meetings/:id/bot-assignment", async (req, res): Promis
     rawOverride === "listen_only" ||
     rawOverride === "chat_only" ||
     rawOverride === "voice_only" ||
+    rawOverride === "voice_and_chat" ||
     rawOverride === "smart_auto"
       ? rawOverride
       : "use_global";
