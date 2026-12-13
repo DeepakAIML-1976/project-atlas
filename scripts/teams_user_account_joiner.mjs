@@ -141,7 +141,7 @@ function disableExternalTeamsProtocolInProfile() {
  */
 function dismissNativeBrowserProtocolDialog() {
   if (process.platform !== "win32") return Promise.resolve(false);
-  const ps = `
+  const ps = String.raw`
 $ErrorActionPreference = "SilentlyContinue"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -872,7 +872,7 @@ async function joinViaNativeTeamsDesktop({ meetingUrl, meetingId, ownerEmail, po
     ? meetingUrl
     : meetingUrl.replace(/^https?:\/\//i, "msteams://");
 
-  const psScript = `
+  const psScript = String.raw`
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
@@ -885,29 +885,45 @@ public class AtlasWin32 {
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
 }
 "@
 
-function Click-Element($el) {
+function Wake-WebView2($winEl) {
+  try {
+    $hwnd = [IntPtr]$winEl.Current.NativeWindowHandle
+    if ($hwnd -ne [IntPtr]::Zero) {
+      [AtlasWin32]::ShowWindow($hwnd, 9) | Out-Null
+      [AtlasWin32]::SetForegroundWindow($hwnd) | Out-Null
+      $res = [UIntPtr]::Zero
+      # WM_GETOBJECT (0x003D) with OBJID_CLIENT (-4) forces WebView2 / Chromium to expose its full UIA accessibility tree!
+      [AtlasWin32]::SendMessageTimeout($hwnd, 0x003D, [UIntPtr]::Zero, [IntPtr](-4), 2, 1000, [ref]$res) | Out-Null
+    }
+  } catch { }
+}
+
+function Click-Element($el, $alsoMouse = $true) {
   $clicked = $false
   try {
     $inv = $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern)
     $inv.Invoke()
     $clicked = $true
   } catch { }
-  try {
-    $rect = $el.Current.BoundingRectangle
-    if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {
-      $cx = [int]($rect.Left + $rect.Width / 2)
-      $cy = [int]($rect.Top + $rect.Height / 2)
-      [AtlasWin32]::SetCursorPos($cx, $cy) | Out-Null
-      Start-Sleep -Milliseconds 120
-      [AtlasWin32]::mouse_event(0x0002, 0, 0, 0, 0)
-      Start-Sleep -Milliseconds 60
-      [AtlasWin32]::mouse_event(0x0004, 0, 0, 0, 0)
-      $clicked = $true
-    }
-  } catch { }
+  if ($alsoMouse -or -not $clicked) {
+    try {
+      $rect = $el.Current.BoundingRectangle
+      if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {
+        $cx = [int]($rect.Left + $rect.Width / 2)
+        $cy = [int]($rect.Top + $rect.Height / 2)
+        [AtlasWin32]::SetCursorPos($cx, $cy) | Out-Null
+        Start-Sleep -Milliseconds 120
+        [AtlasWin32]::mouse_event(0x0002, 0, 0, 0, 0)
+        Start-Sleep -Milliseconds 60
+        [AtlasWin32]::mouse_event(0x0004, 0, 0, 0, 0)
+        $clicked = $true
+      }
+    } catch { }
+  }
   return $clicked
 }
 
@@ -915,6 +931,7 @@ $deepLink = $env:ATLAS_TEAMS_DEEPLINK
 $webUrl = $env:ATLAS_TEAMS_WEBURL
 $postDisclosure = $env:ATLAS_POST_DISCLOSURE -eq "true"
 $disclosureMsg = $env:ATLAS_DISCLOSURE_MSG
+$testAutoLeave = $env:ATLAS_TEST_AUTO_LEAVE -eq "true"
 
 try {
   Start-Process $deepLink
@@ -922,101 +939,119 @@ try {
   Start-Process $webUrl
 }
 
-Start-Sleep -Seconds 4
+Start-Sleep -Seconds 5
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
+$winCond = New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::Window
+)
+$btnCond = New-Object System.Windows.Automation.PropertyCondition(
+  [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+  [System.Windows.Automation.ControlType]::Button
+)
+
 $joined = $false
-$joinedWin = $null
+$activeMeetingWin = $null
+$mediaDisabled = $false
 
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
   $teamsPids = @(Get-Process -Name "ms-teams", "Teams" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
-  $winCond = New-Object System.Windows.Automation.PropertyCondition(
-    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-    [System.Windows.Automation.ControlType]::Window
-  )
   $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+
   foreach ($w in $windows) {
-    $wpid = 0
-    $wname = ""
+    $wpid = 0; $wname = ""
     try { $wpid = $w.Current.ProcessId; $wname = [string]$w.Current.Name } catch { }
     if (($teamsPids -notcontains $wpid) -and ($wname -notmatch "Teams|Microsoft Teams")) { continue }
 
-    $btnCond = New-Object System.Windows.Automation.PropertyCondition(
-      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-      [System.Windows.Automation.ControlType]::Button
-    )
-    $chkCond = New-Object System.Windows.Automation.PropertyCondition(
-      [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
-      [System.Windows.Automation.ControlType]::CheckBox
-    )
-    $buttons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-    $checks = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $chkCond)
+    # Focus and wake WebView2 accessibility tree on every meeting-join window (or Teams window if no Meeting join title yet)
+    if ($wname -match "Meeting join|Microsoft Teams") {
+      Wake-WebView2 $w
+      Start-Sleep -Milliseconds 700
+    }
 
-    # Locate Join now button first so we know we are on the pre-join window
+    $buttons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+
+    # Check if already inside the meeting room (Leave / hangup button visible)
+    foreach ($b in $buttons) {
+      $bn = ""; $ba = ""
+      try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+      if ($ba -eq "hangup-button" -or $bn -match "^Leave(\s|$|\()") {
+        $joined = $true
+        $activeMeetingWin = $w
+        Write-Output "ALREADY_IN_CALL"
+        break
+      }
+    }
+    if ($joined) { break }
+
+    # Locate the exact pre-join Join now button (AutoId='prejoin-join-button' or Name='Join now')
     $joinBtn = $null
     foreach ($b in $buttons) {
-      $bn = ""
-      try { $bn = [string]$b.Current.Name } catch { }
-      if ($bn -match "^(Join now|Join meeting)$" -or $bn -match "^Join now") {
+      $bn = ""; $ba = ""
+      try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+      if ($ba -eq "prejoin-join-button" -or $bn -match "^(Join now|Join meeting)$") {
         $joinBtn = $b
         break
       }
     }
     if (-not $joinBtn) { continue }
 
-    # Bring the pre-join window to the foreground
-    try {
-      $hwnd = [IntPtr]$w.Current.NativeWindowHandle
-      if ($hwnd -ne [IntPtr]::Zero) {
-        [AtlasWin32]::ShowWindow($hwnd, 9) | Out-Null
-        [AtlasWin32]::SetForegroundWindow($hwnd) | Out-Null
-        Start-Sleep -Milliseconds 300
-      }
-    } catch { }
+    Write-Output "FOUND_PREJOIN_WINDOW:$wname"
 
-    # Turn OFF camera/mic toggle switches ONLY if currently ON
-    foreach ($c in $checks) {
-      $cn = ""
-      try { $cn = [string]$c.Current.Name } catch { }
-      if ($cn -match "mic|microphone|camera|video") {
-        try {
-          $tp = $c.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
-          if ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) {
-            $tp.Toggle()
-            Start-Sleep -Milliseconds 300
-          }
-        } catch { }
-      }
-    }
-    foreach ($b in $buttons) {
-      $bn = ""
-      try { $bn = [string]$b.Current.Name } catch { }
-      if ($bn -match "^(Turn camera off|Mute mic|Mute microphone)") {
-        Click-Element $b | Out-Null
-        Start-Sleep -Milliseconds 300
-      }
-    }
-
-    # Click Join now and verify we actually leave the pre-join screen (retry up to 3 times)!
-    for ($clickTry = 0; $clickTry -lt 3; $clickTry++) {
-      Click-Element $joinBtn | Out-Null
-      Start-Sleep -Seconds 3
-
-      # Check if "Join now" button is gone (meaning we entered the meeting room / lobby!)
-      $recheckButtons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-      $stillOnPrejoin = $false
-      foreach ($rb in $recheckButtons) {
-        $rbn = ""
-        try { $rbn = [string]$rb.Current.Name } catch { }
-        if ($rbn -match "^(Join now|Join meeting)$" -or $rbn -match "^Join now") {
-          $stillOnPrejoin = $true
-          $joinBtn = $rb
-          break
+    # Turn OFF camera and mute mic ONLY if currently ON (Teams names them 'Turn camera off...' and 'Mute mic...')
+    if (-not $mediaDisabled) {
+      foreach ($b in $buttons) {
+        $bn = ""
+        try { $bn = [string]$b.Current.Name } catch { }
+        if ($bn -match "^Turn camera off" -or $bn -match "^Mute mic" -or $bn -match "^Mute microphone") {
+          Write-Output "MUTING_CONTROL:$bn"
+          Click-Element $b $false | Out-Null
+          Start-Sleep -Milliseconds 400
         }
       }
-      if (-not $stillOnPrejoin) {
+      $mediaDisabled = $true
+    }
+
+    # Click Join now and verify the window transitions into the meeting room!
+    for ($clickTry = 0; $clickTry -lt 4; $clickTry++) {
+      Write-Output "CLICKING_JOIN_NOW_TRY_$($clickTry + 1)"
+      Wake-WebView2 $w
+      Start-Sleep -Milliseconds 250
+      Click-Element $joinBtn $true | Out-Null
+      Start-Sleep -Seconds 4
+
+      # Re-scan all Teams windows to confirm we entered the meeting room (Leave button visible or prejoin-join-button gone)
+      $windowsAfter = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+      $stillPrejoin = $false
+      foreach ($wa in $windowsAfter) {
+        $wapid = 0; $waname = ""
+        try { $wapid = $wa.Current.ProcessId; $waname = [string]$wa.Current.Name } catch { }
+        if ($teamsPids -notcontains $wapid) { continue }
+        Wake-WebView2 $wa
+        Start-Sleep -Milliseconds 400
+        $btnsAfter = $wa.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+        foreach ($baEl in $btnsAfter) {
+          $ban = ""; $baa = ""
+          try { $ban = [string]$baEl.Current.Name; $baa = [string]$baEl.Current.AutomationId } catch { }
+          if ($baa -eq "hangup-button" -or $ban -match "^Leave(\s|$|\()") {
+            $joined = $true
+            $activeMeetingWin = $wa
+            Write-Output "CONFIRMED_IN_MEETING_ROOM:$waname"
+            break
+          }
+          if ($baa -eq "prejoin-join-button" -or $ban -match "^(Join now|Join meeting)$") {
+            $stillPrejoin = $true
+            $joinBtn = $baEl
+          }
+        }
+        if ($joined) { break }
+      }
+      if ($joined) { break }
+      if (-not $stillPrejoin) {
         $joined = $true
-        $joinedWin = $w
+        $activeMeetingWin = $w
+        Write-Output "PREJOIN_DISMISSED_ASSUMED_JOINED"
         break
       }
     }
@@ -1024,6 +1059,65 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
   }
   if ($joined) { break }
   Start-Sleep -Seconds 2
+}
+
+# Optional disclosure message in Teams Desktop meeting chat once inside the meeting room
+if ($joined -and $postDisclosure -and $activeMeetingWin -and -not $testAutoLeave) {
+  try {
+    Start-Sleep -Seconds 2
+    Wake-WebView2 $activeMeetingWin
+    $callBtns = $activeMeetingWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $chatBtn = $null
+    foreach ($cb in $callBtns) {
+      $cn = ""; $ca = ""
+      try { $cn = [string]$cb.Current.Name; $ca = [string]$cb.Current.AutomationId } catch { }
+      if ($ca -eq "chat-button" -or $cn -match "^Chat(\s|$|\()") {
+        $chatBtn = $cb
+        break
+      }
+    }
+    if ($chatBtn) {
+      Click-Element $chatBtn $false | Out-Null
+      Start-Sleep -Seconds 2
+      $editCond = New-Object System.Windows.Automation.PropertyCondition(
+        [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+        [System.Windows.Automation.ControlType]::Edit
+      )
+      $edits = $activeMeetingWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+      foreach ($ed in $edits) {
+        $en = ""
+        try { $en = [string]$ed.Current.Name } catch { }
+        if ($en -match "message|Type a message|chat") {
+          $ed.SetFocus()
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.Clipboard]::SetText($disclosureMsg)
+          [System.Windows.Forms.SendKeys]::SendWait("^v")
+          Start-Sleep -Milliseconds 300
+          [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+          Write-Output "DISCLOSURE_SENT"
+          break
+        }
+      }
+    }
+  } catch { }
+}
+
+# If running in automated verification test mode, cleanly leave the test call after confirming entry!
+if ($joined -and $testAutoLeave -and $activeMeetingWin) {
+  try {
+    Start-Sleep -Seconds 2
+    Wake-WebView2 $activeMeetingWin
+    $leaveBtns = $activeMeetingWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    foreach ($lb in $leaveBtns) {
+      $ln = ""; $la = ""
+      try { $ln = [string]$lb.Current.Name; $la = [string]$lb.Current.AutomationId } catch { }
+      if ($la -eq "hangup-button" -or $ln -match "^Leave(\s|$|\()") {
+        Click-Element $lb $false | Out-Null
+        Write-Output "TEST_LEFT_CALL_CLEANLY"
+        break
+      }
+    }
+  } catch { }
 }
 
 if ($joined) {
@@ -1062,6 +1156,7 @@ if ($joined) {
   });
 
   if (String(result).startsWith("ERROR:")) {
+    console.error("[TeamsJoiner] Native Teams Desktop error:", result);
     await updateMeetingState(meetingId, {
       alarm_status: "failed",
       last_alarm_error: String(result).slice(6),

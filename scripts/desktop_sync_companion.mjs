@@ -802,7 +802,7 @@ async function meetingAlarmMonitorCycle() {
         continue;
       }
 
-      const joinMode = m.join_mode === "teams_desktop_app" ? "teams_desktop_app" : "teams_web_auth";
+      const joinMode = m.join_mode === "teams_web_auth" ? "teams_web_auth" : "teams_desktop_app";
       const ownerEmail = m.bot_display_name && m.bot_display_name.includes("@") ? m.bot_display_name : TARGET_ACCOUNT;
       const postDisclosure = m.post_disclosure !== false;
 

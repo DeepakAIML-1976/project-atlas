@@ -81,7 +81,7 @@ export function LiveMeetings() {
   const [meetingUrl, setMeetingUrl] = useState('');
   const [manualScheduledAt, setManualScheduledAt] = useState('');
   const [botDisplayName] = useState('deepak.paranjape@kentplc.com');
-  const [preferredJoinMode, setPreferredJoinMode] = useState<'teams_web_auth' | 'teams_desktop_app'>('teams_web_auth');
+  const [preferredJoinMode, setPreferredJoinMode] = useState<'teams_web_auth' | 'teams_desktop_app'>('teams_desktop_app');
   const [postDisclosure, setPostDisclosure] = useState(true);
   const [clockNow, setClockNow] = useState(() => Date.now());
 
@@ -534,8 +534,8 @@ export function LiveMeetings() {
                 onChange={(e) => setPreferredJoinMode(e.target.value as 'teams_web_auth' | 'teams_desktop_app')}
                 title="Choose how your workstation companion joins Teams using your account"
               >
-                <option value="teams_web_auth">🌐 Authenticated Teams Web Profile (Auto-join + Live Captions)</option>
-                <option value="teams_desktop_app">💻 Native Teams Desktop App (Uses open ms-teams.exe)</option>
+                <option value="teams_desktop_app">💻 Native Teams Desktop App (Recommended — Uses signed-in ms-teams.exe)</option>
+                <option value="teams_web_auth">🌐 Authenticated Teams Web Profile (Browser + Live Captions)</option>
               </select>
 
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: '#334155', cursor: 'pointer' }}>
@@ -1147,8 +1147,8 @@ export function LiveMeetings() {
                 value={preferredJoinMode}
                 onChange={(e) => setPreferredJoinMode(e.target.value as 'teams_web_auth' | 'teams_desktop_app')}
               >
-                <option value="teams_web_auth">Authenticated Teams Web Profile (Auto-join + Live Captions)</option>
-                <option value="teams_desktop_app">Native Teams Desktop App (Uses running ms-teams.exe)</option>
+                <option value="teams_desktop_app">Native Teams Desktop App (Recommended — Uses running ms-teams.exe)</option>
+                <option value="teams_web_auth">Authenticated Teams Web Profile (Browser + Live Captions)</option>
               </select>
             </div>
 

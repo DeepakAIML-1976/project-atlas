@@ -1860,7 +1860,7 @@ router.post("/atlas/live-meetings", async (req, res): Promise<void> => {
   }
 
   const targetUrl = parsed.data.meetingUrl || "https://teams.live.com/meet/9316037901950?p=SSIGbvBMKPS7lxh5OZ";
-  const joinMode = parsed.data.joinMode === "teams_desktop_app" ? "teams_desktop_app" : "teams_web_auth";
+  const joinMode = parsed.data.joinMode === "teams_web_auth" ? "teams_web_auth" : "teams_desktop_app";
   const alarmLeadMinutes = parsed.data.alarmLeadMinutes ?? 2;
   const postDisclosure = parsed.data.postDisclosure ?? true;
   const scheduledAt = parsed.data.scheduledAt ? new Date(parsed.data.scheduledAt) : new Date();
@@ -2022,7 +2022,7 @@ router.patch("/atlas/live-meetings/:id/bot-assignment", async (req, res): Promis
 
   const { id } = req.params;
   const botStatus = req.body?.botStatus === "scheduled" ? "scheduled" : "idle";
-  const joinMode = req.body?.joinMode === "teams_desktop_app" ? "teams_desktop_app" : "teams_web_auth";
+  const joinMode = req.body?.joinMode === "teams_web_auth" ? "teams_web_auth" : "teams_desktop_app";
   const requestedLead = Number(req.body?.alarmLeadMinutes);
   const alarmLeadMinutes = Number.isFinite(requestedLead) && requestedLead >= 0 && requestedLead <= 30 ? Math.round(requestedLead) : 2;
   const postDisclosure = typeof req.body?.postDisclosure === "boolean" ? req.body.postDisclosure : true;
