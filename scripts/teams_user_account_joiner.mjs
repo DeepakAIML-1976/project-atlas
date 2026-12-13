@@ -1013,18 +1013,48 @@ using System.Runtime.InteropServices;
 public class AtlasCallWin32 {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
 }
 "@
 
-function Wake-Win($w) {
+function Wake-Win($w, $bringFront = $false) {
   try {
     $h = [IntPtr]$w.Current.NativeWindowHandle
     if ($h -ne [IntPtr]::Zero) {
+      if ($bringFront) {
+        [AtlasCallWin32]::ShowWindow($h, 9) | Out-Null
+        [AtlasCallWin32]::SetForegroundWindow($h) | Out-Null
+      }
       $r = [UIntPtr]::Zero
       [AtlasCallWin32]::SendMessageTimeout($h, 0x003D, [UIntPtr]::Zero, [IntPtr](-4), 2, 800, [ref]$r) | Out-Null
     }
   } catch { }
+}
+
+function Click-El($el, $useMouse = $false) {
+  $ok = $false
+  if (-not $useMouse) {
+    try { $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); $ok = $true } catch { }
+    if (-not $ok) {
+      try { $el.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Toggle(); $ok = $true } catch { }
+    }
+  }
+  if ($useMouse -or -not $ok) {
+    try {
+      $rect = $el.Current.BoundingRectangle
+      if (-not $rect.IsEmpty -and $rect.Width -gt 2 -and $rect.Height -gt 2) {
+        [AtlasCallWin32]::SetCursorPos([int]($rect.Left + $rect.Width/2), [int]($rect.Top + $rect.Height/2)) | Out-Null
+        Start-Sleep -Milliseconds 100
+        [AtlasCallWin32]::mouse_event(0x0002, 0, 0, 0, 0)
+        Start-Sleep -Milliseconds 50
+        [AtlasCallWin32]::mouse_event(0x0004, 0, 0, 0, 0)
+        $ok = $true
+      }
+    } catch { }
+  }
+  return $ok
 }
 
 $action = $env:ATLAS_CALL_ACTION
@@ -1038,7 +1068,7 @@ $callWin = $null
 $callBtns = $null
 foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
   if ($teamsPids -notcontains $w.Current.ProcessId) { continue }
-  Wake-Win $w
+  Wake-Win $w ($action -ne "poll")
   $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
   foreach ($b in $btns) {
     $bn = ""; $ba = ""
@@ -1058,28 +1088,36 @@ if (-not $callWin) {
 }
 
 if ($action -eq "enable_captions") {
+  Wake-Win $callWin $true
   foreach ($b in $callBtns) {
     $bn = ""; $ba = ""
     try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
-    if ($ba -match "more|showMore" -or $bn -match "^More(\s|$)") {
-      try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
-      Start-Sleep -Milliseconds 900
+    if ($ba -eq "callingButtons-showMoreBtn" -or $bn -match "^More(\s|$)") {
+      Click-El $b $false | Out-Null
+      Start-Sleep -Milliseconds 1200
       $all = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
       foreach ($el in $all) {
-        $en = ""
-        try { $en = [string]$el.Current.Name } catch { }
-        if ($en -match "Language and speech") {
-          try { $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
-          Start-Sleep -Milliseconds 600
+        $en = ""; $ea = ""
+        try { $en = [string]$el.Current.Name; $ea = [string]$el.Current.AutomationId } catch { }
+        if ($ea -eq "LanguageSpeechMenuControl-id" -or $en -match "Language and speech") {
+          Click-El $el $true | Out-Null
+          Start-Sleep -Milliseconds 900
           break
         }
       }
       $all2 = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
       foreach ($el2 in $all2) {
-        $en2 = ""
-        try { $en2 = [string]$el2.Current.Name } catch { }
-        if ($en2 -match "Turn on live captions|Show live captions") {
-          try { $el2.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+        $en2 = ""; $ea2 = ""
+        try { $en2 = [string]$el2.Current.Name; $ea2 = [string]$el2.Current.AutomationId } catch { }
+        if ($ea2 -eq "closed-captions-button" -or $en2 -match "Show live captions|Turn on live captions") {
+          $alreadyOn = $false
+          try {
+            $tp = $el2.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+            if ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) { $alreadyOn = $true }
+          } catch { }
+          if (-not $alreadyOn) {
+            Click-El $el2 $true | Out-Null
+          }
           Write-Output '{"captionsEnabled":true}'
           exit 0
         }
@@ -1092,19 +1130,17 @@ if ($action -eq "enable_captions") {
 }
 
 if ($action -eq "unmute" -or $action -eq "mute") {
-  $h = [IntPtr]$callWin.Current.NativeWindowHandle
-  [AtlasCallWin32]::ShowWindow($h, 9) | Out-Null
-  [AtlasCallWin32]::SetForegroundWindow($h) | Out-Null
+  Wake-Win $callWin $true
   foreach ($b in $callBtns) {
-    $bn = ""
-    try { $bn = [string]$b.Current.Name } catch { }
-    if ($action -eq "unmute" -and $bn -match "^Unmute") {
-      try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+    $bn = ""; $ba = ""
+    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+    if ($action -eq "unmute" -and (($ba -eq "microphone-button" -and $bn -match "^Unmute") -or $bn -match "^Unmute")) {
+      Click-El $b $false | Out-Null
       Write-Output '{"ok":true,"action":"unmute"}'
       exit 0
     }
-    if ($action -eq "mute" -and $bn -match "^Mute") {
-      try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+    if ($action -eq "mute" -and (($ba -eq "microphone-button" -and $bn -match "^Mute") -or $bn -match "^Mute")) {
+      Click-El $b $false | Out-Null
       Write-Output '{"ok":true,"action":"mute"}'
       exit 0
     }
@@ -1114,40 +1150,39 @@ if ($action -eq "unmute" -or $action -eq "mute") {
 }
 
 if ($action -eq "send_chat" -and $payload) {
-  $h = [IntPtr]$callWin.Current.NativeWindowHandle
-  [AtlasCallWin32]::ShowWindow($h, 9) | Out-Null
-  [AtlasCallWin32]::SetForegroundWindow($h) | Out-Null
+  Wake-Win $callWin $true
   $editCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
   $edits = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
   $targetEdit = $null
   foreach ($ed in $edits) {
-    $en = ""
-    try { $en = [string]$ed.Current.Name } catch { }
-    if ($en -match "message|Type a message|chat") { $targetEdit = $ed; break }
+    $en = ""; $ea = ""
+    try { $en = [string]$ed.Current.Name; $ea = [string]$ed.Current.AutomationId } catch { }
+    if ($en -match "Type a message|message|chat" -or $ea -match "^new-message-") { $targetEdit = $ed; break }
   }
   if (-not $targetEdit) {
     foreach ($b in $callBtns) {
       $bn = ""; $ba = ""
       try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
       if ($ba -eq "chat-button" -or $bn -match "^Chat(\s|$|\()") {
-        try { $b.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke() } catch { }
+        Click-El $b $false | Out-Null
         Start-Sleep -Seconds 2
         break
       }
     }
+    Wake-Win $callWin $true
     $edits = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
     foreach ($ed in $edits) {
-      $en = ""
-      try { $en = [string]$ed.Current.Name } catch { }
-      if ($en -match "message|Type a message|chat") { $targetEdit = $ed; break }
+      $en = ""; $ea = ""
+      try { $en = [string]$ed.Current.Name; $ea = [string]$ed.Current.AutomationId } catch { }
+      if ($en -match "Type a message|message|chat" -or $ea -match "^new-message-") { $targetEdit = $ed; break }
     }
   }
   if ($targetEdit) {
-    $targetEdit.SetFocus()
-    Start-Sleep -Milliseconds 250
+    Click-El $targetEdit $true | Out-Null
+    Start-Sleep -Milliseconds 300
     [System.Windows.Forms.Clipboard]::SetText($payload)
     [System.Windows.Forms.SendKeys]::SendWait("^v")
-    Start-Sleep -Milliseconds 250
+    Start-Sleep -Milliseconds 300
     [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
     Write-Output '{"sent":true}'
     exit 0
@@ -1156,7 +1191,7 @@ if ($action -eq "send_chat" -and $payload) {
   exit 0
 }
 
-# Default action: poll captions and chat texts
+# Default action: poll live captions AND incoming meeting chat messages (with speaker extraction!)
 $captions = New-Object System.Collections.ArrayList
 $chats = New-Object System.Collections.ArrayList
 $textCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
@@ -1165,8 +1200,11 @@ foreach ($t in $texts) {
   $tn = ""; $ta = ""; $tc = ""
   try { $tn = [string]$t.Current.Name; $ta = [string]$t.Current.AutomationId; $tc = [string]$t.Current.ClassName } catch { }
   if (-not $tn -or $tn.Length -lt 10) { continue }
-  if ($ta -match "caption" -or $tc -match "caption") {
+  if ($ta -match "caption|closed-caption" -or $tc -match "caption") {
     [void]$captions.Add($tn)
+  } elseif ($tn -match "^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$" -and $tc -match "fui-Primitive") {
+    # Teams Desktop v2 exposes chat message summaries as "<text> by <Sender Name>" on fui-Primitive nodes
+    [void]$chats.Add($tn)
   } elseif ($ta -match "message-body|chat-pane-message" -or $tc -match "message-body") {
     [void]$chats.Add($tn)
   }
@@ -1244,9 +1282,20 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
     ];
 
     for (const item of incoming) {
-      const clean = String(item.text || "").replace(/\s+/g, " ").trim();
+      let clean = String(item.text || "").replace(/\s+/g, " ").trim();
       if (clean.length < 10 || seenUtterances.has(clean)) continue;
       seenUtterances.add(clean);
+
+      let speakerName = "Meeting Participant";
+      const byMatch = clean.match(/^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$/);
+      if (byMatch) {
+        clean = byMatch[1].trim();
+        speakerName = byMatch[2].trim();
+      }
+      // Never reply to Deepak's own messages or the bot's own replies
+      if (speakerName.toLowerCase().includes("deepak") || clean.toLowerCase().includes("deepak's ai representative")) {
+        continue;
+      }
 
       const roomActive = Date.now() - lastActivityMs < silenceWaitMs;
       lastActivityMs = Date.now();
@@ -1254,7 +1303,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
       const evalRes = await evaluateUtteranceWithAtlas({
         workspaceId,
         liveMeetingId: meetingId,
-        speakerName: "Meeting Participant",
+        speakerName,
         text: clean,
         sourceChannel: item.sourceChannel,
         roomActive,
@@ -1266,6 +1315,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         continue;
       }
       lastAutoReplyMs = Date.now();
+      seenUtterances.add(evalRes.replyText.trim());
       console.log(
         `[TeamsJoiner] Smart Decision: ${evalRes.actionDecision?.toUpperCase()} | Reason: ${evalRes.decisionReason || ""}`,
       );
