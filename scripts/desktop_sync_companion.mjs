@@ -378,6 +378,7 @@ $ErrorActionPreference = "Stop"
 $targetAccount = "${TARGET_ACCOUNT}"
 $ol = New-Object -ComObject Outlook.Application
 $ns = $ol.GetNamespace("MAPI")
+try { $ns.SendAndReceive($false) } catch { }
 
 $inbox = $null
 foreach ($f in $ns.Folders) {
@@ -516,16 +517,325 @@ $json = ConvertTo-Json -InputObject $payload -Depth 5 -Compress
 Write-Output $json
 `;
 
+const PS_CALENDAR_ONLY_SCRIPT = String.raw`
+$ErrorActionPreference = "Stop"
+$targetAccount = "${TARGET_ACCOUNT}"
+$ol = New-Object -ComObject Outlook.Application
+$ns = $ol.GetNamespace("MAPI")
+try { $ns.SendAndReceive($false) } catch { }
+Start-Sleep -Milliseconds 1200
+
+$meetingsList = New-Object System.Collections.ArrayList
+$calendarSynced = $false
+
+$cal = $null
+foreach ($f in $ns.Folders) {
+  $n = $f.Name
+  if ($n -notlike "*Online Archive*" -and $n -notlike "*Public Folders*" -and ($n -eq $targetAccount -or $n -like "*$targetAccount*" -or $targetAccount -like "*$n*")) {
+    try {
+      $tc = $f.Folders.Item("Calendar")
+      if ($tc) { $cal = $tc; break }
+    } catch { }
+  }
+}
+if (-not $cal) { $cal = $ns.GetDefaultFolder(9) }
+
+if ($cal) {
+  $calItems = $cal.Items
+  $calItems.Sort("[Start]", $false)
+  $calItems.IncludeRecurrences = $true
+
+  $cStart = Get-Date
+  $cEnd = $cStart.AddDays(7)
+  $inv = [System.Globalization.CultureInfo]::InvariantCulture
+  $cFilter = "[End] >= '" + $cStart.ToString("MM/dd/yyyy hh:mm tt", $inv) + "' AND [Start] <= '" + $cEnd.ToString("MM/dd/yyyy hh:mm tt", $inv) + "'"
+  $rangeItems = $calItems.Restrict($cFilter)
+  $calendarSynced = $true
+
+  foreach ($m in $rangeItems) {
+    if ($meetingsList.Count -ge 200) { break }
+    try {
+      $mStart = [DateTime]$m.Start
+      $mEnd = [DateTime]$m.End
+      if ($mEnd -lt $cStart -or $mStart -gt $cEnd) { continue }
+
+      $sub = [string]$m.Subject
+      if (-not $sub) { $sub = "Untitled Meeting" }
+      if ($sub -like "Canceled:*" -or $sub -like "Cancelled:*") { continue }
+      try {
+        if ($m.MeetingStatus -eq 5 -or $m.MeetingStatus -eq 7) { continue }
+      } catch { }
+
+      $url = ""
+      $platform = "teams"
+      $body = if ($m.Body) { [string]$m.Body } else { "" }
+      $loc = if ($m.Location) { [string]$m.Location } else { "" }
+      $combined = $body + " " + $loc
+
+      if ($combined -match 'https://teams\.microsoft\.com/l/meetup-join/[^\s>"'']+') {
+        $url = $matches[0]; $platform = "teams"
+      } elseif ($combined -match 'https://[a-zA-Z0-9\.\-_]*zoom\.us/j/[^\s>"'']+') {
+        $url = $matches[0]; $platform = "zoom"
+      } elseif ($combined -match 'https://[a-zA-Z0-9\.\-_]*webex\.com/[^\s>"'']+') {
+        $url = $matches[0]; $platform = "webex"
+      } elseif ($combined -match 'https://meet\.google\.com/[^\s>"'']+') {
+        $url = $matches[0]; $platform = "meet"
+      }
+
+      [void]$meetingsList.Add([pscustomobject]@{
+        subject = $sub
+        start = $mStart.ToString("o")
+        end = $mEnd.ToString("o")
+        location = $loc
+        duration = [int]$m.Duration
+        meetingUrl = $url
+        platform = $platform
+      })
+    } catch { }
+  }
+}
+
+$payload = [pscustomobject]@{
+  meetings = @($meetingsList)
+  calendarSynced = $calendarSynced
+}
+$json = ConvertTo-Json -InputObject $payload -Depth 5 -Compress
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Write-Output $json
+`;
+
 const AUTOMATED_SENDER_RE =
   /no-?reply|do-?not-?reply|mailer-daemon|postmaster|servicedesk|marketing|mailers|newsletter|promo|e?news|offers|campaign|bounce|broadcast/i;
 
 let outlookSyncInProgress = false;
+let calendarSyncInProgress = false;
 
-// 3. Continuous Outlook Inbox & Sent Items Sync (Runs every 60 seconds when Outlook is open)
+async function applySyncedCalendarMeetings(client, meetings) {
+  let newMeetings = 0;
+  let updatedMeetings = 0;
+  let prunedMeetings = 0;
+  const nowMs = Date.now();
+  const maxWindowMs = nowMs + 7 * 24 * 60 * 60 * 1000;
+
+  const existingMeetingsRes = await client.query(
+    "SELECT id, meeting_title, scheduled_at, meeting_url, location, bot_status FROM atlas_live_meetings WHERE workspace_id = $1",
+    [WORKSPACE_ID],
+  );
+  const existingByKey = new Map();
+  for (const r of existingMeetingsRes.rows) {
+    const k = `${(r.meeting_title || "").trim().toLowerCase()}:::${r.scheduled_at ? new Date(r.scheduled_at).toISOString() : ""}`;
+    existingByKey.set(k, r);
+  }
+
+  const activeCalendarKeys = new Set();
+  for (const m of meetings) {
+    const scheduledDate = m.start ? new Date(m.start) : null;
+    if (!scheduledDate || Number.isNaN(scheduledDate.getTime())) continue;
+    if (scheduledDate.getTime() < nowMs || scheduledDate.getTime() > maxWindowMs) continue;
+
+    const key = `${(m.subject || "Untitled Meeting").trim().toLowerCase()}:::${scheduledDate.toISOString()}`;
+    activeCalendarKeys.add(key);
+
+    const existing = existingByKey.get(key);
+    if (existing) {
+      const nextUrl = m.meetingUrl || existing.meeting_url || null;
+      const nextLoc = m.location || existing.location || null;
+      if (nextUrl !== existing.meeting_url || nextLoc !== existing.location) {
+        await client.query(
+          "UPDATE atlas_live_meetings SET meeting_url = $1, location = $2 WHERE id = $3",
+          [nextUrl, nextLoc, existing.id],
+        );
+        updatedMeetings++;
+      }
+      continue;
+    }
+
+    await client.query(
+      `INSERT INTO atlas_live_meetings (id, workspace_id, meeting_title, platform, meeting_url, location, scheduled_at, bot_status, bot_display_name, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'idle', $8, NOW())`,
+      [
+        crypto.randomUUID(),
+        WORKSPACE_ID,
+        m.subject || "Untitled Meeting",
+        m.platform || "teams",
+        m.meetingUrl || null,
+        m.location || null,
+        scheduledDate,
+        TARGET_ACCOUNT,
+      ],
+    );
+    existingByKey.set(key, { id: "inserted", meeting_url: m.meetingUrl || null, location: m.location || null });
+    newMeetings++;
+  }
+
+  // Automatically delete past meetings (all statuses past their time, plus stale in_call >3h),
+  // out-of-window idle meetings, and meetings removed/canceled in Outlook
+  const pastDeleteRes = await client.query(
+    `DELETE FROM atlas_live_meetings
+     WHERE workspace_id = $1
+       AND (
+         (bot_status <> 'in_call' AND COALESCE(alarm_status, 'none') <> 'armed' AND scheduled_at IS NOT NULL AND scheduled_at < NOW())
+         OR (bot_status <> 'in_call' AND alarm_status = 'armed' AND scheduled_at IS NOT NULL AND scheduled_at < NOW() - INTERVAL '10 minutes')
+         OR (bot_status = 'in_call' AND COALESCE(joined_at, scheduled_at) < NOW() - INTERVAL '3 hours')
+       )`,
+    [WORKSPACE_ID],
+  );
+  prunedMeetings += pastDeleteRes.rowCount || 0;
+
+  for (const r of existingMeetingsRes.rows) {
+    if (r.bot_status !== "idle") continue;
+    const t = r.scheduled_at ? new Date(r.scheduled_at).getTime() : null;
+    const k = `${(r.meeting_title || "").trim().toLowerCase()}:::${r.scheduled_at ? new Date(r.scheduled_at).toISOString() : ""}`;
+    const isBeyondWeek = t !== null && t > maxWindowMs;
+    const isRemovedFromOutlook = t !== null && t >= nowMs && t <= maxWindowMs && !activeCalendarKeys.has(k);
+    if (isBeyondWeek || isRemovedFromOutlook) {
+      const delRes = await client.query("DELETE FROM atlas_live_meetings WHERE id = $1", [r.id]);
+      prunedMeetings += delRes.rowCount || 0;
+    }
+  }
+
+  const countRes = await client.query(
+    `SELECT COUNT(*)::int AS cnt FROM atlas_live_meetings
+     WHERE workspace_id = $1 AND (bot_status = 'in_call' OR (scheduled_at >= NOW() AND scheduled_at <= NOW() + INTERVAL '7 days'))`,
+    [WORKSPACE_ID],
+  );
+  const upcomingCount = countRes.rows[0]?.cnt ?? 0;
+
+  return { scanned: meetings.length, newMeetings, updatedMeetings, prunedMeetings, upcomingCount };
+}
+
+async function recordCalendarSyncStatus(client, payload) {
+  await client.query(
+    `UPDATE atlas_app_health
+     SET last_calendar_sync_at = NOW(),
+         last_calendar_sync_result = $2::jsonb
+     WHERE workspace_id = $1`,
+    [WORKSPACE_ID, JSON.stringify({ ...payload, syncedAt: new Date().toISOString() })],
+  );
+}
+
+// Fast headless-capable Outlook Calendar-only sync (runs on-demand when user clicks Sync Meetings OR every 60s when Outlook GUI is closed)
+async function calendarOnlySyncCycle(triggerReason = "on_demand") {
+  if (calendarSyncInProgress) return;
+  calendarSyncInProgress = true;
+  const timestamp = new Date().toLocaleTimeString();
+  let client = null;
+
+  try {
+    const rawData = await new Promise((resolve, reject) => {
+      const encoded = Buffer.from(PS_CALENDAR_ONLY_SCRIPT, "utf16le").toString("base64");
+      const child = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+        { windowsHide: true },
+      );
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        child.kill();
+        reject(new Error("Outlook calendar sync timed out"));
+      }, 30000);
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code !== 0) return reject(new Error(stderr.trim().slice(0, 220)));
+        try {
+          resolve(JSON.parse(stdout.trim() || '{"meetings":[],"calendarSynced":false}'));
+        } catch (e) {
+          reject(e);
+        }
+      });
+    });
+
+    const meetings = Array.isArray(rawData.meetings) ? rawData.meetings : [];
+    const calendarSynced = Boolean(rawData.calendarSynced);
+    client = await pool.connect();
+
+    if (calendarSynced) {
+      const summary = await applySyncedCalendarMeetings(client, meetings);
+      await recordCalendarSyncStatus(client, {
+        success: true,
+        trigger: triggerReason,
+        scanned: summary.scanned,
+        added: summary.newMeetings,
+        updated: summary.updatedMeetings,
+        pruned: summary.prunedMeetings,
+        upcomingCount: summary.upcomingCount,
+      });
+      if (triggerReason === "on_demand" || summary.newMeetings > 0 || summary.updatedMeetings > 0 || summary.prunedMeetings > 0) {
+        console.log(
+          `[${timestamp}] Calendar Sync (${triggerReason}) -> scanned ${summary.scanned}, +${summary.newMeetings} new, ~${summary.updatedMeetings} updated, -${summary.prunedMeetings} pruned (total upcoming: ${summary.upcomingCount}).`,
+        );
+      }
+    } else {
+      await recordCalendarSyncStatus(client, {
+        success: false,
+        trigger: triggerReason,
+        error: "Could not access Outlook Calendar folder.",
+      });
+    }
+  } catch (err) {
+    console.warn(`[${timestamp}] Calendar sync (${triggerReason}) notice:`, err?.message || err);
+    try {
+      if (!client) client = await pool.connect();
+      await recordCalendarSyncStatus(client, {
+        success: false,
+        trigger: triggerReason,
+        error: String(err?.message || err).slice(0, 220),
+      });
+    } catch {}
+  } finally {
+    if (client) {
+      try { client.release(); } catch {}
+    }
+    calendarSyncInProgress = false;
+  }
+}
+
+let syncWatchInProgress = false;
+async function watchOnDemandCalendarSync() {
+  if (syncWatchInProgress || calendarSyncInProgress) return;
+  syncWatchInProgress = true;
+  let client = null;
+  try {
+    client = await pool.connect();
+    const res = await client.query(
+      `SELECT calendar_sync_requested_at, last_calendar_sync_at
+       FROM atlas_app_health
+       WHERE workspace_id = $1
+       LIMIT 1`,
+      [WORKSPACE_ID],
+    );
+    const row = res.rows[0];
+    if (row?.calendar_sync_requested_at) {
+      const reqMs = new Date(row.calendar_sync_requested_at).getTime();
+      const lastMs = row.last_calendar_sync_at ? new Date(row.last_calendar_sync_at).getTime() : 0;
+      if (!Number.isNaN(reqMs) && reqMs > lastMs) {
+        client.release();
+        client = null;
+        await calendarOnlySyncCycle("on_demand");
+      }
+    }
+  } catch {
+    // quiet polling
+  } finally {
+    if (client) {
+      try { client.release(); } catch {}
+    }
+    syncWatchInProgress = false;
+  }
+}
+
+// 3. Continuous Outlook Inbox, Sent Items & 7-Day Calendar Sync (Runs every 60 seconds)
 async function outlookSyncCycle() {
   if (outlookSyncInProgress) return;
   const { ol } = checkTasks();
-  if (!ol) return;
+  // Even if Outlook GUI is closed, keep the 7-day calendar synced via headless Outlook COM
+  if (!ol) {
+    await calendarOnlySyncCycle("periodic_headless");
+    return;
+  }
 
   outlookSyncInProgress = true;
   const timestamp = new Date().toLocaleTimeString();
@@ -633,87 +943,19 @@ async function outlookSyncCycle() {
     let updatedMeetings = 0;
     let prunedMeetings = 0;
     if (calendarSynced) {
-      const nowMs = Date.now();
-      const maxWindowMs = nowMs + 7 * 24 * 60 * 60 * 1000;
-      const existingMeetingsRes = await client.query(
-        "SELECT id, meeting_title, scheduled_at, meeting_url, location, bot_status FROM atlas_live_meetings WHERE workspace_id = $1",
-        [WORKSPACE_ID],
-      );
-      const existingByKey = new Map();
-      for (const r of existingMeetingsRes.rows) {
-        const k = `${(r.meeting_title || "").trim().toLowerCase()}:::${r.scheduled_at ? new Date(r.scheduled_at).toISOString() : ""}`;
-        existingByKey.set(k, r);
-      }
-
-      const activeCalendarKeys = new Set();
-      for (const m of meetings) {
-        const scheduledDate = m.start ? new Date(m.start) : null;
-        if (!scheduledDate || Number.isNaN(scheduledDate.getTime())) continue;
-        if (scheduledDate.getTime() < nowMs || scheduledDate.getTime() > maxWindowMs) continue;
-
-        const key = `${(m.subject || "Untitled Meeting").trim().toLowerCase()}:::${scheduledDate.toISOString()}`;
-        activeCalendarKeys.add(key);
-
-        const existing = existingByKey.get(key);
-        if (existing) {
-          const nextUrl = m.meetingUrl || existing.meeting_url || null;
-          const nextLoc = m.location || existing.location || null;
-          if (nextUrl !== existing.meeting_url || nextLoc !== existing.location) {
-            await client.query(
-              "UPDATE atlas_live_meetings SET meeting_url = $1, location = $2 WHERE id = $3",
-              [nextUrl, nextLoc, existing.id],
-            );
-            updatedMeetings++;
-          }
-          continue;
-        }
-
-        await client.query(
-          `INSERT INTO atlas_live_meetings (id, workspace_id, meeting_title, platform, meeting_url, location, scheduled_at, bot_status, bot_display_name, created_at)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, 'idle', $8, NOW())`,
-          [
-            crypto.randomUUID(),
-            WORKSPACE_ID,
-            m.subject || "Untitled Meeting",
-            m.platform || "teams",
-            m.meetingUrl || null,
-            m.location || null,
-            scheduledDate,
-            TARGET_ACCOUNT,
-          ],
-        );
-        existingByKey.set(key, { id: "inserted", meeting_url: m.meetingUrl || null, location: m.location || null });
-        newMeetings++;
-      }
-
-      // Automatically delete past meetings (all statuses past their time, plus stale in_call >3h),
-      // out-of-window idle meetings, and meetings removed/canceled in Outlook
-      const pastDeleteRes = await client.query(
-        `DELETE FROM atlas_live_meetings
-         WHERE workspace_id = $1
-           AND (
-             (bot_status <> 'in_call' AND COALESCE(alarm_status, 'none') <> 'armed' AND scheduled_at IS NOT NULL AND scheduled_at < NOW())
-             OR (bot_status <> 'in_call' AND alarm_status = 'armed' AND scheduled_at IS NOT NULL AND scheduled_at < NOW() - INTERVAL '10 minutes')
-             OR (bot_status = 'in_call' AND COALESCE(joined_at, scheduled_at) < NOW() - INTERVAL '3 hours')
-           )`,
-        [WORKSPACE_ID],
-      );
-      prunedMeetings += pastDeleteRes.rowCount || 0;
-
-      for (const r of existingMeetingsRes.rows) {
-        if (r.bot_status !== "idle") continue;
-        const t = r.scheduled_at ? new Date(r.scheduled_at).getTime() : null;
-        const k = `${(r.meeting_title || "").trim().toLowerCase()}:::${r.scheduled_at ? new Date(r.scheduled_at).toISOString() : ""}`;
-        const isBeyondWeek = t !== null && t > maxWindowMs;
-        const isRemovedFromOutlook = t !== null && t >= nowMs && t <= maxWindowMs && !activeCalendarKeys.has(k);
-        if (isBeyondWeek || isRemovedFromOutlook) {
-          const delRes = await client.query(
-            "DELETE FROM atlas_live_meetings WHERE id = $1",
-            [r.id],
-          );
-          prunedMeetings += delRes.rowCount || 0;
-        }
-      }
+      const summary = await applySyncedCalendarMeetings(client, meetings);
+      newMeetings = summary.newMeetings;
+      updatedMeetings = summary.updatedMeetings;
+      prunedMeetings = summary.prunedMeetings;
+      await recordCalendarSyncStatus(client, {
+        success: true,
+        trigger: "periodic_outlook_full",
+        scanned: summary.scanned,
+        added: summary.newMeetings,
+        updated: summary.updatedMeetings,
+        pruned: summary.prunedMeetings,
+        upcomingCount: summary.upcomingCount,
+      });
     }
 
     if (newInbox > 0 || newSent > 0 || newMeetings > 0 || updatedMeetings > 0 || prunedMeetings > 0) {
@@ -890,7 +1132,12 @@ async function main() {
     ingestCycle().catch(console.error);
   }, 30000);
 
-  // Outlook Inbox & Sent Items ingest loop every 60 seconds
+  // On-demand Sync Meetings watcher every 3 seconds
+  setInterval(() => {
+    watchOnDemandCalendarSync().catch(console.error);
+  }, 3000);
+
+  // Outlook Inbox, Sent Items & 7-Day Calendar ingest loop every 60 seconds
   setInterval(() => {
     outlookSyncCycle().catch(console.error);
   }, 60000);

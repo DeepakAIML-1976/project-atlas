@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import { db, atlasLinkedAccountsTable, atlasUsersTable } from "@workspace/db";
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import { workspaceContext } from "../lib/atlas";
 import { fetchLiveOutlookEmails, fetchLiveTeamsMeetings, getMSGraphConfig, verifyMSGraphToken } from "../lib/integrations/msGraph";
 import { readOutlookInbox, readOutlookSent, syncOutlookDesktop } from "../lib/integrations/outlookDesktop";
@@ -284,17 +284,127 @@ router.get("/atlas/integrations/outlook/desktop/sent", async (req, res): Promise
   }
 });
 
+async function triggerWorkstationCalendarSync(
+  workspaceId: string,
+  daysAhead: number,
+  targetEmail: string,
+) {
+  const { getClientAppHealth } = await import("../lib/integrations/appHealthService.js");
+  const { atlasLiveMeetingsTable } = await import("@workspace/db");
+
+  const requestStartedAt = new Date();
+  let companionOnline = false;
+  let syncResult: any = null;
+  let syncedLiveFromWorkstation = false;
+
+  try {
+    const existingHealth = await db.execute(sql`
+      SELECT last_heartbeat FROM atlas_app_health WHERE workspace_id = ${workspaceId} LIMIT 1
+    `);
+    const lastHb = (existingHealth as any)?.rows?.[0]?.last_heartbeat;
+    if (lastHb) {
+      const hbAgeMs = Date.now() - new Date(lastHb).getTime();
+      companionOnline = !Number.isNaN(hbAgeMs) && hbAgeMs < 120_000;
+    }
+
+    // Signal workstation companion to run an immediate calendar sync
+    await db.execute(sql`
+      UPDATE atlas_app_health
+      SET calendar_sync_requested_at = ${requestStartedAt}
+      WHERE workspace_id = ${workspaceId}
+    `);
+
+    if (companionOnline) {
+      // Wait up to 18s for the Windows companion (3s watcher) to finish live Outlook COM calendar sync
+      const deadline = Date.now() + 18_000;
+      while (Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 1000));
+        const poll = await db.execute(sql`
+          SELECT last_calendar_sync_at, last_calendar_sync_result
+          FROM atlas_app_health
+          WHERE workspace_id = ${workspaceId}
+          LIMIT 1
+        `);
+        const row = (poll as any)?.rows?.[0];
+        if (row?.last_calendar_sync_at) {
+          const syncedAtMs = new Date(row.last_calendar_sync_at).getTime();
+          if (!Number.isNaN(syncedAtMs) && syncedAtMs >= requestStartedAt.getTime() - 2000) {
+            syncResult = row.last_calendar_sync_result || {};
+            syncedLiveFromWorkstation = true;
+            break;
+          }
+        }
+      }
+    }
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, "On-demand workstation calendar sync signal warning");
+  }
+
+  const health = await getClientAppHealth(workspaceId);
+  const allMeetings = await db
+    .select({
+      id: atlasLiveMeetingsTable.id,
+      scheduledAt: atlasLiveMeetingsTable.scheduledAt,
+      botStatus: atlasLiveMeetingsTable.botStatus,
+    })
+    .from(atlasLiveMeetingsTable)
+    .where(eq(atlasLiveMeetingsTable.workspaceId, workspaceId));
+
+  const nowMs = Date.now();
+  const maxMs = nowMs + daysAhead * 24 * 60 * 60 * 1000;
+  const upcomingCount = allMeetings.filter((m) => {
+    if (m.botStatus === "in_call") return true;
+    if (!m.scheduledAt) return false;
+    const t = new Date(m.scheduledAt).getTime();
+    return !Number.isNaN(t) && t >= nowMs && t <= maxMs;
+  }).length;
+
+  let alertMessage = "";
+  if (!companionOnline) {
+    alertMessage = `Your Windows workstation sync companion (ProjectAtlasDesktopSyncCompanion) is not currently sending heartbeats. Make sure your PC is awake so it can sync your Outlook/Teams calendar (${targetEmail}).`;
+  } else if (syncedLiveFromWorkstation && syncResult?.success === false) {
+    alertMessage = `Workstation companion attempted calendar sync for ${targetEmail} and reported: ${syncResult.error || "Unknown Outlook COM error"}. Try opening Microsoft Outlook desktop and clicking Sync again.`;
+  } else if (!syncedLiveFromWorkstation) {
+    alertMessage = `Sync request was queued on your Windows workstation, but Outlook took longer than 18 seconds to respond. Refresh in a few seconds to see newly synced meetings.`;
+  }
+
+  return {
+    success: true,
+    isCloud: true,
+    syncedLiveFromWorkstation,
+    daysAhead,
+    scanned: syncResult?.scanned ?? upcomingCount,
+    added: syncResult?.added ?? 0,
+    updated: syncResult?.updated ?? 0,
+    pruned: syncResult?.pruned ?? 0,
+    count: upcomingCount,
+    upcomingCount,
+    alertMessage,
+    health,
+  };
+}
+
 router.post("/atlas/integrations/teams/sync", async (req, res): Promise<void> => {
   const ctx = await workspaceContext(req, res);
   if (!ctx) return;
 
   const result = await fetchLiveTeamsMeetings(ctx.workspaceId, ctx.userId);
-  if (!result.success && result.requiresSetup) {
-    res.status(400).json(result);
+  if (result.success) {
+    res.json(result);
     return;
   }
 
-  res.json(result);
+  // Fallback to real workstation Outlook/Teams calendar sync when MS Graph API tokens are not configured
+  const targetEmail = (ctx.ownerEmail || "deepak.paranjape@kentplc.com").trim().toLowerCase();
+  if (process.platform === "win32") {
+    const { syncOutlookCalendar } = await import("../lib/integrations/outlookCalendar.js");
+    const desktopRes = await syncOutlookCalendar(ctx.workspaceId, 7, targetEmail);
+    res.json({ ...desktopRes, count: desktopRes.added ?? 0 });
+    return;
+  }
+
+  const workstationResult = await triggerWorkstationCalendarSync(ctx.workspaceId, 7, targetEmail);
+  res.json(workstationResult);
 });
 
 router.post("/atlas/integrations/teams/calling/join", async (req, res): Promise<void> => {
@@ -457,16 +567,7 @@ router.post("/atlas/integrations/outlook/calendar/sync", async (req, res): Promi
   const daysAhead = requestedDays > 0 && requestedDays <= 7 ? requestedDays : 7;
 
   if (process.platform === "win32") {
-    const { syncOutlookCalendar, isOutlookProcessRunning } = await import("../lib/integrations/outlookCalendar.js");
-    if (!isOutlookProcessRunning()) {
-      res.status(400).json({
-        success: false,
-        error: "Outlook desktop application is not open. Please open your Outlook desktop app and try again.",
-        requiresOutlookOpen: true,
-      });
-      return;
-    }
-
+    const { syncOutlookCalendar } = await import("../lib/integrations/outlookCalendar.js");
     const result = await syncOutlookCalendar(ctx.workspaceId, daysAhead, targetEmail);
     res.json({
       ...result,
@@ -475,7 +576,7 @@ router.post("/atlas/integrations/outlook/calendar/sync", async (req, res): Promi
     return;
   }
 
-  // Cloud / Render environment: try MS Graph if configured, otherwise refresh cloud-synced 7-day calendar from workstation companion
+  // Cloud / Render environment: try MS Graph if configured, otherwise trigger live workstation companion sync
   const msGraph = getMSGraphConfig();
   if (msGraph.accessToken || (msGraph.clientId && msGraph.clientSecret)) {
     const graphResult = await fetchLiveTeamsMeetings(ctx.workspaceId, ctx.userId);
@@ -486,42 +587,8 @@ router.post("/atlas/integrations/outlook/calendar/sync", async (req, res): Promi
   }
 
   try {
-    const { getClientAppHealth } = await import("../lib/integrations/appHealthService.js");
-    const health = await getClientAppHealth(ctx.workspaceId);
-    const { atlasLiveMeetingsTable } = await import("@workspace/db");
-
-    const allMeetings = await db
-      .select({
-        id: atlasLiveMeetingsTable.id,
-        scheduledAt: atlasLiveMeetingsTable.scheduledAt,
-        botStatus: atlasLiveMeetingsTable.botStatus,
-      })
-      .from(atlasLiveMeetingsTable)
-      .where(eq(atlasLiveMeetingsTable.workspaceId, ctx.workspaceId));
-
-    const nowMs = Date.now();
-    const minMs = nowMs - 60 * 60 * 1000;
-    const maxMs = nowMs + daysAhead * 24 * 60 * 60 * 1000;
-    const upcomingCount = allMeetings.filter((m) => {
-      if (m.botStatus === "in_call") return true;
-      if (!m.scheduledAt) return false;
-      const t = new Date(m.scheduledAt).getTime();
-      return !Number.isNaN(t) && t >= minMs && t <= maxMs;
-    }).length;
-
-    const alertMessage = !health.apps.outlook.running
-      ? `Microsoft Outlook (OUTLOOK.EXE) is currently closed on your Windows workstation. Please open Outlook (${targetEmail}) so the background workstation companion automatically syncs your upcoming ${daysAhead}-day calendar into the cloud.`
-      : "";
-
-    res.json({
-      success: true,
-      isCloud: true,
-      daysAhead,
-      count: upcomingCount,
-      upcomingCount,
-      alertMessage,
-      health,
-    });
+    const workstationResult = await triggerWorkstationCalendarSync(ctx.workspaceId, daysAhead, targetEmail);
+    res.json(workstationResult);
   } catch (err: any) {
     res.status(500).json({
       success: false,

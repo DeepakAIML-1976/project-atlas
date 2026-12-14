@@ -168,9 +168,16 @@ export function LiveMeetings() {
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
       if (data.alertMessage) {
-        alert(`Outlook Calendar Status Notice:\n\n${data.alertMessage}\n\nCurrently showing ${data.upcomingCount ?? data.count ?? 0} meeting(s) for the next 7 days.`);
+        alert(`Outlook Calendar Sync Notice:\n\n${data.alertMessage}\n\nCurrently showing ${data.upcomingCount ?? data.count ?? 0} meeting(s) for the next 7 days.`);
+      } else if (data.syncedLiveFromWorkstation) {
+        const scanned = data.scanned ?? 0;
+        const added = data.added ?? 0;
+        const updated = data.updated ?? 0;
+        const pruned = data.pruned ?? 0;
+        const total = data.upcomingCount ?? data.count ?? 0;
+        alert(`Live Outlook Calendar Sync Complete (Next 7 Days)!\n\nScanned ${scanned} calendar item(s) | +${added} new | ~${updated} updated | -${pruned} removed.\nShowing ${total} upcoming meeting(s).`);
       } else if (data.isCloud) {
-        alert(`Outlook Calendar Refreshed (Next 7 Days)!\n\nShowing ${data.upcomingCount ?? data.count ?? 0} upcoming meeting(s) synced continuously from your workstation Outlook desktop app.`);
+        alert(`Outlook Calendar Refreshed (Next 7 Days)!\n\nShowing ${data.upcomingCount ?? data.count ?? 0} upcoming meeting(s) synced from your workstation.`);
       } else {
         const added = data.added ?? data.count ?? 0;
         const scanned = data.scanned ?? added;
@@ -189,7 +196,13 @@ export function LiveMeetings() {
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
-      alert(`MS Teams Meetings Sync Complete!\n\nDirectly synced with authenticated corporate credentials.`);
+      if (data?.alertMessage) {
+        alert(`Teams Calendar Sync Notice:\n\n${data.alertMessage}\n\nShowing ${data.upcomingCount ?? data.count ?? 0} upcoming meeting(s).`);
+      } else if (data?.syncedLiveFromWorkstation) {
+        alert(`Live Teams / Outlook Calendar Sync Complete (Next 7 Days)!\n\nScanned ${data.scanned ?? 0} item(s) | +${data.added ?? 0} new | ~${data.updated ?? 0} updated | -${data.pruned ?? 0} removed.\nShowing ${data.upcomingCount ?? data.count ?? 0} upcoming meeting(s).`);
+      } else {
+        alert(`MS Teams Meetings Sync Complete!\n\nDirectly synced with authenticated corporate credentials.`);
+      }
     },
     onError: (err: any) => {
       // ONLY if direct sync requires more setup or fails, ask for more info by opening modal!

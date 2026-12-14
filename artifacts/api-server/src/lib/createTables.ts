@@ -129,6 +129,14 @@ export async function ensurePCOSTablesExist() {
       CREATE INDEX IF NOT EXISTS "atlas_knowledge_units_active_idx" ON "atlas_knowledge_units" ("is_active");
     `);
 
+    // Ensure on-demand calendar sync signaling columns exist on atlas_app_health
+    await db.execute(sql`
+      ALTER TABLE "atlas_app_health"
+        ADD COLUMN IF NOT EXISTS "calendar_sync_requested_at" timestamp with time zone,
+        ADD COLUMN IF NOT EXISTS "last_calendar_sync_at" timestamp with time zone,
+        ADD COLUMN IF NOT EXISTS "last_calendar_sync_result" jsonb;
+    `);
+
     // Ensure atlas_users table exists for database-driven authentication & consent audit
     await db.execute(sql`
       CREATE TABLE IF NOT EXISTS "atlas_users" (
