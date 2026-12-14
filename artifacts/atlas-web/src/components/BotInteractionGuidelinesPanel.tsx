@@ -23,6 +23,7 @@ export interface MeetingInteractionPolicy {
   maxVoiceWords: number;
   silencePauseSeconds: number;
   cooldownSeconds: number;
+  inactivityTimeoutMinutes: number;
   alwaysTypeForChatQuestions: boolean;
   preferChatWhenRoomActive: boolean;
   restrictedTopics: string[];
@@ -44,6 +45,7 @@ const DEFAULT_POLICY: MeetingInteractionPolicy = {
   maxVoiceWords: 45,
   silencePauseSeconds: 2,
   cooldownSeconds: 15,
+  inactivityTimeoutMinutes: 10,
   alwaysTypeForChatQuestions: true,
   preferChatWhenRoomActive: true,
   restrictedTopics: [
@@ -308,7 +310,7 @@ export function BotInteractionGuidelinesPanel() {
                 Also trigger on piping/project domain questions even if your name is not spoken
               </label>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
                 <div className="field" style={{ marginBottom: 0 }}>
                   <label className="label">Min Auto Confidence (%)</label>
                   <input
@@ -334,6 +336,24 @@ export function BotInteractionGuidelinesPanel() {
                     className="input"
                     value={draft.cooldownSeconds}
                     onChange={(e) => setDraft({ ...draft, cooldownSeconds: Number(e.target.value) || 15 })}
+                  />
+                </div>
+                <div className="field" style={{ marginBottom: 0 }}>
+                  <label className="label" title="Bot automatically leaves the meeting if no speech or chat activity occurs for this many minutes (0 = disabled)">
+                    Auto-Quit Inactivity (min)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={120}
+                    className="input"
+                    value={draft.inactivityTimeoutMinutes ?? 10}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        inactivityTimeoutMinutes: Math.max(0, Math.min(120, Number(e.target.value) || 0)),
+                      })
+                    }
                   />
                 </div>
               </div>

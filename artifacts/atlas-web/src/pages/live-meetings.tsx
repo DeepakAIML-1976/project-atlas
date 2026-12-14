@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock } from 'lucide-react';
+import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock, ClipboardList } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
 import { BotInteractionGuidelinesPanel } from '@/components/BotInteractionGuidelinesPanel';
+import { MeetingTalkingPointsModal, type MeetingTalkingPoint } from '@/components/MeetingTalkingPointsModal';
 import { Link } from 'wouter';
 import { apiFetch } from '@/lib/api-fetch';
 
@@ -23,6 +24,8 @@ interface LiveMeeting {
   interactionModeOverride?: 'use_global' | 'listen_only' | 'chat_only' | 'voice_only' | 'voice_and_chat' | 'smart_auto' | string | null;
   postDisclosure?: boolean | null;
   lastAlarmError?: string | null;
+  meetingScriptNotes?: string | null;
+  meetingTalkingPoints?: MeetingTalkingPoint[] | null;
   joinedAt?: string | null;
   leftAt?: string | null;
   createdAt: string;
@@ -142,6 +145,7 @@ export function LiveMeetings() {
   });
 
   const [filterTab, setFilterTab] = useState<'week' | 'scheduled' | 'in_call'>('week');
+  const [scriptModalMeeting, setScriptModalMeeting] = useState<LiveMeeting | null>(null);
 
   const outlookStatusQuery = useQuery<{
     platform: string;
@@ -759,8 +763,8 @@ export function LiveMeetings() {
                     )}
 
                     {/* Action buttons row */}
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid #f0eae1', paddingTop: 8, marginTop: 4 }}>
-                      <div style={{ display: 'flex', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid #f0eae1', paddingTop: 8, marginTop: 4, flexWrap: 'wrap', gap: 6 }}>
+                      <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
                         <button
                           type="button"
                           className={`btn ${isScheduled ? 'btn-outline' : 'btn-primary'}`}
@@ -794,6 +798,33 @@ export function LiveMeetings() {
                             </>
                           )}
                         </button>
+
+                        {(() => {
+                          const pts = Array.isArray(m.meetingTalkingPoints) ? m.meetingTalkingPoints : [];
+                          const covered = pts.filter((p) => p.status === 'covered').length;
+                          const hasScript = pts.length > 0 || Boolean(m.meetingScriptNotes);
+                          return (
+                            <button
+                              type="button"
+                              className="btn btn-outline"
+                              style={{
+                                fontSize: 11,
+                                padding: '3px 8px',
+                                borderColor: hasScript ? '#c65131' : undefined,
+                                color: hasScript ? '#c65131' : undefined,
+                                background: hasScript ? '#fff7ed' : undefined,
+                              }}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setScriptModalMeeting(m);
+                              }}
+                              title="Add or edit talking points for the bot to deliver when prompted in this meeting"
+                            >
+                              <ClipboardList size={12} />
+                              {pts.length > 0 ? `Points (${covered}/${pts.length})` : hasScript ? 'Script Ready' : 'Add Script / Points'}
+                            </button>
+                          );
+                        })()}
                       </div>
 
                       <div style={{ display: 'flex', gap: 6 }}>
@@ -832,7 +863,15 @@ export function LiveMeetings() {
                     </div>
                   )}
                 </div>
-                <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    style={{ fontSize: 12, borderColor: '#c65131', color: '#c65131' }}
+                    onClick={() => setScriptModalMeeting(detailQuery.data!.meeting)}
+                  >
+                    <ClipboardList size={14} /> Edit Script / Points
+                  </button>
                   {detailQuery.data.meeting.botStatus === 'in_call' ? (
                     <button
                       className="btn btn-outline"
@@ -904,6 +943,60 @@ export function LiveMeetings() {
                   )}
                 </div>
               </div>
+
+              {/* Prepared Meeting Script & Talking Points Live Progress */}
+              {(() => {
+                const pts = Array.isArray(detailQuery.data.meeting.meetingTalkingPoints)
+                  ? detailQuery.data.meeting.meetingTalkingPoints
+                  : [];
+                const notes = detailQuery.data.meeting.meetingScriptNotes;
+                if (pts.length === 0 && !notes) return null;
+                const covered = pts.filter((p) => p.status === 'covered').length;
+                return (
+                  <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 8, padding: '12px 14px', marginBottom: 18 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+                      <div style={{ fontSize: 13, fontWeight: 700, color: '#9a3412', display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <ClipboardList size={15} /> Prepared Talking Points ({covered}/{pts.length} covered · Prompted-Only)
+                      </div>
+                      <button
+                        type="button"
+                        className="btn btn-quiet"
+                        style={{ fontSize: 12, padding: '2px 6px' }}
+                        onClick={() => setScriptModalMeeting(detailQuery.data!.meeting)}
+                      >
+                        Manage
+                      </button>
+                    </div>
+                    {notes && (
+                      <div style={{ fontSize: 12, color: '#7c2d12', marginBottom: 8 }}>
+                        <strong>Brief:</strong> {notes}
+                      </div>
+                    )}
+                    {pts.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        {pts.map((pt, i) => (
+                          <div
+                            key={pt.id}
+                            style={{
+                              fontSize: 12,
+                              display: 'flex',
+                              alignItems: 'center',
+                              gap: 6,
+                              color: pt.status === 'covered' ? '#166534' : '#431407',
+                              textDecoration: pt.status === 'covered' ? 'line-through' : 'none',
+                            }}
+                          >
+                            <CheckCircle2 size={13} color={pt.status === 'covered' ? '#16a34a' : '#d97706'} />
+                            <span>
+                              <strong>{i + 1}.</strong> {pt.text}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Transcript Speech Stream Simulator */}
               <div className="section-heading">
@@ -1269,6 +1362,16 @@ export function LiveMeetings() {
             </div>
           </form>
         </Modal>
+      )}
+
+      {scriptModalMeeting && (
+        <MeetingTalkingPointsModal
+          meetingId={scriptModalMeeting.id}
+          meetingTitle={scriptModalMeeting.meetingTitle}
+          initialNotes={scriptModalMeeting.meetingScriptNotes}
+          initialPoints={scriptModalMeeting.meetingTalkingPoints}
+          onClose={() => setScriptModalMeeting(null)}
+        />
       )}
     </>
   );

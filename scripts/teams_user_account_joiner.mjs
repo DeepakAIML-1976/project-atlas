@@ -831,14 +831,19 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
       }
     } catch {}
 
-    // Monitor live captions & call status until meeting ends (up to 3 hours)
+    // Monitor live captions & call status until meeting ends (up to 3 hours, or auto-leave after inactivity timeout)
     const seenCaptions = new Set();
     const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
     const policy = await loadWorkspaceMeetingPolicy(workspaceId);
     const cooldownMs = Math.max(5, Number(policy.cooldownSeconds || 15)) * 1000;
     const silenceWaitMs = Math.max(0.5, Number(policy.silencePauseSeconds || 2)) * 1000;
+    const inactivityMins = policy.inactivityTimeoutMinutes === 0 ? 0 : Math.max(1, Number(policy.inactivityTimeoutMinutes ?? 10));
+    const envOverrideSecs = Number(process.env.ATLAS_INACTIVITY_TIMEOUT_SECONDS || 0);
+    const inactivityTimeoutMs = envOverrideSecs > 0 ? envOverrideSecs * 1000 : inactivityMins * 60 * 1000;
     let lastAutoReplyMs = 0;
     let lastCaptionActivityMs = 0;
+    let lastRoomActivityMs = Date.now();
+    let autoLeftDueToInactivity = false;
 
     const sendWebChatMessage = async (msgText) => {
       try {
@@ -902,6 +907,27 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         break;
       }
 
+      if (inactivityTimeoutMs > 0 && Date.now() - lastRoomActivityMs >= inactivityTimeoutMs) {
+        const label = envOverrideSecs > 0 ? `${envOverrideSecs} second(s)` : `${inactivityMins} minute(s)`;
+        console.log(`[TeamsJoiner] No meeting activity for ${label} — auto-leaving Teams Web call cleanly.`);
+        await sendWebChatMessage(
+          `No meeting activity detected for ${label} — Deepak's AI Representative is leaving the call.`,
+        );
+        await activePage.waitForTimeout(500);
+        const hangupHit = await findVisibleAcrossFrames(context, [
+          '[data-tid="hangup-button"]',
+          '#hangup-button',
+          'button[aria-label*="Leave" i]',
+          'button[aria-label*="Hang up" i]',
+        ]);
+        if (hangupHit) {
+          await robustClick(hangupHit.locator, "Leave meeting (inactivity)");
+          await activePage.waitForTimeout(1000);
+        }
+        autoLeftDueToInactivity = true;
+        break;
+      }
+
       for (const { frame } of getAllFrames(context)) {
         try {
           const captionItems = await frame
@@ -914,6 +940,7 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
             seenCaptions.add(text);
             const roomActive = Date.now() - lastCaptionActivityMs < silenceWaitMs;
             lastCaptionActivityMs = Date.now();
+            lastRoomActivityMs = Date.now();
 
             const evalRes = await evaluateUtteranceWithAtlas({
               workspaceId,
@@ -970,6 +997,9 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
     await updateMeetingState(meetingId, {
       bot_status: "left",
       left_at: new Date(),
+      ...(autoLeftDueToInactivity
+        ? { last_alarm_error: `Auto-left call after ${inactivityMins} minute(s) of meeting inactivity.` }
+        : {}),
     });
   } catch (err) {
     console.error("[TeamsJoiner] Authenticated Teams Web join error:", err?.message || err);
@@ -1137,6 +1167,21 @@ if ($action -eq "enable_captions") {
   exit 0
 }
 
+if ($action -eq "leave") {
+  Wake-Win $callWin $true
+  foreach ($b in $callBtns) {
+    $bn = ""; $ba = ""
+    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+    if ($ba -eq "hangup-button" -or $bn -match "^Leave(\s|$|\()" -or $bn -match "Hang up") {
+      Click-El $b $false | Out-Null
+      Write-Output '{"left":true}'
+      exit 0
+    }
+  }
+  Write-Output '{"left":false}'
+  exit 0
+}
+
 if ($action -eq "unmute" -or $action -eq "mute") {
   Wake-Win $callWin $true
   foreach ($b in $callBtns) {
@@ -1261,6 +1306,9 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   const policy = await loadWorkspaceMeetingPolicy(workspaceId);
   const cooldownMs = Math.max(5, Number(policy.cooldownSeconds || 15)) * 1000;
   const silenceWaitMs = Math.max(0.5, Number(policy.silencePauseSeconds || 2)) * 1000;
+  const inactivityMins = policy.inactivityTimeoutMinutes === 0 ? 0 : Math.max(1, Number(policy.inactivityTimeoutMinutes ?? 10));
+  const envOverrideSecs = Number(process.env.ATLAS_INACTIVITY_TIMEOUT_SECONDS || 0);
+  const inactivityTimeoutMs = envOverrideSecs > 0 ? envOverrideSecs * 1000 : inactivityMins * 60 * 1000;
 
   // Try to enable Teams Live Captions once at start of call
   await runNativeTeamsAction("enable_captions");
@@ -1268,6 +1316,8 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   const seenUtterances = new Set();
   let lastAutoReplyMs = 0;
   let lastActivityMs = 0;
+  let lastRoomActivityMs = Date.now();
+  let autoLeftDueToInactivity = false;
   let missedInCallPolls = 0;
   const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
 
@@ -1307,6 +1357,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
 
       const roomActive = Date.now() - lastActivityMs < silenceWaitMs;
       lastActivityMs = Date.now();
+      lastRoomActivityMs = Date.now();
 
       const evalRes = await evaluateUtteranceWithAtlas({
         workspaceId,
@@ -1347,11 +1398,29 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         await runNativeTeamsAction("send_chat", evalRes.replyText);
       }
     }
+
+    // Check inactivity auto-leave threshold after scanning incoming utterances
+    if (inactivityTimeoutMs > 0 && Date.now() - lastRoomActivityMs >= inactivityTimeoutMs) {
+      const label = envOverrideSecs > 0 ? `${envOverrideSecs} second(s)` : `${inactivityMins} minute(s)`;
+      console.log(`[TeamsJoiner] No meeting activity for ${label} — auto-leaving native Teams call cleanly.`);
+      await runNativeTeamsAction(
+        "send_chat",
+        `No meeting activity detected for ${label} — Deepak's AI Representative is leaving the call.`,
+      );
+      await new Promise((r) => setTimeout(r, 500));
+      const leftRes = await runNativeTeamsAction("leave");
+      console.log(`[TeamsJoiner] Inactivity leave result: ${JSON.stringify(leftRes)}`);
+      autoLeftDueToInactivity = true;
+      break;
+    }
   }
 
   await updateMeetingState(meetingId, {
     bot_status: "left",
     left_at: new Date(),
+    ...(autoLeftDueToInactivity
+      ? { last_alarm_error: `Auto-left call after ${inactivityMins} minute(s) of meeting inactivity.` }
+      : {}),
   });
 }
 

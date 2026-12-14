@@ -94,7 +94,7 @@ import {
   workspaceContext,
 } from "../lib/atlas";
 import { extractCorrectionKnowledgeUnit } from "../lib/atlasAI";
-import { processLiveTranscriptChunk } from "../lib/atlasMeetingBot";
+import { normalizeTalkingPoints, processLiveTranscriptChunk } from "../lib/atlasMeetingBot";
 import { processIncomingEmail, regenerateEmailDraft } from "../lib/atlasEmailIngest.js";
 import { getLLMConfig } from "../lib/atlasLLM.js";
 import { TOP_100_HEURISTICS } from "../lib/top100HeuristicsData";
@@ -2395,6 +2395,8 @@ router.post("/atlas/live-meetings", async (req, res): Promise<void> => {
       interactionModeOverride,
       postDisclosure,
       lastAlarmError: null,
+      meetingScriptNotes: parsed.data.meetingScriptNotes ?? null,
+      meetingTalkingPoints: normalizeTalkingPoints(parsed.data.meetingTalkingPoints),
     })
     .returning();
 
@@ -2460,6 +2462,48 @@ router.get("/atlas/live-meetings/:id", async (req, res): Promise<void> => {
   );
 });
 
+router.patch("/atlas/live-meetings/:id/talking-points", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+  if (!requireSharedWrite(context, res)) return;
+
+  const { id } = req.params;
+  const [existing] = await db
+    .select()
+    .from(atlasLiveMeetingsTable)
+    .where(and(eq(atlasLiveMeetingsTable.id, id), eq(atlasLiveMeetingsTable.workspaceId, context.workspaceId)))
+    .limit(1);
+
+  if (!existing) {
+    res.status(404).json({ error: "Live meeting session not found" });
+    return;
+  }
+
+  const body = req.body || {};
+  const updateFields: Record<string, any> = {};
+
+  if (body.meetingScriptNotes !== undefined) {
+    updateFields.meetingScriptNotes =
+      typeof body.meetingScriptNotes === "string" && body.meetingScriptNotes.trim()
+        ? body.meetingScriptNotes.trim().slice(0, 4000)
+        : null;
+  }
+
+  if (body.talkingPoints !== undefined || body.meetingTalkingPoints !== undefined) {
+    const rawPts = body.talkingPoints ?? body.meetingTalkingPoints;
+    updateFields.meetingTalkingPoints = normalizeTalkingPoints(rawPts);
+  }
+
+  const [updated] = await db
+    .update(atlasLiveMeetingsTable)
+    .set(updateFields)
+    .where(and(eq(atlasLiveMeetingsTable.id, id), eq(atlasLiveMeetingsTable.workspaceId, context.workspaceId)))
+    .returning();
+
+  await activity(context.workspaceId, context.userId, "updated_talking_points", "live_meeting", id);
+  res.json({ meeting: updated });
+});
+
 router.post("/atlas/live-meetings/:id/transcript", async (req, res): Promise<void> => {
   const context = await workspaceContext(req, res);
   if (!context) return;
@@ -2494,6 +2538,8 @@ router.post("/atlas/live-meetings/:id/transcript", async (req, res): Promise<voi
       riskLevel: result.riskLevel ?? null,
       decisionReason: result.decisionReason ?? null,
       autonomousDelivered: result.autonomousDelivered,
+      coveredPointIds: result.coveredPointIds ?? [],
+      remainingPointsCount: result.remainingPointsCount,
       triggeredAlert: result.triggeredAlert ?? null,
       extractedNote: result.extractedNote ?? null,
     }),

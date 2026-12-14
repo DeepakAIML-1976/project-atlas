@@ -137,6 +137,13 @@ export async function ensurePCOSTablesExist() {
         ADD COLUMN IF NOT EXISTS "last_calendar_sync_result" jsonb;
     `);
 
+    // Ensure meeting script / talking points columns exist on atlas_live_meetings
+    await db.execute(sql`
+      ALTER TABLE "atlas_live_meetings"
+        ADD COLUMN IF NOT EXISTS "meeting_script_notes" text,
+        ADD COLUMN IF NOT EXISTS "meeting_talking_points" jsonb NOT NULL DEFAULT '[]'::jsonb;
+    `);
+
     // Ensure atlas_users table exists for database-driven authentication & consent audit
     await db.execute(sql`
       CREATE TABLE IF NOT EXISTS "atlas_users" (

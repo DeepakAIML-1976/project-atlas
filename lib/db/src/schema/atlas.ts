@@ -321,6 +321,11 @@ export const atlasLiveMeetingsTable = pgTable(
     interactionModeOverride: text("interaction_mode_override").notNull().default("use_global"),
     postDisclosure: boolean("post_disclosure").notNull().default(true),
     lastAlarmError: text("last_alarm_error"),
+    meetingScriptNotes: text("meeting_script_notes"),
+    meetingTalkingPoints: jsonb("meeting_talking_points")
+      .$type<Array<{ id: string; text: string; status: "pending" | "covered"; coveredAt?: string | null }>>()
+      .notNull()
+      .default([]),
     joinedAt: timestamp("joined_at", { withTimezone: true }),
     leftAt: timestamp("left_at", { withTimezone: true }),
     createdAt: createdAt(),

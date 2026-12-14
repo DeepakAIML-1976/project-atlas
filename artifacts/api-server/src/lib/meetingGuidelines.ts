@@ -25,6 +25,7 @@ export interface MeetingInteractionPolicy {
   maxVoiceWords: number; // Replies longer than this switch to chat in smart_auto
   silencePauseSeconds: number; // Wait for room silence before speaking
   cooldownSeconds: number; // Minimum gap between autonomous replies
+  inactivityTimeoutMinutes: number; // Auto-leave meeting after N minutes of no speech/chat (0 = disabled)
   alwaysTypeForChatQuestions: boolean;
   preferChatWhenRoomActive: boolean;
   restrictedTopics: string[]; // Topics requiring human approval (defer + Executive Inbox)
@@ -53,6 +54,7 @@ export const DEFAULT_MEETING_INTERACTION_POLICY: MeetingInteractionPolicy = {
   maxVoiceWords: 45,
   silencePauseSeconds: 2,
   cooldownSeconds: 15,
+  inactivityTimeoutMinutes: 10,
   alwaysTypeForChatQuestions: true,
   preferChatWhenRoomActive: true,
   restrictedTopics: [
@@ -144,6 +146,9 @@ export function normalizeMeetingPolicy(raw: unknown): MeetingInteractionPolicy {
     maxVoiceWords: Math.round(clampNum(input.maxVoiceWords, 15, 150, def.maxVoiceWords)),
     silencePauseSeconds: clampNum(input.silencePauseSeconds, 0.5, 10, def.silencePauseSeconds),
     cooldownSeconds: Math.round(clampNum(input.cooldownSeconds, 5, 120, def.cooldownSeconds)),
+    inactivityTimeoutMinutes: Math.round(
+      clampNum(input.inactivityTimeoutMinutes, 0, 120, def.inactivityTimeoutMinutes),
+    ),
     alwaysTypeForChatQuestions:
       typeof input.alwaysTypeForChatQuestions === "boolean"
         ? input.alwaysTypeForChatQuestions

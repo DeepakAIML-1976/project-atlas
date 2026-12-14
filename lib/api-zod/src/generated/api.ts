@@ -873,6 +873,13 @@ export const SeedTop100KnowledgeUnitsResponse = zod.object({
 /**
  * @summary List all active and historical live meeting bot representative sessions
  */
+export const MeetingTalkingPointSchema = zod.object({
+  "id": zod.string(),
+  "text": zod.string(),
+  "status": zod.enum(["pending", "covered"]),
+  "coveredAt": zod.string().nullish(),
+})
+
 export const GetLiveMeetingsResponse = zod.object({
   "liveMeetings": zod.array(zod.object({
   "id": zod.string(),
@@ -890,6 +897,8 @@ export const GetLiveMeetingsResponse = zod.object({
   "interactionModeOverride": zod.string().nullish(),
   "postDisclosure": zod.boolean().nullish(),
   "lastAlarmError": zod.string().nullish(),
+  "meetingScriptNotes": zod.string().nullish(),
+  "meetingTalkingPoints": zod.array(MeetingTalkingPointSchema).nullish(),
   "joinedAt": zod.coerce.date().nullish(),
   "leftAt": zod.coerce.date().nullish(),
   "createdAt": zod.coerce.date()
@@ -912,7 +921,13 @@ export const CreateLiveMeetingBody = zod.object({
   "joinMode": zod.enum(["teams_web_auth", "teams_desktop_app"]).optional(),
   "interactionModeOverride": zod.enum(["use_global", "listen_only", "chat_only", "voice_only", "voice_and_chat", "smart_auto"]).optional(),
   "alarmLeadMinutes": zod.number().int().min(0).max(30).optional(),
-  "postDisclosure": zod.boolean().optional()
+  "postDisclosure": zod.boolean().optional(),
+  "meetingScriptNotes": zod.string().nullish(),
+  "meetingTalkingPoints": zod.array(zod.object({
+    "id": zod.string().optional(),
+    "text": zod.string().min(1),
+    "status": zod.enum(["pending", "covered"]).optional(),
+  })).optional(),
 })
 
 export const CreateLiveMeetingResponse = zod.object({
@@ -922,6 +937,8 @@ export const CreateLiveMeetingResponse = zod.object({
   "meetingUrl": zod.string().nullish(),
   "botStatus": zod.string(),
   "botDisplayName": zod.string(),
+  "meetingScriptNotes": zod.string().nullish(),
+  "meetingTalkingPoints": zod.array(MeetingTalkingPointSchema).nullish(),
   "joinedAt": zod.coerce.date().nullish(),
   "leftAt": zod.coerce.date().nullish(),
   "createdAt": zod.coerce.date()
@@ -952,6 +969,8 @@ export const GetLiveMeetingDetailResponse = zod.object({
   "interactionModeOverride": zod.string().nullish(),
   "postDisclosure": zod.boolean().nullish(),
   "lastAlarmError": zod.string().nullish(),
+  "meetingScriptNotes": zod.string().nullish(),
+  "meetingTalkingPoints": zod.array(MeetingTalkingPointSchema).nullish(),
   "joinedAt": zod.coerce.date().nullish(),
   "leftAt": zod.coerce.date().nullish(),
   "createdAt": zod.coerce.date()
@@ -998,6 +1017,8 @@ export const IngestLiveTranscriptResponse = zod.object({
   "riskLevel": zod.enum(["low", "medium", "high"]).nullish(),
   "decisionReason": zod.string().nullish(),
   "autonomousDelivered": zod.boolean().optional(),
+  "coveredPointIds": zod.array(zod.string()).optional(),
+  "remainingPointsCount": zod.number().int().optional(),
   "triggeredAlert": zod.object({
   "id": zod.string(),
   "liveMeetingId": zod.string(),
