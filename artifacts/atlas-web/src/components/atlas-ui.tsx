@@ -12,13 +12,13 @@ const links = [
   { href:'/live-meetings', label:'Live Bot', icon:Video },
   { href:'/knowledge-units', label:'Knowledge & Heuristics', icon:BookOpenText },
   { href:'/delegation-rules', label:'Delegation Rules', icon:Sliders },
+  { href:'/platform', label:'Platform & Migration', icon:Database },
   { href:'/twin', label:'My twin', icon:Fingerprint },
   { href:'/sources', label:'Sources', icon:FileStack },
   { href:'/meetings', label:'Meetings', icon:CalendarDays },
   { href:'/decisions', label:'Decisions', icon:Scale },
   { href:'/memory', label:'Memory', icon:GitBranch },
   { href:'/activity', label:'Activity', icon:Activity },
-  { href:'/platform', label:'Platform & Migration', icon:Database },
 ];
 
 import { ProfileSwitcher } from '@/components/profile-switcher';
