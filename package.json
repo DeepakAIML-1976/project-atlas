@@ -7,6 +7,10 @@
     "preinstall": "node -e \"if (!process.env.npm_config_user_agent || !process.env.npm_config_user_agent.includes('pnpm')) { console.error('Use pnpm instead'); process.exit(1); }\"",
     "build": "pnpm run typecheck && pnpm --filter @workspace/api-server --filter @workspace/atlas-web run build",
     "start": "node --enable-source-maps artifacts/api-server/dist/index.mjs",
+    "start:web": "node --enable-source-maps artifacts/api-server/dist/index.mjs",
+    "start:desktop": "pnpm --filter @workspace/atlas-desktop run start",
+    "build:desktop": "pnpm run build && pnpm --filter @workspace/atlas-desktop run build:win",
+    "migrate:db": "node scripts/migrate_database.mjs",
     "dev:server": "pnpm --filter @workspace/api-server run dev",
     "dev:web": "pnpm --filter @workspace/atlas-web run dev",
     "typecheck:libs": "tsc --build",
@@ -20,5 +24,11 @@
     "playwright": "^1.64.0",
     "prettier": "^3.9.6",
     "typescript": "~5.9.3"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "electron",
+      "esbuild"
+    ]
   }
 }

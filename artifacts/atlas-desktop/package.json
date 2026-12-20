@@ -1,0 +1,75 @@
+{
+  "name": "@workspace/atlas-desktop",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Project Atlas — Self-Contained Windows Local Workstation Desktop App (Zero Python, Embedded Private PostgreSQL, Firewall-Safe Loopback, System Tray)",
+  "main": "main.mjs",
+  "type": "module",
+  "scripts": {
+    "start": "electron .",
+    "build:win": "electron-builder --win nsis portable",
+    "build:win:dir": "electron-builder --win --dir"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.projectatlas.workstation",
+    "productName": "Project Atlas Workstation",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "main.mjs",
+      "preload.cjs",
+      "assets/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../api-server/dist",
+        "to": "api-server/dist"
+      },
+      {
+        "from": "../api-server/node_modules/@electric-sql/pglite",
+        "to": "api-server/node_modules/@electric-sql/pglite"
+      },
+      {
+        "from": "../atlas-web/dist/public",
+        "to": "atlas-web/dist/public"
+      },
+      {
+        "from": "../../scripts",
+        "to": "scripts",
+        "filter": [
+          "teams_user_account_joiner.mjs",
+          "tts_voice_engine.mjs",
+          "migrate_database.mjs"
+        ]
+      }
+    ],
+    "win": {
+      "target": [
+        {
+          "target": "nsis",
+          "arch": ["x64"]
+        },
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        }
+      ],
+      "requestedExecutionLevel": "asInvoker"
+    },
+    "nsis": {
+      "oneClick": false,
+      "perMachine": false,
+      "allowToChangeInstallationDirectory": true,
+      "allowElevation": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}

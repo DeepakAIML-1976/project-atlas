@@ -1,0 +1,37 @@
+{
+  "name": "Project Atlas — Executive Digital Twin Suite",
+  "short_name": "Project Atlas",
+  "description": "AI Engineering Representative for Outlook, Teams, Live Meetings, and Tacit Knowledge Heuristics.",
+  "start_url": "/overview",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#f5f1e9",
+  "theme_color": "#292538",
+  "categories": ["business", "productivity"],
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "shortcuts": [
+    {
+      "name": "Executive Inbox",
+      "short_name": "Inbox",
+      "url": "/authorization-inbox"
+    },
+    {
+      "name": "Live Meeting Bot",
+      "short_name": "Live Bot",
+      "url": "/live-meetings"
+    },
+    {
+      "name": "Knowledge & Heuristics",
+      "short_name": "Heuristics",
+      "url": "/knowledge-units"
+    }
+  ]
+}

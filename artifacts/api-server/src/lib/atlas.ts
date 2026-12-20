@@ -1,7 +1,7 @@
 import { getAuth } from "@clerk/express";
 import type { Request, Response } from "express";
 import { and, eq } from "drizzle-orm";
-import { db, atlasMembershipsTable, atlasTwinsTable, atlasWorkspacesTable, atlasUsersTable } from "@workspace/db";
+import { db, atlasMembershipsTable, atlasTwinsTable, atlasWorkspacesTable, atlasUsersTable, atlasUserSessionsTable } from "@workspace/db";
 import { logger } from "./logger";
 import { parseSessionToken } from "../routes/auth";
 
@@ -100,15 +100,33 @@ export async function authenticatedUser(
       return null;
     }
 
-    // If another device/browser logged in, user.activeSessionToken was replaced with a new token!
-    // Or if logged out, activeSessionToken was cleared to null.
-    if (!user.activeSessionToken || user.activeSessionToken !== token) {
+    // Validate session token against multi-device atlas_user_sessions OR legacy activeSessionToken
+    let sessionValid = Boolean(user.activeSessionToken && user.activeSessionToken === token);
+    if (!sessionValid) {
+      try {
+        const [sess] = await db
+          .select({ id: atlasUserSessionsTable.id })
+          .from(atlasUserSessionsTable)
+          .where(and(eq(atlasUserSessionsTable.email, normalizedEmail), eq(atlasUserSessionsTable.sessionToken, token)))
+          .limit(1);
+        if (sess) {
+          sessionValid = true;
+          void db
+            .update(atlasUserSessionsTable)
+            .set({ lastSeenAt: new Date() })
+            .where(eq(atlasUserSessionsTable.id, sess.id))
+            .catch(() => {});
+        }
+      } catch {
+        // Fallback if table not yet bootstrapped
+      }
+    }
+
+    if (!sessionValid) {
       const isSuperseded = Boolean(user.activeSessionToken && user.activeSessionToken !== token);
-      logger.warn({ email: normalizedEmail, providedToken: token.substring(0, 18) }, isSuperseded ? "Session superseded by login on another device" : "Session token is no longer active");
+      logger.warn({ email: normalizedEmail, providedToken: token.substring(0, 18) }, "Session token is no longer active");
       res.status(401).json({
-        error: isSuperseded
-          ? "This account has been logged in on another device or system. Your session has ended."
-          : "Session has expired or was terminated. Please log in again.",
+        error: "Session has expired or was logged out. Please log in again.",
         code: isSuperseded ? "SESSION_SUPERSEDED" : "AUTH_REQUIRED",
       });
       return null;

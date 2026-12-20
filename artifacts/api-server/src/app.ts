@@ -181,6 +181,7 @@ app.use((err: any, req: express.Request, res: express.Response, next: express.Ne
 
 // Serve built web frontend static files if available
 const candidateStaticDirs = [
+  ...(process.env.ATLAS_WEB_DIST_DIR ? [process.env.ATLAS_WEB_DIST_DIR] : []),
   path.resolve(process.cwd(), "artifacts/atlas-web/dist/public"),
   path.resolve(process.cwd(), "../atlas-web/dist/public"),
   path.resolve(process.cwd(), "dist/public"),

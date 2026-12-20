@@ -766,7 +766,7 @@ export function KnowledgeUnits() {
         />
       ) : (
         <>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(390px, 1fr))', gap: 18 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 360px), 1fr))', gap: 18 }}>
             {paginatedUnits.map((unit) => {
               const archived = unit.isActive === false || unit.validationStatus === 'archived';
               const pending = unit.validationStatus === 'pending_review';

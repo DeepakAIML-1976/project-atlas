@@ -66,3 +66,10 @@ artifacts/api-server/scratch/
 *.ics
 fetch_draft.mjs
 artifacts/api-server/fetch_draft.mjs
+
+# Desktop & Mobile build artifacts and local embedded DBs
+artifacts/atlas-desktop/release/
+artifacts/atlas-web/android/
+artifacts/atlas-web/ios/
+pgdata/
+

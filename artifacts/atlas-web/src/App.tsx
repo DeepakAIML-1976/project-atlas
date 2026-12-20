@@ -16,6 +16,7 @@ import { LiveMeetings } from '@/pages/live-meetings';
 import { EmailInbox } from '@/pages/email-inbox';
 import { ChatInbox } from '@/pages/chat-inbox';
 import { DelegationRules } from '@/pages/delegation-rules';
+import { PlatformSettings } from '@/pages/platform-settings';
 import { LoginPage } from '@/pages/login';
 import { getSessionToken, removeSessionToken } from '@/lib/api-fetch';
 import { SessionMonitor } from '@/components/SessionMonitor';
@@ -124,6 +125,7 @@ function Routes(){return <Routed><Switch>
   <Route path="/live-meetings">{<Protected><LiveMeetings/></Protected>}</Route>
   <Route path="/knowledge-units">{<Protected><KnowledgeUnits/></Protected>}</Route>
   <Route path="/delegation-rules">{<Protected><DelegationRules/></Protected>}</Route>
+  <Route path="/platform">{<Protected><PlatformSettings/></Protected>}</Route>
   <Route path="/twin">{<Protected><Twin/></Protected>}</Route>
   <Route path="/sources">{<Protected><Sources/></Protected>}</Route>
   <Route path="/meetings">{<Protected><Meetings/></Protected>}</Route>

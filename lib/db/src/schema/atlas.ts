@@ -554,6 +554,45 @@ export const atlasUsersTable = pgTable(
   (table) => [index("atlas_users_email_idx").on(table.email)],
 );
 
+export const atlasUserSessionsTable = pgTable(
+  "atlas_user_sessions",
+  {
+    id: id(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => atlasUsersTable.id, { onDelete: "cascade" }),
+    email: text("email").notNull(),
+    sessionToken: text("session_token").notNull().unique(),
+    platform: text("platform").notNull().default("web"), // 'web' | 'desktop' | 'mobile'
+    deviceLabel: text("device_label"),
+    userAgent: text("user_agent"),
+    lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    index("atlas_user_sessions_email_idx").on(table.email),
+    index("atlas_user_sessions_token_idx").on(table.sessionToken),
+  ],
+);
+
+export const atlasDeviceTokensTable = pgTable(
+  "atlas_device_tokens",
+  {
+    id: id(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => atlasWorkspacesTable.id, { onDelete: "cascade" }),
+    userId: text("user_id").notNull(),
+    platform: text("platform").notNull().default("android"), // 'android' | 'ios' | 'web_push'
+    pushToken: text("push_token").notNull().unique(),
+    deviceName: text("device_name"),
+    active: boolean("active").notNull().default(true),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: createdAt(),
+  },
+  (table) => [index("atlas_device_tokens_ws_idx").on(table.workspaceId)],
+);
+
 export const insertAtlasUserSchema = createInsertSchema(atlasUsersTable).omit({ id: true, createdAt: true });
 export type AtlasUser = typeof atlasUsersTable.$inferSelect;
 export type InsertAtlasUser = z.infer<typeof insertAtlasUserSchema>;

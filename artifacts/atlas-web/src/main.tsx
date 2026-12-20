@@ -2,10 +2,11 @@ import { createRoot } from 'react-dom/client';
 
 import App from './App';
 import { ErrorBoundary } from '@/components/error-boundary';
+import { detectClientRuntime, getSessionToken, resolveApiUrl } from '@/lib/api-fetch';
 
 import './index.css';
 
-// Global API Interceptor ensuring multi-tenant isolation and session headers on EVERY fetch
+// Global API Interceptor ensuring multi-tenant isolation, session headers, and Mobile/Capacitor base URL on EVERY fetch
 const originalFetch = window.fetch;
 window.fetch = async function (input: RequestInfo | URL, init?: RequestInit) {
   try {
@@ -20,22 +21,32 @@ window.fetch = async function (input: RequestInfo | URL, init?: RequestInit) {
         } catch (_) {}
         headers.set('X-Owner-Email', activeEmail);
       }
-      try {
-        const token = localStorage.getItem('atlas_session_token');
-        if (token && !headers.has('Authorization') && !headers.has('authorization')) {
-          headers.set('Authorization', `Bearer ${token}`);
-        }
-      } catch (_) {}
-      return originalFetch(input, { ...init, headers });
+      if (!headers.has('X-Atlas-Client')) {
+        headers.set('X-Atlas-Client', detectClientRuntime());
+      }
+      const token = getSessionToken();
+      if (token && !headers.has('Authorization') && !headers.has('authorization')) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+      const nextInput = typeof input === 'string' && urlStr.startsWith('/api') ? resolveApiUrl(urlStr) : input;
+      return originalFetch(nextInput, { ...init, headers });
     }
   } catch (_) {}
   return originalFetch(input, init);
 };
 
+// Register PWA Service Worker for Mobile Home Screen installability & offline shell readiness (Web/Mobile only)
+if ('serviceWorker' in navigator && window.location.protocol.startsWith('http') && !(window as any).atlasDesktop) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register('/sw.js').catch(() => {
+      // Service worker optional
+    });
+  });
+}
+
 createRoot(document.getElementById('root')!, {
-  // Keeps caught errors off reportError(), which would raise the dev overlay.
   onCaughtError: (error, errorInfo) => {
-    console.error(error, errorInfo.componentStack);
+    console.error(error, errorInfo);
   },
 }).render(
   <ErrorBoundary>

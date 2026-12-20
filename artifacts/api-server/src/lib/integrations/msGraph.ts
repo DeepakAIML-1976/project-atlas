@@ -1,7 +1,8 @@
 import fs from "fs";
 import path from "path";
 import { eq } from "drizzle-orm";
-import { db, atlasEmailDraftsTable, atlasLiveMeetingsTable } from "@workspace/db";
+import { db, atlasEmailDraftsTable, atlasLinkedAccountsTable, atlasLiveMeetingsTable } from "@workspace/db";
+import { encryptCredential, decryptCredential } from "../authCrypto.js";
 import { processIncomingEmail } from "../atlasEmailIngest.js";
 import { logger } from "../logger.js";
 
@@ -805,4 +806,233 @@ export async function dispatchCalendarMeetingInvite(params: CalendarMeetingInvit
     endTime: endTime.toISOString(),
   };
 }
+
+// =========================================================================
+// ENTERPRISE AZURE AD / MICROSOFT GRAPH OAUTH 2.0 (DELEGATED + AUTO-REFRESH)
+// =========================================================================
+
+const DEFAULT_OAUTH_SCOPES = [
+  "openid",
+  "profile",
+  "email",
+  "offline_access",
+  "User.Read",
+  "Mail.Read",
+  "Mail.Send",
+  "Calendars.Read",
+  "Chat.Read",
+  "ChatMessage.Send",
+  "OnlineMeetings.Read",
+].join(" ");
+
+function safeDecryptToken(raw?: string | null): string | null {
+  if (!raw) return null;
+  // Encrypted credentials from authCrypto use iv:tag:cipher hex format (3 colon-separated hex segments)
+  if (/^[0-9a-f]{32}:[0-9a-f]{32}:[0-9a-f]+$/i.test(raw.trim())) {
+    try {
+      return decryptCredential(raw.trim());
+    } catch {
+      return null;
+    }
+  }
+  return raw;
+}
+
+export async function exchangeAzureOAuthCode(params: {
+  code: string;
+  redirectUri: string;
+  codeVerifier?: string;
+  tenantId?: string;
+  clientId?: string;
+  clientSecret?: string;
+}): Promise<{
+  accessToken: string;
+  refreshToken?: string;
+  expiresIn?: number;
+  userEmail?: string;
+  displayName?: string;
+}> {
+  const cfg = getMSGraphConfig();
+  const tenant = params.tenantId || cfg.tenantId || "common";
+  const clientId = params.clientId || cfg.clientId;
+  const clientSecret = params.clientSecret || cfg.clientSecret;
+
+  if (!clientId) {
+    throw new Error("AZURE_CLIENT_ID / MS_GRAPH_CLIENT_ID is not configured on this server.");
+  }
+
+  const form = new URLSearchParams({
+    client_id: clientId,
+    grant_type: "authorization_code",
+    code: params.code,
+    redirect_uri: params.redirectUri,
+    scope: DEFAULT_OAUTH_SCOPES,
+  });
+  if (params.codeVerifier) form.append("code_verifier", params.codeVerifier);
+  if (clientSecret) form.append("client_secret", clientSecret);
+
+  const tokenRes = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: form.toString(),
+  });
+
+  const tokenData = (await tokenRes.json()) as any;
+  if (!tokenRes.ok || !tokenData.access_token) {
+    throw new Error(tokenData.error_description || tokenData.error || `Azure token exchange failed (HTTP ${tokenRes.status})`);
+  }
+
+  let userEmail: string | undefined;
+  let displayName: string | undefined;
+  try {
+    const meRes = await fetch("https://graph.microsoft.com/v1.0/me", {
+      headers: { Authorization: `Bearer ${tokenData.access_token}` },
+    });
+    if (meRes.ok) {
+      const me = (await meRes.json()) as any;
+      userEmail = (me.mail || me.userPrincipalName || "").trim().toLowerCase() || undefined;
+      displayName = me.displayName || undefined;
+    }
+  } catch {}
+
+  return {
+    accessToken: tokenData.access_token,
+    refreshToken: tokenData.refresh_token || undefined,
+    expiresIn: Number(tokenData.expires_in) || 3600,
+    userEmail,
+    displayName,
+  };
+}
+
+export async function refreshAzureDelegatedToken(params: {
+  refreshToken: string;
+  tenantId?: string;
+  clientId?: string;
+  clientSecret?: string;
+}): Promise<{ accessToken: string; refreshToken?: string; expiresIn?: number } | null> {
+  const cfg = getMSGraphConfig();
+  const tenant = params.tenantId || cfg.tenantId || "common";
+  const clientId = params.clientId || cfg.clientId;
+  const clientSecret = params.clientSecret || cfg.clientSecret;
+  if (!clientId || !params.refreshToken) return null;
+
+  const form = new URLSearchParams({
+    client_id: clientId,
+    grant_type: "refresh_token",
+    refresh_token: params.refreshToken,
+    scope: DEFAULT_OAUTH_SCOPES,
+  });
+  if (clientSecret) form.append("client_secret", clientSecret);
+
+  try {
+    const res = await fetch(`https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/token`, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as any;
+    if (!data.access_token) return null;
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || params.refreshToken,
+      expiresIn: Number(data.expires_in) || 3600,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolves a valid Microsoft Graph access token for a workspace:
+ * 1. Checks linked workspace OAuth accounts in atlas_linked_accounts (auto-refreshing via refresh_token if needed)
+ * 2. Falls back to server environment MS_GRAPH_* credentials
+ */
+export async function getWorkspaceValidGraphToken(workspaceId: string): Promise<{
+  accessToken: string | null;
+  accountEmail?: string;
+  source: "workspace_oauth" | "env_config" | "none";
+}> {
+  try {
+    const accounts = await db
+      .select()
+      .from(atlasLinkedAccountsTable)
+      .where(eq(atlasLinkedAccountsTable.workspaceId, workspaceId));
+
+    for (const acc of accounts) {
+      const access = safeDecryptToken(acc.accessToken);
+      const refresh = safeDecryptToken(acc.refreshToken);
+      if (!access && !refresh) continue;
+
+      if (refresh) {
+        const refreshed = await refreshAzureDelegatedToken({
+          refreshToken: refresh,
+          tenantId: acc.tenantId || undefined,
+          clientId: acc.clientId || undefined,
+          clientSecret: safeDecryptToken(acc.clientSecret) || undefined,
+        });
+        if (refreshed?.accessToken) {
+          await db
+            .update(atlasLinkedAccountsTable)
+            .set({
+              accessToken: encryptCredential(refreshed.accessToken),
+              refreshToken: refreshed.refreshToken ? encryptCredential(refreshed.refreshToken) : acc.refreshToken,
+              lastSyncedAt: new Date(),
+            })
+            .where(eq(atlasLinkedAccountsTable.id, acc.id))
+            .catch(() => {});
+          return { accessToken: refreshed.accessToken, accountEmail: acc.accountEmail, source: "workspace_oauth" };
+        }
+      }
+
+      if (access) {
+        return { accessToken: access, accountEmail: acc.accountEmail, source: "workspace_oauth" };
+      }
+    }
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, "Workspace OAuth token lookup notice");
+  }
+
+  const envToken = await resolveMSGraphToken();
+  if (envToken) {
+    return { accessToken: envToken, source: "env_config" };
+  }
+
+  return { accessToken: null, source: "none" };
+}
+
+export async function sendOutlookEmailViaGraph(params: {
+  workspaceId: string;
+  toEmail: string;
+  subject: string;
+  bodyText: string;
+}): Promise<{ success: boolean; error?: string }> {
+  const { accessToken } = await getWorkspaceValidGraphToken(params.workspaceId);
+  if (!accessToken) {
+    return { success: false, error: "Microsoft 365 Graph OAuth token is not connected yet." };
+  }
+
+  const res = await fetch("https://graph.microsoft.com/v1.0/me/sendMail", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      message: {
+        subject: params.subject,
+        body: { contentType: "Text", content: params.bodyText },
+        toRecipients: [{ emailAddress: { address: params.toEmail } }],
+      },
+      saveToSentItems: true,
+    }),
+  });
+
+  if (res.status === 202 || res.ok) {
+    return { success: true };
+  }
+  const errTxt = await res.text().catch(() => "");
+  return { success: false, error: `Graph sendMail HTTP ${res.status}: ${errTxt.slice(0, 200)}` };
+}
+
 

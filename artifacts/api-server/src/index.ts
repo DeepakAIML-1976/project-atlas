@@ -9,9 +9,27 @@ if (Number.isNaN(port) || port <= 0) {
   throw new Error(`Invalid PORT value: "${rawPort}"`);
 }
 
-const server = app.listen(port, "0.0.0.0", async () => {
-  logger.info({ port, host: "0.0.0.0" }, "Server listening");
+// Local Workstation Desktop mode binds strictly to loopback (127.0.0.1) so Windows Defender Firewall
+// and corporate endpoint firewalls NEVER prompt or block the application.
+const bindHost =
+  process.env["HOST"] ||
+  (process.env["PLATFORM_MODE"] === "local_workstation" || process.env["ATLAS_DESKTOP_APP"] === "true"
+    ? "127.0.0.1"
+    : "0.0.0.0");
+
+const server = app.listen(port, bindHost, async () => {
+  logger.info({ port, host: bindHost, platformMode: process.env["PLATFORM_MODE"] || "auto" }, "Server listening");
   await ensurePCOSTablesExist();
+
+  try {
+    const { getPlatformMode } = await import("./lib/platformConfig.js");
+    if (getPlatformMode() === "local_workstation" && process.platform === "win32") {
+      const { startLocalWorkstationDaemon } = await import("./lib/localWorkstationDaemon.js");
+      startLocalWorkstationDaemon(port);
+    }
+  } catch (lwErr: any) {
+    logger.warn({ err: lwErr?.message }, "Local workstation daemon startup notice");
+  }
 
   try {
     const { startTeamsSyncDaemon } = await import("./lib/integrations/teamsSyncService.js");

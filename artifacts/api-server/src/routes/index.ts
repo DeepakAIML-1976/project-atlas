@@ -6,11 +6,13 @@ import atlasAnalysisRouter from "./atlas-analysis";
 import integrationsRouter from "./integrations";
 import preferencesRouter from "./preferences";
 import authRouter from "./auth";
+import platformRouter from "./platform";
 
 const router: IRouter = Router();
 
 router.use(healthRouter);
 router.use(authRouter);
+router.use(platformRouter);
 router.use(atlasRouter);
 router.use(atlasStorageRouter);
 router.use(atlasAnalysisRouter);

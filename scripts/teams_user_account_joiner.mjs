@@ -6,21 +6,32 @@ import os from "node:os";
 import crypto from "node:crypto";
 import { speakText } from "./tts_voice_engine.mjs";
 
-const ATLAS_API_BASE = (process.env.ATLAS_API_BASE_URL || "https://digital-twin-suite.onrender.com").replace(/\/$/, "");
+const ATLAS_API_BASE = (process.env.ATLAS_API_BASE_URL || process.env.ATLAS_API_BASE || "https://digital-twin-suite.onrender.com").replace(/\/$/, "");
+const LOCAL_API_ONLY = process.env.ATLAS_LOCAL_API_ONLY === "true";
 
-const requireDb = createRequire(new URL("../lib/db/package.json", import.meta.url));
-const requireRoot = createRequire(new URL("../package.json", import.meta.url));
-const { Pool } = requireDb("pg");
-
-const pool = new Pool({
-  host: "aws-0-ap-northeast-1.pooler.supabase.com",
-  port: 6543,
-  user: "postgres.fiqjwkaoowcfqbenqnxa",
-  password: "Ripeace1976#",
-  database: "postgres",
-  ssl: { rejectUnauthorized: false },
-  connectionTimeoutMillis: 15000,
-});
+let pool = null;
+if (!LOCAL_API_ONLY) {
+  try {
+    const requireDb = createRequire(new URL("../lib/db/package.json", import.meta.url));
+    const { Pool } = requireDb("pg");
+    pool = new Pool({
+      host: "aws-0-ap-northeast-1.pooler.supabase.com",
+      port: 6543,
+      user: "postgres.fiqjwkaoowcfqbenqnxa",
+      password: "Ripeace1976#",
+      database: "postgres",
+      ssl: { rejectUnauthorized: false },
+      connectionTimeoutMillis: 15000,
+    });
+  } catch {}
+}
+const requireRoot = (() => {
+  try {
+    return createRequire(new URL("../package.json", import.meta.url));
+  } catch {
+    return createRequire(import.meta.url);
+  }
+})();
 
 const PROFILE_DIR = path.join(
   process.env.LOCALAPPDATA || os.tmpdir(),
@@ -44,6 +55,20 @@ async function updateMeetingState(meetingId, fields) {
   if (!meetingId) return;
   const keys = Object.keys(fields);
   if (keys.length === 0) return;
+
+  if (LOCAL_API_ONLY || !pool) {
+    try {
+      await fetch(`${ATLAS_API_BASE}/api/atlas/integrations/companion/meeting-state`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ meetingId, fields }),
+      });
+    } catch (err) {
+      console.warn("[TeamsJoiner] Failed to update local API meeting state:", err?.message || err);
+    }
+    return;
+  }
+
   const setClauses = keys.map((k, idx) => `"${k}" = $${idx + 2}`);
   const values = [meetingId, ...keys.map((k) => fields[k])];
   let client = null;
@@ -95,6 +120,18 @@ async function evaluateUtteranceWithAtlas({
 }
 
 async function loadWorkspaceMeetingPolicy(workspaceId) {
+  if (LOCAL_API_ONLY || !pool) {
+    try {
+      const res = await fetch(
+        `${ATLAS_API_BASE}/api/atlas/integrations/companion/policy?workspaceId=${encodeURIComponent(workspaceId)}`,
+      );
+      if (res.ok) {
+        const data = await res.json();
+        return data?.policy || {};
+      }
+    } catch {}
+    return {};
+  }
   let client = null;
   try {
     client = await pool.connect();
@@ -113,7 +150,7 @@ async function loadWorkspaceMeetingPolicy(workspaceId) {
 }
 
 async function recordCaptionTrigger(workspaceId, meetingId, speaker, text) {
-  if (!workspaceId || !meetingId || !text) return;
+  if (!workspaceId || !meetingId || !text || LOCAL_API_ONLY || !pool) return;
   let client = null;
   try {
     client = await pool.connect();
@@ -1764,7 +1801,7 @@ async function main() {
       alarm_status: "failed",
       last_alarm_error: "Meeting has no Teams/Zoom join URL in Outlook calendar.",
     });
-    await pool.end();
+    if (pool) await pool.end();
     process.exit(1);
   }
 
@@ -1774,13 +1811,13 @@ async function main() {
     await joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure });
   }
 
-  await pool.end();
+  if (pool) await pool.end();
 }
 
 main().catch(async (err) => {
   console.error("[TeamsJoiner] Fatal error:", err);
   try {
-    await pool.end();
+    if (pool) await pool.end();
   } catch {}
   process.exit(1);
 });

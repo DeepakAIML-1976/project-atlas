@@ -1,8 +1,11 @@
-import { execSync } from "node:child_process";
+import { execFile, execSync } from "node:child_process";
+import { promisify } from "node:util";
 import { db } from "@workspace/db";
-import { atlasAppHealthTable } from "@workspace/db/schema";
-import { eq } from "drizzle-orm";
+import { atlasAppHealthTable, atlasLinkedAccountsTable } from "@workspace/db/schema";
+import { and, eq } from "drizzle-orm";
 import { logger } from "../logger.js";
+
+const execFileAsync = promisify(execFile);
 
 export interface AppHealthDetail {
   name: string;
@@ -58,6 +61,45 @@ export function checkLocalDesktopProcesses(): { outlookRunning: boolean; teamsRu
   return { outlookRunning, teamsRunning, zoomRunning };
 }
 
+export async function checkLocalDesktopProcessesAsync(): Promise<{ outlookRunning: boolean; teamsRunning: boolean; zoomRunning: boolean }> {
+  if (process.platform !== "win32") {
+    return { outlookRunning: false, teamsRunning: false, zoomRunning: false };
+  }
+  let outlookRunning = false;
+  let teamsRunning = false;
+  let zoomRunning = false;
+
+  try {
+    const { stdout } = await execFileAsync("tasklist", ["/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 8000,
+    });
+    const out = stdout.toLowerCase();
+    outlookRunning = out.includes("outlook.exe") || out.includes("olk.exe");
+    teamsRunning = out.includes("teams.exe") || out.includes("ms-teams.exe") || out.includes("msteams.exe");
+    zoomRunning = out.includes("zoom.exe");
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, "Tasklist failed, trying Get-Process fallback");
+  }
+
+  if (!outlookRunning || !teamsRunning || !zoomRunning) {
+    try {
+      const { stdout } = await execFileAsync(
+        "powershell.exe",
+        ["-NoProfile", "-Command", "Get-Process -Name OUTLOOK, olk, ms-teams, teams, Zoom -ErrorAction SilentlyContinue | Select-Object -ExpandProperty ProcessName"],
+        { encoding: "utf8", windowsHide: true, timeout: 8000 },
+      );
+      const psOut = stdout.toLowerCase();
+      if (psOut.includes("outlook") || psOut.includes("olk")) outlookRunning = true;
+      if (psOut.includes("teams")) teamsRunning = true;
+      if (psOut.includes("zoom")) zoomRunning = true;
+    } catch {}
+  }
+
+  return { outlookRunning, teamsRunning, zoomRunning };
+}
+
 export async function getClientAppHealth(workspaceId: string): Promise<ClientHealthReport> {
   const isWindows = process.platform === "win32";
   let outlookRunning = false;
@@ -66,32 +108,17 @@ export async function getClientAppHealth(workspaceId: string): Promise<ClientHea
   let lastChecked = new Date();
 
   if (isWindows) {
-    const local = checkLocalDesktopProcesses();
+    const local = await checkLocalDesktopProcessesAsync();
     outlookRunning = local.outlookRunning;
     teamsRunning = local.teamsRunning;
     zoomRunning = local.zoomRunning;
 
-    // Record heartbeat into Supabase
+    // Record heartbeat into active DB (local PGlite or Postgres) safely without race duplicates
     try {
       const healthId = `health_${workspaceId}`;
-      const [existing] = await db
-        .select()
-        .from(atlasAppHealthTable)
-        .where(eq(atlasAppHealthTable.workspaceId, workspaceId))
-        .limit(1);
-
-      if (existing) {
-        await db
-          .update(atlasAppHealthTable)
-          .set({
-            outlookRunning,
-            teamsRunning,
-            zoomRunning,
-            lastHeartbeat: new Date(),
-          })
-          .where(eq(atlasAppHealthTable.id, existing.id));
-      } else {
-        await db.insert(atlasAppHealthTable).values({
+      await db
+        .insert(atlasAppHealthTable)
+        .values({
           id: healthId,
           workspaceId,
           deviceName: process.env.COMPUTERNAME || "Windows Workstation",
@@ -100,14 +127,44 @@ export async function getClientAppHealth(workspaceId: string): Promise<ClientHea
           zoomRunning,
           accountEmail: "deepak.paranjape@kentplc.com",
           lastHeartbeat: new Date(),
+        })
+        .onConflictDoUpdate({
+          target: atlasAppHealthTable.id,
+          set: {
+            outlookRunning,
+            teamsRunning,
+            zoomRunning,
+            lastHeartbeat: new Date(),
+          },
         });
-      }
     } catch (err: any) {
       logger.warn({ err: err?.message }, "Could not record workstation app health in DB");
     }
   } else {
-    // Cloud / Render environment: read latest workstation heartbeat from Supabase
+    // Cloud / Render environment: check Enterprise Azure OAuth connection first, plus latest workstation heartbeat
     try {
+      const linkedAccounts = await db
+        .select()
+        .from(atlasLinkedAccountsTable)
+        .where(
+          and(
+            eq(atlasLinkedAccountsTable.workspaceId, workspaceId),
+            eq(atlasLinkedAccountsTable.syncEnabled, true),
+          ),
+        );
+      const hasAzureOutlook = linkedAccounts.some(
+        (i) =>
+          (i.accountType.includes("outlook") || i.accountType.includes("azure") || i.accountType.includes("graph")) &&
+          Boolean(i.accessToken),
+      );
+      const hasAzureTeams = linkedAccounts.some(
+        (i) =>
+          (i.accountType.includes("teams") || i.accountType.includes("azure") || i.accountType.includes("graph")) &&
+          Boolean(i.accessToken),
+      );
+      if (hasAzureOutlook) outlookRunning = true;
+      if (hasAzureTeams) teamsRunning = true;
+
       let [record] = await db
         .select()
         .from(atlasAppHealthTable)
@@ -127,16 +184,11 @@ export async function getClientAppHealth(workspaceId: string): Promise<ClientHea
         lastChecked = record.lastHeartbeat ? new Date(record.lastHeartbeat) : new Date();
         const ageMinutes = (Date.now() - lastChecked.getTime()) / (1000 * 60);
 
-        // If reported within 24 hours (active workstation day), use the status
+        // If reported within 24 hours (active workstation day), merge with cloud status
         if (ageMinutes < 1440) {
-          outlookRunning = record.outlookRunning;
-          teamsRunning = record.teamsRunning;
-          zoomRunning = record.zoomRunning;
-        } else {
-          // Stale heartbeat - workstation is offline/sleep
-          outlookRunning = false;
-          teamsRunning = false;
-          zoomRunning = false;
+          outlookRunning = outlookRunning || record.outlookRunning;
+          teamsRunning = teamsRunning || record.teamsRunning;
+          zoomRunning = zoomRunning || record.zoomRunning;
         }
       }
     } catch (err: any) {

@@ -2,7 +2,17 @@ import { Router, type IRouter } from "express";
 import { db, atlasLinkedAccountsTable, atlasUsersTable } from "@workspace/db";
 import { eq, and, sql } from "drizzle-orm";
 import { workspaceContext } from "../lib/atlas";
-import { fetchLiveOutlookEmails, fetchLiveTeamsMeetings, getMSGraphConfig, verifyMSGraphToken } from "../lib/integrations/msGraph";
+import {
+  exchangeAzureOAuthCode,
+  fetchLiveOutlookEmails,
+  fetchLiveTeamsMeetings,
+  getMSGraphConfig,
+  getWorkspaceValidGraphToken,
+  verifyMSGraphToken,
+} from "../lib/integrations/msGraph";
+import { encryptCredential } from "../lib/authCrypto";
+import { generatePkce, consumePkceState } from "../lib/pkce";
+import { AZURE_REQUIRED_GRAPH_SCOPES, getPlatformDescriptor } from "../lib/platformConfig";
 import { readOutlookInbox, readOutlookSent, syncOutlookDesktop } from "../lib/integrations/outlookDesktop";
 import { fetchLiveZoomMeetings, getZoomConfig, handleZoomWebhookEvent } from "../lib/integrations/zoom";
 import { syncAllLinkedAccounts } from "../lib/integrations/teamsCalendarSync";
@@ -104,19 +114,158 @@ router.post("/atlas/integrations/accounts/verify-token", async (req, res): Promi
   res.json(result);
 });
 
-// GET Azure OAuth Login Redirect URL
+// GET Azure / Microsoft 365 Enterprise OAuth Readiness Checklist
+router.get("/atlas/integrations/azure/readiness", async (req, res): Promise<void> => {
+  const ctx = await workspaceContext(req, res);
+  if (!ctx) return;
+
+  const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol;
+  const originUrl = `${proto}://${req.get("host")}`;
+  const descriptor = getPlatformDescriptor(originUrl);
+  const tokenInfo = await getWorkspaceValidGraphToken(ctx.workspaceId);
+
+  res.json({
+    ...descriptor.azureOAuth,
+    connected: Boolean(tokenInfo.accessToken),
+    connectedSource: tokenInfo.source,
+    connectedEmail: tokenInfo.accountEmail || null,
+    setupChecklist: [
+      { step: 1, title: "Register App in Microsoft Entra ID (Azure Portal)", done: descriptor.azureOAuth.clientIdConfigured },
+      { step: 2, title: `Add Web Redirect URI: ${descriptor.azureOAuth.redirectUri}`, done: descriptor.azureOAuth.clientIdConfigured },
+      { step: 3, title: `Grant Delegated Graph API Permissions (${AZURE_REQUIRED_GRAPH_SCOPES.slice(4).join(", ")})`, done: Boolean(tokenInfo.accessToken) },
+      { step: 4, title: "Set AZURE_CLIENT_ID, AZURE_CLIENT_SECRET & AZURE_TENANT_ID on Web server", done: descriptor.azureOAuth.clientIdConfigured && descriptor.azureOAuth.clientSecretConfigured },
+      { step: 5, title: "Sign in via 'Connect Microsoft 365' button to activate automatic cloud sync", done: Boolean(tokenInfo.accessToken) },
+    ],
+  });
+});
+
+// GET Azure OAuth Login Redirect URL (PKCE + Full Delegated Scopes for Mail, Calendar & Teams Chat)
 router.get("/atlas/integrations/azure/login", async (req, res): Promise<void> => {
   const ctx = await workspaceContext(req, res);
   if (!ctx) return;
 
-  const clientId = process.env.MS_GRAPH_CLIENT_ID || process.env.AZURE_CLIENT_ID || "";
-  const tenant = process.env.MS_GRAPH_TENANT_ID || process.env.AZURE_TENANT_ID || "common";
-  const redirectUri = encodeURIComponent(`${req.protocol}://${req.get("host")}/api/atlas/integrations/azure/callback`);
-  const scope = encodeURIComponent("https://graph.microsoft.com/Calendars.Read https://graph.microsoft.com/OnlineMeetings.Read https://graph.microsoft.com/Mail.Read offline_access user.read");
+  const graph = getMSGraphConfig();
+  const clientId = graph.clientId || "";
+  const tenant = graph.tenantId || "common";
+  const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol;
+  const redirectUri = `${proto}://${req.get("host")}/api/atlas/integrations/azure/callback`;
+  const scope = AZURE_REQUIRED_GRAPH_SCOPES.join(" ");
 
-  const authUrl = `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize?client_id=${clientId}&response_type=code&redirect_uri=${redirectUri}&response_mode=query&scope=${scope}`;
+  const { challenge, state } = generatePkce({
+    workspaceId: ctx.workspaceId,
+    redirectUri,
+    tenantId: tenant,
+    ownerEmail: ctx.ownerEmail,
+  });
 
-  res.json({ authUrl, clientIdConfigured: Boolean(clientId) });
+  const params = new URLSearchParams({
+    client_id: clientId,
+    response_type: "code",
+    redirect_uri: redirectUri,
+    response_mode: "query",
+    scope,
+    state,
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+    prompt: "select_account",
+  });
+
+  const authUrl = `https://login.microsoftonline.com/${encodeURIComponent(tenant)}/oauth2/v2.0/authorize?${params.toString()}`;
+
+  res.json({
+    authUrl,
+    clientIdConfigured: Boolean(clientId),
+    redirectUri,
+    tenantId: tenant,
+    requiredScopes: [...AZURE_REQUIRED_GRAPH_SCOPES],
+  });
+});
+
+// GET Azure OAuth 2.0 Callback — Exchanges code for access + refresh tokens, encrypts & stores in atlas_linked_accounts
+router.get("/atlas/integrations/azure/callback", async (req, res): Promise<void> => {
+  const code = typeof req.query.code === "string" ? req.query.code : "";
+  const state = typeof req.query.state === "string" ? req.query.state : "";
+  const oauthError = typeof req.query.error === "string" ? req.query.error : "";
+  const oauthErrorDesc = typeof req.query.error_description === "string" ? req.query.error_description : "";
+
+  if (oauthError) {
+    res.redirect(`/live-meetings?azure_error=${encodeURIComponent(oauthErrorDesc || oauthError)}`);
+    return;
+  }
+
+  if (!code || !state) {
+    res.status(400).send("Missing OAuth authorization code or state.");
+    return;
+  }
+
+  const pkceEntry = consumePkceState(state);
+  if (!pkceEntry) {
+    res.status(400).send("OAuth state expired or invalid. Please initiate 'Connect Microsoft 365' again.");
+    return;
+  }
+
+  const workspaceId = pkceEntry.metadata?.workspaceId || "1a39970a-abf0-48c3-8b89-08b669e80bbe";
+  const proto = (req.headers["x-forwarded-proto"] as string)?.split(",")[0]?.trim() || req.protocol;
+  const redirectUri = pkceEntry.metadata?.redirectUri || `${proto}://${req.get("host")}/api/atlas/integrations/azure/callback`;
+  const tenantId = pkceEntry.metadata?.tenantId;
+
+  try {
+    const exchanged = await exchangeAzureOAuthCode({
+      code,
+      redirectUri,
+      codeVerifier: pkceEntry.verifier,
+      tenantId,
+    });
+
+    const accountEmail = exchanged.userEmail || pkceEntry.metadata?.ownerEmail || "deepak.paranjape@kentplc.com";
+    const existing = await db
+      .select()
+      .from(atlasLinkedAccountsTable)
+      .where(
+        and(
+          eq(atlasLinkedAccountsTable.workspaceId, workspaceId),
+          eq(atlasLinkedAccountsTable.accountEmail, accountEmail),
+        ),
+      )
+      .limit(1);
+
+    const encAccess = encryptCredential(exchanged.accessToken);
+    const encRefresh = exchanged.refreshToken ? encryptCredential(exchanged.refreshToken) : null;
+
+    if (existing[0]) {
+      await db
+        .update(atlasLinkedAccountsTable)
+        .set({
+          accessToken: encAccess,
+          refreshToken: encRefresh || existing[0].refreshToken,
+          tenantId: tenantId || existing[0].tenantId,
+          displayName: exchanged.displayName || existing[0].displayName,
+          syncEnabled: true,
+          lastSyncedAt: new Date(),
+        })
+        .where(eq(atlasLinkedAccountsTable.id, existing[0].id));
+    } else {
+      await db.insert(atlasLinkedAccountsTable).values({
+        workspaceId,
+        accountType: "teams_company",
+        accountEmail,
+        displayName: exchanged.displayName || accountEmail,
+        accessToken: encAccess,
+        refreshToken: encRefresh,
+        tenantId: tenantId || null,
+        syncEnabled: true,
+        lastSyncedAt: new Date(),
+      });
+    }
+
+    // Trigger immediate cloud calendar sync now that Microsoft 365 OAuth is active
+    void fetchLiveTeamsMeetings(workspaceId, "user_deepak_sme", { accessToken: exchanged.accessToken }).catch(() => {});
+
+    res.redirect(`/live-meetings?azure=connected&email=${encodeURIComponent(accountEmail)}`);
+  } catch (err: any) {
+    logger.error({ err: err?.message }, "Azure OAuth callback failed");
+    res.redirect(`/live-meetings?azure_error=${encodeURIComponent(err?.message || "OAuth token exchange failed")}`);
+  }
 });
 
 // DELETE unlink an account
@@ -388,10 +537,13 @@ router.post("/atlas/integrations/teams/sync", async (req, res): Promise<void> =>
   const ctx = await workspaceContext(req, res);
   if (!ctx) return;
 
-  const result = await fetchLiveTeamsMeetings(ctx.workspaceId, ctx.userId);
-  if (result.success) {
-    res.json(result);
-    return;
+  const wsGraph = await getWorkspaceValidGraphToken(ctx.workspaceId);
+  if (wsGraph.accessToken) {
+    const result = await fetchLiveTeamsMeetings(ctx.workspaceId, ctx.userId, { accessToken: wsGraph.accessToken });
+    if (result.success) {
+      res.json({ ...result, syncedViaAzureOAuth: true });
+      return;
+    }
   }
 
   // Fallback to real workstation Outlook/Teams calendar sync when MS Graph API tokens are not configured
@@ -576,12 +728,12 @@ router.post("/atlas/integrations/outlook/calendar/sync", async (req, res): Promi
     return;
   }
 
-  // Cloud / Render environment: try MS Graph if configured, otherwise trigger live workstation companion sync
-  const msGraph = getMSGraphConfig();
-  if (msGraph.accessToken || (msGraph.clientId && msGraph.clientSecret)) {
-    const graphResult = await fetchLiveTeamsMeetings(ctx.workspaceId, ctx.userId);
+  // Cloud / Render environment: try connected Workspace Azure OAuth or env MS Graph first, otherwise trigger live workstation companion sync
+  const wsGraph = await getWorkspaceValidGraphToken(ctx.workspaceId);
+  if (wsGraph.accessToken) {
+    const graphResult = await fetchLiveTeamsMeetings(ctx.workspaceId, ctx.userId, { accessToken: wsGraph.accessToken });
     if (graphResult.success) {
-      res.json(graphResult);
+      res.json({ ...graphResult, syncedViaAzureOAuth: true });
       return;
     }
   }
@@ -861,6 +1013,51 @@ router.post("/atlas/integrations/companion/live-evaluate", async (req, res): Pro
   } catch (err: any) {
     logger.warn({ err: err?.message }, "Companion live-evaluate notice");
     res.status(500).json({ error: err?.message || "Evaluation failed" });
+  }
+});
+
+// Local Workstation Companion State & Policy Loopback Endpoints (used when ATLAS_LOCAL_API_ONLY=true on embedded PGlite)
+router.get("/atlas/integrations/companion/policy", async (req, res): Promise<void> => {
+  try {
+    const workspaceId = String(req.query.workspaceId || "1a39970a-abf0-48c3-8b89-08b669e80bbe");
+    const { atlasTwinPreferencesTable } = await import("@workspace/db");
+    const { normalizeMeetingPolicy } = await import("../lib/meetingGuidelines.js");
+    const [pref] = await db
+      .select({ meetingInteractionPolicy: atlasTwinPreferencesTable.meetingInteractionPolicy })
+      .from(atlasTwinPreferencesTable)
+      .where(eq(atlasTwinPreferencesTable.workspaceId, workspaceId))
+      .limit(1);
+    res.json({ policy: normalizeMeetingPolicy(pref?.meetingInteractionPolicy) });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Policy lookup failed" });
+  }
+});
+
+router.patch("/atlas/integrations/companion/meeting-state", async (req, res): Promise<void> => {
+  try {
+    const { meetingId, fields } = req.body || {};
+    if (!meetingId || !fields || typeof fields !== "object") {
+      res.status(400).json({ error: "meetingId and fields are required" });
+      return;
+    }
+    const { atlasLiveMeetingsTable } = await import("@workspace/db");
+    const safeUpdate: Record<string, any> = {};
+    if (fields.bot_status !== undefined) safeUpdate.botStatus = String(fields.bot_status);
+    if (fields.alarm_status !== undefined) safeUpdate.alarmStatus = String(fields.alarm_status);
+    if (fields.bot_display_name !== undefined) safeUpdate.botDisplayName = String(fields.bot_display_name);
+    if (fields.last_alarm_error !== undefined) safeUpdate.lastAlarmError = fields.last_alarm_error ? String(fields.last_alarm_error) : null;
+    if (fields.joined_at !== undefined) safeUpdate.joinedAt = fields.joined_at ? new Date(fields.joined_at) : null;
+    if (fields.left_at !== undefined) safeUpdate.leftAt = fields.left_at ? new Date(fields.left_at) : null;
+
+    if (Object.keys(safeUpdate).length > 0) {
+      await db
+        .update(atlasLiveMeetingsTable)
+        .set(safeUpdate)
+        .where(eq(atlasLiveMeetingsTable.id, String(meetingId)));
+    }
+    res.json({ ok: true });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "State update failed" });
   }
 });
 

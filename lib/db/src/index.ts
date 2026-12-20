@@ -1,10 +1,17 @@
-import { drizzle } from "drizzle-orm/node-postgres";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { drizzle as drizzlePg, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import { drizzle as drizzlePglite } from "drizzle-orm/pglite";
+import { PGlite } from "@electric-sql/pglite";
 import pg from "pg";
 import * as schema from "./schema/index.js";
 
 const { Pool } = pg;
 
-function parseConnectionStringToPgConfig(rawUrl: string): pg.PoolConfig {
+export type AtlasDbEngine = "postgresql" | "pglite";
+
+export function parseConnectionStringToPgConfig(rawUrl: string): pg.PoolConfig {
   const cleaned = rawUrl.trim().replace(/^["']|["']$/g, "");
 
   const isLocal =
@@ -21,7 +28,6 @@ function parseConnectionStringToPgConfig(rawUrl: string): pg.PoolConfig {
   let password = "";
   let database = "postgres";
 
-  // First try regex parsing to handle unencoded special characters in password like '#', '?', '@', etc.
   const match = cleaned.match(/^(?:postgres(?:ql)?:\/\/)([^:]+):(.*)@([^:\/\?]+)(?::(\d+))?(?:\/(.*))?$/);
   if (match) {
     const [, u, p, h, portStr, dbAndParams] = match;
@@ -60,7 +66,6 @@ function parseConnectionStringToPgConfig(rawUrl: string): pg.PoolConfig {
   }
 
   if (host) {
-    // Check if host is any Supabase host (*.supabase.co or pooler)
     const supabaseMatch = host.match(/^(?:db\.)?([a-z0-9]+)\.supabase\.co$/);
     if (supabaseMatch) {
       const projectRef = supabaseMatch[1];
@@ -109,19 +114,90 @@ function parseConnectionStringToPgConfig(rawUrl: string): pg.PoolConfig {
   };
 }
 
-const rawDbUrl = process.env.DATABASE_URL || "";
-if (!rawDbUrl.trim()) {
-  throw new Error(
-    "DATABASE_URL must be set in your .env file. Example: DATABASE_URL=postgresql://postgres:password@localhost:5432/digital_twin_suite",
+const rawDbUrl = (process.env.DATABASE_URL || "").trim();
+const platformMode = (process.env.PLATFORM_MODE || "").trim().toLowerCase();
+const requestedEngine = (process.env.ATLAS_DB_ENGINE || "").trim().toLowerCase();
+
+const shouldUsePglite =
+  requestedEngine === "pglite" ||
+  rawDbUrl.startsWith("pglite://") ||
+  (platformMode === "local_workstation" && !rawDbUrl);
+
+export const dbEngine: AtlasDbEngine = shouldUsePglite ? "pglite" : "postgresql";
+
+let _db: NodePgDatabase<typeof schema>;
+let _pool: any;
+let _pgliteClient: PGlite | null = null;
+let _dbLocationLabel = "";
+
+if (shouldUsePglite) {
+  const defaultLocalDir = path.join(
+    process.env.LOCALAPPDATA || path.join(os.homedir(), ".project-atlas"),
+    "ProjectAtlas",
+    "pgdata",
   );
+  const resolvedDir = rawDbUrl.startsWith("pglite://")
+    ? rawDbUrl.slice("pglite://".length)
+    : (process.env.ATLAS_LOCAL_DB_DIR || defaultLocalDir).trim();
+
+  if (resolvedDir !== "memory://") {
+    fs.mkdirSync(resolvedDir, { recursive: true });
+  }
+
+  const pglite = resolvedDir === "memory://" ? new PGlite() : new PGlite(resolvedDir);
+  _pgliteClient = pglite;
+  _dbLocationLabel = `Embedded Local PostgreSQL (${resolvedDir})`;
+
+  // Lightweight pg.Pool-compatible wrapper over PGlite for unified migration/SQL scripts
+  const pgliteQuery = async (text: string, params?: any[]) => {
+    const res = await pglite.query(text, params);
+    return {
+      rows: res.rows,
+      rowCount: res.affectedRows ?? res.rows.length,
+    };
+  };
+  _pool = {
+    options: { host: "local-embedded-pglite", port: 0, database: resolvedDir, ssl: false },
+    query: pgliteQuery,
+    connect: async () => ({
+      query: pgliteQuery,
+      release: () => {},
+    }),
+    end: async () => {
+      await pglite.close();
+    },
+    on: () => {},
+  };
+
+  // Both drizzle-orm/node-postgres and drizzle-orm/pglite share the exact PgDatabase interface at runtime
+  _db = drizzlePglite(pglite, { schema }) as unknown as NodePgDatabase<typeof schema>;
+} else {
+  if (!rawDbUrl) {
+    throw new Error(
+      "DATABASE_URL must be set in your .env file (or set ATLAS_DB_ENGINE=pglite for local embedded PostgreSQL).",
+    );
+  }
+  const pgConfig = parseConnectionStringToPgConfig(rawDbUrl);
+  _dbLocationLabel = pgConfig.host
+    ? `PostgreSQL (${pgConfig.host}:${pgConfig.port || 5432}/${pgConfig.database || "postgres"})`
+    : "PostgreSQL (connection string)";
+
+  const pgPool = new Pool(pgConfig);
+  pgPool.on("error", (err) => {
+    console.warn("PostgreSQL Pool background client warning:", err?.message || err);
+  });
+  _pool = pgPool;
+  _db = drizzlePg(pgPool, { schema });
 }
 
-const pgConfig = parseConnectionStringToPgConfig(rawDbUrl);
+export function createTargetPgPool(targetDatabaseUrl: string) {
+  const cfg = parseConnectionStringToPgConfig(targetDatabaseUrl);
+  return new Pool(cfg);
+}
 
-export const pool = new Pool(pgConfig);
-pool.on("error", (err) => {
-  console.warn("PostgreSQL Pool background client warning:", err?.message || err);
-});
-export const db = drizzle(pool, { schema });
+export const db = _db;
+export const pool = _pool;
+export const pgliteClient = _pgliteClient;
+export const dbLocationLabel = _dbLocationLabel;
 
 export * from "./schema";

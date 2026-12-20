@@ -1,6 +1,6 @@
 import { Router, type IRouter } from "express";
 import crypto from "node:crypto";
-import { db, atlasUsersTable, atlasWorkspacesTable, atlasMembershipsTable, atlasTwinsTable } from "@workspace/db";
+import { db, atlasUsersTable, atlasUserSessionsTable, atlasWorkspacesTable, atlasMembershipsTable, atlasTwinsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { hashPassword, verifyPassword, encryptCredential } from "../lib/authCrypto";
 import { getTwinDisplayName } from "../lib/atlas";
@@ -138,9 +138,19 @@ router.post("/atlas/auth/login", async (req, res): Promise<void> => {
     const token = generateSessionToken(normalizedEmail);
     const firstName = user.displayName.split(" ")[0];
 
-    // Invalidate any previous session across any other system/device and activate new token
+    // Record multi-device session (allows simultaneous Web, Mobile & Local Workstation sessions)
     const clientIp = (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() || req.ip || "";
     const userAgent = (req.headers["user-agent"] as string) || "";
+    const clientPlatformHeader = String(req.headers["x-atlas-client"] || req.body?.platform || "").toLowerCase();
+    const detectedPlatform =
+      clientPlatformHeader === "desktop" || clientPlatformHeader === "mobile"
+        ? clientPlatformHeader
+        : /mobile|android|iphone|ipad/i.test(userAgent)
+          ? "mobile"
+          : /electron/i.test(userAgent)
+            ? "desktop"
+            : "web";
+
     await db
       .update(atlasUsersTable)
       .set({
@@ -150,6 +160,19 @@ router.post("/atlas/auth/login", async (req, res): Promise<void> => {
         lastSessionUserAgent: userAgent,
       })
       .where(eq(atlasUsersTable.id, user.id));
+
+    try {
+      await db.insert(atlasUserSessionsTable).values({
+        userId: user.id,
+        email: normalizedEmail,
+        sessionToken: token,
+        platform: detectedPlatform,
+        deviceLabel: String(req.body?.deviceLabel || `${detectedPlatform.toUpperCase()} Client`).slice(0, 100),
+        userAgent: userAgent.slice(0, 300),
+      });
+    } catch {
+      // Non-fatal fallback to activeSessionToken
+    }
 
     // Set browser session cookie (no maxAge/expires = automatically destroyed on browser close)
     res.cookie("atlas_session", token, {
@@ -218,6 +241,17 @@ router.post("/atlas/auth/verify-switch", async (req, res): Promise<void> => {
     })
     .where(eq(atlasUsersTable.id, user.id));
 
+  try {
+    await db.insert(atlasUserSessionsTable).values({
+      userId: user.id,
+      email: normalizedEmail,
+      sessionToken: token,
+      platform: /electron/i.test(userAgent) ? "desktop" : /mobile|android|iphone/i.test(userAgent) ? "mobile" : "web",
+      deviceLabel: "Profile Switch Session",
+      userAgent: userAgent.slice(0, 300),
+    });
+  } catch {}
+
   res.cookie("atlas_session", token, {
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
@@ -254,12 +288,22 @@ router.post("/atlas/auth/logout", async (req, res): Promise<void> => {
 
   if (token) {
     const parsed = parseSessionToken(token);
+    try {
+      await db.delete(atlasUserSessionsTable).where(eq(atlasUserSessionsTable.sessionToken, token));
+    } catch (_) {}
     if (parsed?.email) {
       try {
-        await db
-          .update(atlasUsersTable)
-          .set({ activeSessionToken: null })
-          .where(eq(atlasUsersTable.email, parsed.email));
+        const [u] = await db
+          .select({ id: atlasUsersTable.id, activeSessionToken: atlasUsersTable.activeSessionToken })
+          .from(atlasUsersTable)
+          .where(eq(atlasUsersTable.email, parsed.email))
+          .limit(1);
+        if (u && u.activeSessionToken === token) {
+          await db
+            .update(atlasUsersTable)
+            .set({ activeSessionToken: null })
+            .where(eq(atlasUsersTable.id, u.id));
+        }
       } catch (_) {}
     }
   }

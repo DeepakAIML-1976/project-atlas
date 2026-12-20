@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useLocation } from 'wouter';
-import { Activity, ArrowUpRight, BookOpenText, Boxes, CalendarDays, ChevronRight, Compass, FileStack, Fingerprint, GitBranch, LayoutDashboard, LogOut, Mail, MessageSquare, Scale, ShieldCheck, Sliders, Video, X } from 'lucide-react';
+import { Activity, ArrowUpRight, BookOpenText, Boxes, CalendarDays, ChevronRight, Compass, Database, FileStack, Fingerprint, GitBranch, LayoutDashboard, LogOut, Mail, MessageSquare, Scale, ShieldCheck, Sliders, Video, X } from 'lucide-react';
 import { useClerk } from '@clerk/react';
 
 const links = [
@@ -18,6 +18,7 @@ const links = [
   { href:'/decisions', label:'Decisions', icon:Scale },
   { href:'/memory', label:'Memory', icon:GitBranch },
   { href:'/activity', label:'Activity', icon:Activity },
+  { href:'/platform', label:'Platform & Migration', icon:Database },
 ];
 
 import { ProfileSwitcher } from '@/components/profile-switcher';
