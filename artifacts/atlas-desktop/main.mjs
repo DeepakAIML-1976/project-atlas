@@ -84,7 +84,7 @@ async function waitForLocalApi(port, timeoutMs = 25000) {
 }
 
 async function startEmbeddedApiServer() {
-  const { apiEntry, scriptsDir, localDbDir } = resolvePaths();
+  const { apiEntry, scriptsDir, webDistDir, localDbDir } = resolvePaths();
   if (!fs.existsSync(apiEntry)) {
     throw new Error(`API server bundle not found at ${apiEntry}. Run 'pnpm run build' first.`);
   }
@@ -92,12 +92,13 @@ async function startEmbeddedApiServer() {
   fs.mkdirSync(localDbDir, { recursive: true });
   apiPort = await findFreeLoopbackPort(48715);
 
+  const dbEngine = process.env.ATLAS_DB_ENGINE || "pglite";
   const serverEnv = {
     ...process.env,
     ELECTRON_RUN_AS_NODE: "1",
     ATLAS_DESKTOP_APP: "true",
     PLATFORM_MODE: "local_workstation",
-    ATLAS_DB_ENGINE: process.env.ATLAS_DB_ENGINE || "pglite",
+    ATLAS_DB_ENGINE: dbEngine,
     ATLAS_LOCAL_DB_DIR: process.env.ATLAS_LOCAL_DB_DIR || localDbDir,
     ATLAS_SCRIPTS_DIR: scriptsDir,
     ATLAS_WEB_DIST_DIR: webDistDir,
@@ -105,6 +106,9 @@ async function startEmbeddedApiServer() {
     PORT: String(apiPort),
     NODE_ENV: "production",
   };
+  if (dbEngine === "pglite") {
+    delete serverEnv.DATABASE_URL;
+  }
 
   // Use Electron's bundled Node runtime (zero external Node.js or Python installation needed!)
   apiChild = spawn(process.execPath, [apiEntry], {
