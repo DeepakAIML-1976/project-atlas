@@ -118,18 +118,24 @@ async function startEmbeddedApiServer() {
     stdio: ["ignore", "pipe", "pipe"],
   });
 
+  const stderrTail = [];
   apiChild.stdout.on("data", (d) => {
     const line = d.toString("utf8").trim();
     if (line) console.log("[AtlasAPI]", line.slice(0, 260));
   });
   apiChild.stderr.on("data", (d) => {
     const line = d.toString("utf8").trim();
-    if (line) console.warn("[AtlasAPI:err]", line.slice(0, 260));
+    if (line) {
+      stderrTail.push(line.slice(0, 300));
+      if (stderrTail.length > 6) stderrTail.shift();
+      console.warn("[AtlasAPI:err]", line.slice(0, 260));
+    }
   });
 
-  const ready = await waitForLocalApi(apiPort, 30000);
+  const ready = await waitForLocalApi(apiPort, 45000);
   if (!ready) {
-    throw new Error(`Local Workstation API on 127.0.0.1:${apiPort} did not become ready in time.`);
+    const details = stderrTail.length > 0 ? `\n\nDetails:\n${stderrTail.join("\n")}` : "";
+    throw new Error(`Local Workstation API on 127.0.0.1:${apiPort} did not become ready in time.${details}`);
   }
 }
 

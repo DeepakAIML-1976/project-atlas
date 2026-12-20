@@ -1,21 +1,29 @@
 import { randomUUID } from "crypto";
-import { Storage } from "@google-cloud/storage";
+import { createRequire } from "node:module";
 
 const sidecar = "http://127.0.0.1:1106";
-const client = new Storage({
-  credentials: {
-    audience: "replit",
-    subject_token_type: "access_token",
-    token_url: `${sidecar}/token`,
-    type: "external_account",
-    credential_source: {
-      url: `${sidecar}/credential`,
-      format: { type: "json", subject_token_field_name: "access_token" },
+let _gcsClient: any = null;
+
+function getGcsClient() {
+  if (_gcsClient) return _gcsClient;
+  const req = createRequire(import.meta.url);
+  const { Storage } = req("@google-cloud/storage");
+  _gcsClient = new Storage({
+    credentials: {
+      audience: "replit",
+      subject_token_type: "access_token",
+      token_url: `${sidecar}/token`,
+      type: "external_account",
+      credential_source: {
+        url: `${sidecar}/credential`,
+        format: { type: "json", subject_token_field_name: "access_token" },
+      },
+      universe_domain: "googleapis.com",
     },
-    universe_domain: "googleapis.com",
-  },
-  projectId: "",
-});
+    projectId: "",
+  });
+  return _gcsClient;
+}
 
 function privateLocation() {
   const raw = process.env.PRIVATE_OBJECT_DIR;
@@ -48,5 +56,5 @@ export async function reserveUpload() {
 export function privateFile(path: string) {
   if (!/^\/objects\/uploads\/[0-9a-f-]{36}$/.test(path)) throw new Error("Invalid object path");
   const { bucket, prefix } = privateLocation();
-  return client.bucket(bucket).file(`${prefix ? `${prefix}/` : ""}${path.slice("/objects/".length)}`);
+  return getGcsClient().bucket(bucket).file(`${prefix ? `${prefix}/` : ""}${path.slice("/objects/".length)}`);
 }
