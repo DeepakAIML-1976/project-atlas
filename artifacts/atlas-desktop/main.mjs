@@ -279,14 +279,32 @@ app.on("second-instance", () => {
   }
 });
 
-app.on("before-quit", () => {
+let shutdownInProgress = false;
+
+app.on("before-quit", (event) => {
   isQuitting = true;
-  if (apiChild) {
+  if (!apiChild || shutdownInProgress) return;
+  event.preventDefault();
+  shutdownInProgress = true;
+
+  (async () => {
     try {
-      apiChild.kill();
+      if (apiPort > 0) {
+        await fetch(`http://127.0.0.1:${apiPort}/api/atlas/internal/shutdown`, {
+          method: "POST",
+          signal: AbortSignal.timeout(4000),
+        });
+        await new Promise((r) => setTimeout(r, 300));
+      }
     } catch {}
-    apiChild = null;
-  }
+    if (apiChild) {
+      try {
+        apiChild.kill();
+      } catch {}
+      apiChild = null;
+    }
+    app.exit(0);
+  })();
 });
 
 app.whenReady().then(async () => {

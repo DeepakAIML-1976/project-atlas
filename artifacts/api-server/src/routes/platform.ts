@@ -287,4 +287,22 @@ router.post("/atlas/llm/test", async (req, res): Promise<void> => {
   }
 });
 
+router.post("/atlas/internal/shutdown", async (req, res): Promise<void> => {
+  const remoteIp = req.ip || req.socket.remoteAddress || "";
+  const isLoopback =
+    remoteIp === "127.0.0.1" ||
+    remoteIp === "::1" ||
+    remoteIp === "::ffff:127.0.0.1";
+  if (process.env.PLATFORM_MODE !== "local_workstation" || !isLoopback) {
+    res.status(403).json({ error: "Shutdown endpoint is only allowed on local workstation loopback." });
+    return;
+  }
+  try {
+    const { closeLocalDatabase } = await import("@workspace/db");
+    await closeLocalDatabase();
+  } catch {}
+  res.json({ ok: true, message: "Local database checkpointed and closed cleanly." });
+  setTimeout(() => process.exit(0), 100);
+});
+
 export default router;

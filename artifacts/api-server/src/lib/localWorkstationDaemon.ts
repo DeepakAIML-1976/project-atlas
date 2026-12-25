@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { atlasLiveMeetingsTable, db } from "@workspace/db";
+import { atlasLiveMeetingsTable, checkpointLocalDatabase, db } from "@workspace/db";
 import { logger } from "./logger.js";
 import { getClientAppHealth } from "./integrations/appHealthService.js";
 import { syncOutlookCalendar } from "./integrations/outlookCalendar.js";
@@ -136,6 +136,7 @@ async function localOutlookSyncCycle() {
         targetEmail: DEFAULT_OWNER_EMAIL,
         generateDraft: false,
       });
+      await checkpointLocalDatabase();
     }
   } catch (err: any) {
     logger.warn({ err: err?.message }, "Local workstation Outlook sync notice");

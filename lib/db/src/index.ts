@@ -195,6 +195,23 @@ export function createTargetPgPool(targetDatabaseUrl: string) {
   return new Pool(cfg);
 }
 
+export async function checkpointLocalDatabase(): Promise<void> {
+  if (!_pgliteClient) return;
+  try {
+    await _pgliteClient.query("CHECKPOINT");
+  } catch {}
+}
+
+export async function closeLocalDatabase(): Promise<void> {
+  if (!_pgliteClient) return;
+  try {
+    await _pgliteClient.query("CHECKPOINT");
+  } catch {}
+  try {
+    await _pgliteClient.close();
+  } catch {}
+}
+
 export const db = _db;
 export const pool = _pool;
 export const pgliteClient = _pgliteClient;
