@@ -6,6 +6,7 @@ import {
   loadWorkspaceEmailDedupKeys,
   processIncomingEmail,
 } from "../atlasEmailIngest";
+import { extractAndRecordChangeControlFromEmail } from "../changeControlExtractor";
 import { logger } from "../logger";
 
 /**
@@ -25,6 +26,7 @@ export interface DesktopMail {
   receivedAt: string;
   unread: boolean;
   body: string;
+  attachments?: Array<{ filename: string; text: string }>;
 }
 
 const PS_SCRIPT = `
@@ -97,9 +99,44 @@ foreach ($m in $items) {
     if ($body.Length -gt 8000) { $body = $body.Substring(0, 8000) }
     $isUnread = $false
     try { $isUnread = [bool]$m.UnRead } catch { }
+    $attList = @()
+    try {
+      if ($folderId -eq 6 -and $m.Attachments -and $m.Attachments.Count -gt 0) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+        foreach ($att in $m.Attachments) {
+          try {
+            $fname = [string]$att.FileName
+            if ($fname -match '(mom|minutes|meeting|rfi|tq|moc|vo|change|deviation|concession)' -and $fname -match '\.(docx|txt|csv)$' -and $att.Size -lt 5242880) {
+              $tmpFile = Join-Path $env:TEMP ("atlas_att_" + [Guid]::NewGuid().ToString("N") + "_" + ($fname -replace '[^a-zA-Z0-9._-]', '_'))
+              $att.SaveAsFile($tmpFile)
+              $attText = ""
+              if ($fname -match '\.docx$') {
+                $zip = [System.IO.Compression.ZipFile]::OpenRead($tmpFile)
+                $entry = $zip.GetEntry("word/document.xml")
+                if ($entry) {
+                  $sr = New-Object System.IO.StreamReader($entry.Open())
+                  $xml = $sr.ReadToEnd()
+                  $sr.Close()
+                  $attText = (($xml -replace '</w:p>', ' ' -replace '<[^>]+>', ' ') -replace '\\s+', ' ').Trim()
+                }
+                $zip.Dispose()
+              } else {
+                $attText = ([System.IO.File]::ReadAllText($tmpFile) -replace '\s+', ' ').Trim()
+              }
+              Remove-Item -Force $tmpFile -ErrorAction SilentlyContinue
+              if ($attText.Length -gt 6000) { $attText = $attText.Substring(0, 6000) }
+              if ($attText.Length -gt 10) {
+                $attList += [pscustomobject]@{ filename = $fname; text = $attText }
+              }
+            }
+          } catch { }
+        }
+      }
+    } catch { }
     [void]$out.Add([pscustomobject]@{
       subject = $subject; senderName = $senderName; senderEmail = $email
       to = $toField; receivedAt = $when.ToString("o"); unread = $isUnread; body = $body
+      attachments = $attList
     })
   } catch { }
 }
@@ -326,6 +363,17 @@ export async function syncOutlookDesktop(
           result.skippedDuplicate++;
           continue;
         }
+        // Automatically extract Layer 10 Change Orders, VOs, MOCs, TQs, RFIs & MOM attachments
+        try {
+          await extractAndRecordChangeControlFromEmail(workspaceId, {
+            id: draft.id,
+            sender,
+            subject,
+            body,
+            receivedAt: mail.receivedAt,
+            attachments: mail.attachments || [],
+          });
+        } catch {}
         result.emails.push(draft);
         if (opts.generateDraft) {
           result.drafted++;

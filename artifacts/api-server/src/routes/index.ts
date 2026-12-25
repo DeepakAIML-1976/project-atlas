@@ -7,12 +7,14 @@ import integrationsRouter from "./integrations";
 import preferencesRouter from "./preferences";
 import authRouter from "./auth";
 import platformRouter from "./platform";
+import changeControlRouter from "./changeControl";
 
 const router: IRouter = Router();
 
 router.use(healthRouter);
 router.use(authRouter);
 router.use(platformRouter);
+router.use(changeControlRouter);
 router.use(atlasRouter);
 router.use(atlasStorageRouter);
 router.use(atlasAnalysisRouter);

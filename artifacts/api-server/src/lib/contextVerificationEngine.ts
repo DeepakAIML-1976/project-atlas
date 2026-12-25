@@ -14,6 +14,7 @@ import {
   atlasDecisionsTable,
   atlasDelegationRulesTable,
   atlasTwinPreferencesTable,
+  atlasChangeControlTable,
 } from "@workspace/db";
 import { getLLMConfig } from "./atlasLLM.js";
 import { logger } from "./logger.js";
@@ -151,6 +152,20 @@ export interface HierarchyEvidence {
     category: string;
     maxRiskLevel: string;
     requiresApproval: boolean;
+  }>;
+  tier9ChangeControl?: Array<{
+    id: string;
+    recordType: string;
+    refNumber: string;
+    title: string;
+    revision: string;
+    status: string;
+    projectCode?: string | null;
+    linkedTags: string[];
+    summary: string;
+    costScheduleImpact: string;
+    actionOwner?: string | null;
+    attachmentName?: string | null;
   }>;
   totalContentMatches?: number;
 }
@@ -531,6 +546,7 @@ export async function gather8TierHierarchyContext(
     meetingActions,
     decisions,
     delegationRules,
+    changeControlRecords,
   ] = await Promise.all([
     db
       .select({
@@ -692,6 +708,13 @@ export async function gather8TierHierarchyContext(
       })
       .from(atlasDelegationRulesTable)
       .where(eq(atlasDelegationRulesTable.workspaceId, workspaceId)),
+
+    db
+      .select()
+      .from(atlasChangeControlTable)
+      .where(eq(atlasChangeControlTable.workspaceId, workspaceId))
+      .orderBy(desc(atlasChangeControlTable.updatedAt))
+      .catch(() => [] as Array<typeof atlasChangeControlTable.$inferSelect>),
   ]);
 
   // =========================================================================
@@ -1042,6 +1065,50 @@ export async function gather8TierHierarchyContext(
       requiresApproval: r.requiresHumanApproval,
     }));
 
+  // =========================================================================
+  // LAYER 10: CHANGE ORDERS, VOs, MOCs, TQs, RFIs, DEVIATIONS & STRUCTURED MOMs
+  // =========================================================================
+  const tier9ChangeControl = (changeControlRecords || [])
+    .map((cc) => {
+      const fullCcText = [
+        cc.refNumber,
+        cc.recordType,
+        cc.projectCode,
+        (cc.linkedTags || []).join(" "),
+        cc.summary,
+        cc.impactScope,
+        cc.actionOwner,
+        cc.attachmentName,
+      ]
+        .filter(Boolean)
+        .join(" | ");
+      const rel = scoreRecordRelevance(`${cc.refNumber} ${cc.title}`, fullCcText, signals);
+      // Boost exact refNumber or linkedTag hits
+      const refHit =
+        cc.refNumber &&
+        `${options?.subject || ""} ${messageText}`.toLowerCase().includes(cc.refNumber.toLowerCase())
+          ? 25
+          : 0;
+      return { cc, score: rel.score + refHit, isRelevant: rel.isRelevant || refHit > 0 };
+    })
+    .filter((x) => x.isRelevant)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, 12)
+    .map(({ cc }) => ({
+      id: cc.id,
+      recordType: cc.recordType,
+      refNumber: cc.refNumber,
+      title: cc.title,
+      revision: cc.revision,
+      status: cc.status,
+      projectCode: cc.projectCode,
+      linkedTags: cc.linkedTags || [],
+      summary: extractContextualExcerpt(cc.summary || cc.impactScope || "", signals, 700),
+      costScheduleImpact: cc.costScheduleImpact,
+      actionOwner: cc.actionOwner,
+      attachmentName: cc.attachmentName,
+    }));
+
   const totalContentMatches =
     tier1Emails.length +
     tier2SentEmails.length +
@@ -1050,7 +1117,8 @@ export async function gather8TierHierarchyContext(
     matchedHeuristicsCount +
     tier5Sources.length +
     tier6Meetings.length +
-    tier7Decisions.length;
+    tier7Decisions.length +
+    tier9ChangeControl.length;
 
   return {
     tier1Emails,
@@ -1063,6 +1131,7 @@ export async function gather8TierHierarchyContext(
     tier6Meetings,
     tier7Decisions,
     tier8DelegationRules,
+    tier9ChangeControl,
     totalContentMatches,
   };
 }
@@ -1171,8 +1240,18 @@ export function format8TierHierarchyPrompt(evidence: HierarchyEvidence): string 
           .join("\n")
       : "  - (Standard engineering authority: all formal commitments require owner human approval)";
 
+  const t10ChangeControl =
+    evidence.tier9ChangeControl && evidence.tier9ChangeControl.length > 0
+      ? evidence.tier9ChangeControl
+          .map(
+            (cc) =>
+              `  - [${cc.recordType.toUpperCase()} | ${cc.refNumber} (${cc.revision}) | Status: ${cc.status.toUpperCase()} | Cost/Schedule Impact: ${cc.costScheduleImpact.toUpperCase()}] "${cc.title}"${cc.linkedTags.length ? ` | Tags: ${cc.linkedTags.join(", ")}` : ""}${cc.actionOwner ? ` | Owner: ${cc.actionOwner}` : ""}${cc.attachmentName ? ` | Attachment: ${cc.attachmentName}` : ""}\n      Summary: ${cc.summary}`,
+          )
+          .join("\n")
+      : "  - (No matching Change Orders, Variation Orders, MOCs, TQs, RFIs, Deviations, or parsed MOMs found)";
+
   return `======================================================================
-MANDATORY 9-LAYER CONTEXTUAL INFORMATION HIERARCHY (Complete Cross-Timeline Scan — Irrespective of Date & Time):
+MANDATORY 10-LAYER CONTEXTUAL INFORMATION HIERARCHY (Complete Cross-Timeline Scan — Irrespective of Date & Time):
 ======================================================================
 LAYER 1) OUTLOOK RECEIVED EMAILS & COLLEAGUE THREAD REPLIES:
 ${t1}
@@ -1200,6 +1279,9 @@ ${t8Decisions}
 
 LAYER 9) DELEGATION RULES & GOVERNANCE BOUNDARIES:
 ${t9Delegation}
+
+LAYER 10) CHANGE CONTROL REGISTER (Change Orders, Variation Orders/VOs, MOCs, TQs, RFIs, Deviations & Auto-Parsed MOMs):
+${t10ChangeControl}
 ======================================================================`;
 }
 

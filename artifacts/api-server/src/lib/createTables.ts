@@ -410,6 +410,32 @@ export const FULL_ATLAS_DDL_STATEMENTS: string[] = [
     "created_at" timestamp with time zone NOT NULL DEFAULT now()
   )`,
   `CREATE INDEX IF NOT EXISTS "atlas_device_tokens_ws_idx" ON "atlas_device_tokens" ("workspace_id")`,
+
+  `CREATE TABLE IF NOT EXISTS "atlas_change_control" (
+    "id" text PRIMARY KEY,
+    "workspace_id" text NOT NULL REFERENCES "atlas_workspaces"("id") ON DELETE CASCADE,
+    "record_type" text NOT NULL DEFAULT 'change_order',
+    "ref_number" text NOT NULL,
+    "title" text NOT NULL,
+    "revision" text NOT NULL DEFAULT 'Rev 0',
+    "status" text NOT NULL DEFAULT 'open',
+    "discipline" text NOT NULL DEFAULT 'Piping Engineering',
+    "project_code" text,
+    "linked_tags" jsonb NOT NULL DEFAULT '[]'::jsonb,
+    "summary" text NOT NULL,
+    "impact_scope" text,
+    "cost_schedule_impact" text NOT NULL DEFAULT 'none',
+    "action_owner" text,
+    "due_date" timestamp with time zone,
+    "source_email_id" text,
+    "attachment_name" text,
+    "auto_extracted" boolean NOT NULL DEFAULT false,
+    "updated_at" timestamp with time zone NOT NULL DEFAULT now(),
+    "created_at" timestamp with time zone NOT NULL DEFAULT now()
+  )`,
+  `CREATE INDEX IF NOT EXISTS "atlas_change_control_workspace_idx" ON "atlas_change_control" ("workspace_id")`,
+  `CREATE INDEX IF NOT EXISTS "atlas_change_control_type_idx" ON "atlas_change_control" ("record_type")`,
+  `CREATE INDEX IF NOT EXISTS "atlas_change_control_ref_idx" ON "atlas_change_control" ("ref_number")`,
 ];
 
 export const INCREMENTAL_COLUMN_MIGRATIONS: string[] = [

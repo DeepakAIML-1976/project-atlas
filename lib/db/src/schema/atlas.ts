@@ -593,6 +593,39 @@ export const atlasDeviceTokensTable = pgTable(
   (table) => [index("atlas_device_tokens_ws_idx").on(table.workspaceId)],
 );
 
+export const atlasChangeControlTable = pgTable(
+  "atlas_change_control",
+  {
+    id: id(),
+    workspaceId: text("workspace_id")
+      .notNull()
+      .references(() => atlasWorkspacesTable.id, { onDelete: "cascade" }),
+    recordType: text("record_type").notNull().default("change_order"), // 'change_order' | 'variation_order' | 'moc' | 'tq' | 'rfi' | 'deviation' | 'mom'
+    refNumber: text("ref_number").notNull(),
+    title: text("title").notNull(),
+    revision: text("revision").notNull().default("Rev 0"),
+    status: text("status").notNull().default("open"), // 'open' | 'under_review' | 'approved' | 'rejected' | 'closed'
+    discipline: text("discipline").notNull().default("Piping Engineering"),
+    projectCode: text("project_code"),
+    linkedTags: jsonb("linked_tags").$type<string[]>().notNull().default([]),
+    summary: text("summary").notNull(),
+    impactScope: text("impact_scope"),
+    costScheduleImpact: text("cost_schedule_impact").notNull().default("none"), // 'none' | 'low' | 'medium' | 'high' | 'commercial_vo_required'
+    actionOwner: text("action_owner"),
+    dueDate: timestamp("due_date", { withTimezone: true }),
+    sourceEmailId: text("source_email_id"),
+    attachmentName: text("attachment_name"),
+    autoExtracted: boolean("auto_extracted").notNull().default(false),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+    createdAt: createdAt(),
+  },
+  (table) => [
+    index("atlas_change_control_workspace_idx").on(table.workspaceId),
+    index("atlas_change_control_type_idx").on(table.recordType),
+    index("atlas_change_control_ref_idx").on(table.refNumber),
+  ],
+);
+
 export const insertAtlasUserSchema = createInsertSchema(atlasUsersTable).omit({ id: true, createdAt: true });
 export type AtlasUser = typeof atlasUsersTable.$inferSelect;
 export type InsertAtlasUser = z.infer<typeof insertAtlasUserSchema>;
@@ -643,4 +676,7 @@ export type AtlasChatDraft = typeof atlasChatDraftsTable.$inferSelect;
 export const insertAtlasSentEmailSchema = createInsertSchema(atlasSentEmailsTable).omit({ id: true, createdAt: true });
 export type AtlasSentEmail = typeof atlasSentEmailsTable.$inferSelect;
 export type InsertAtlasSentEmail = z.infer<typeof insertAtlasSentEmailSchema>;
+export const insertAtlasChangeControlSchema = createInsertSchema(atlasChangeControlTable).omit({ id: true, createdAt: true, updatedAt: true });
+export type AtlasChangeControl = typeof atlasChangeControlTable.$inferSelect;
+export type InsertAtlasChangeControl = z.infer<typeof insertAtlasChangeControlSchema>;
 export type InsertAtlasWorkspace = z.infer<typeof insertAtlasWorkspaceSchema>;

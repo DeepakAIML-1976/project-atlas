@@ -1,7 +1,7 @@
 import type { ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useLocation } from 'wouter';
-import { Activity, ArrowUpRight, BookOpenText, Boxes, CalendarDays, ChevronRight, Compass, Database, FileStack, Fingerprint, GitBranch, LayoutDashboard, LogOut, Mail, MessageSquare, Scale, ShieldCheck, Sliders, Video, X } from 'lucide-react';
+import { Activity, ArrowUpRight, BookOpenText, Boxes, CalendarDays, ChevronRight, ClipboardList, Compass, Database, FileStack, Fingerprint, GitBranch, LayoutDashboard, LogOut, Mail, MessageSquare, Scale, ShieldCheck, Sliders, Video, X } from 'lucide-react';
 import { useClerk } from '@clerk/react';
 
 const links = [
@@ -11,6 +11,7 @@ const links = [
   { href:'/chat-inbox', label:'Teams & Zoom Chat', icon:MessageSquare },
   { href:'/live-meetings', label:'Live Bot', icon:Video },
   { href:'/knowledge-units', label:'Knowledge & Heuristics', icon:BookOpenText },
+  { href:'/change-control', label:'Change Control & MOMs', icon:ClipboardList },
   { href:'/delegation-rules', label:'Delegation Rules', icon:Sliders },
   { href:'/platform', label:'Platform & Migration', icon:Database },
   { href:'/twin', label:'My twin', icon:Fingerprint },

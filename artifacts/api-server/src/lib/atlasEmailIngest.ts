@@ -8,6 +8,7 @@ import {
 } from "@workspace/db";
 import { getLLMConfig } from "./atlasLLM.js";
 import { gather8TierHierarchyContext, format8TierHierarchyPrompt } from "./contextVerificationEngine.js";
+import { extractAndRecordChangeControlFromEmail } from "./changeControlExtractor.js";
 
 interface DraftGenerationResult {
   twinDraftResponse: string;
@@ -144,6 +145,9 @@ Check and synthesize all 9 layers in strict precedence order across the entire t
    - Adhere strictly to approved engineering decisions, recommendations, and trade-offs recorded for this topic/project.
 9) LAYER 9 — Delegation Rules & Governance Boundaries:
    - Respect discipline scope boundaries, risk levels, and human approval governance.
+10) LAYER 10 — Change Control Register (Change Orders, VOs, MOCs, TQs, RFIs, Deviations & Auto-Parsed MOMs):
+   - Cite exact Ref Numbers (e.g. RFI-000104, VO-014, MOC-007, MOM references), Revision, Status, and Cost/Schedule Impact.
+   - CRITICAL COMMERCIAL & SCOPE GUARDRAIL: If an incoming request impacts baseline scope, engineering manhours, fabrication/material, or matches an open/pending Variation Order or MOC, explicitly flag that formal Change Order / VO / MOC approval is required before execution!
 
 RULES FOR DRAFTING:
 1. Address the sender naturally (e.g. "Dear ${firstName}," or "Hi ${firstName},") while staying mindful of the full thread audience if colleagues have participated.
@@ -232,6 +236,16 @@ ${incomingBody}`,
       );
     }
 
+    if (hierarchy.tier9ChangeControl && hierarchy.tier9ChangeControl.length > 0) {
+      const ccBullets = hierarchy.tier9ChangeControl
+        .slice(0, 3)
+        .map(
+          (cc) =>
+            `• [${cc.recordType.toUpperCase()} ${cc.refNumber} — ${cc.status.toUpperCase()}${cc.costScheduleImpact === "commercial_vo_required" ? " | COMMERCIAL VO/CHANGE APPROVAL REQUIRED" : ""}]: ${cc.title}`,
+        );
+      bodySections.push(`Change Control, RFI & MOM References Checked:\n${ccBullets.join("\n")}`);
+    }
+
     if (hierarchy.tier7Decisions.length > 0) {
       bodySections.push(
         `Reference Engineering Decision: "${hierarchy.tier7Decisions[0].title}" — ${hierarchy.tier7Decisions[0].recommendation || ""}`.trim(),
@@ -249,7 +263,7 @@ ${incomingBody}`,
       : `⚠️ AI LLM API was temporarily unreachable (${llm.provider}/${llm.model}); synthesized directly from matched 9-layer workspace records.\n\n`;
 
     const rationaleLines: string[] = [
-      `${llmNotice}9-Layer Context Verification Breakdown:`,
+      `${llmNotice}10-Layer Context Verification Breakdown:`,
       `• Layer 1 (Received Inbox Threads): ${hierarchy.tier1Emails.length} matched email(s)${hierarchy.tier1Emails.length ? ` — e.g. "${hierarchy.tier1Emails[0].subject}" (${hierarchy.tier1Emails[0].sender})` : ""}`,
       `• Layer 2 (Sent Items & Commitments): ${hierarchy.tier2SentEmails.length} matched sent email(s)${hierarchy.tier2SentEmails.length ? ` — e.g. "${hierarchy.tier2SentEmails[0].subject}"` : ""}`,
       `• Layer 3 (Microsoft Teams Chats): ${hierarchy.tier2Teams.length} matched message(s)`,
@@ -259,6 +273,7 @@ ${incomingBody}`,
       `• Layer 7 (Meetings & Action Items): ${hierarchy.tier6Meetings.length} matched meeting(s)`,
       `• Layer 8 (Engineering Decisions Log): ${hierarchy.tier7Decisions.length} matched decision(s)`,
       `• Layer 9 (Delegation Rules & Governance): ${hierarchy.tier8DelegationRules.length} applicable boundary rule(s) — Executive Safety Ceiling active (human approval required).`,
+      `• Layer 10 (Change Orders, VOs, MOCs, TQs, RFIs & MOMs): ${(hierarchy.tier9ChangeControl || []).length} matched control record(s)${(hierarchy.tier9ChangeControl || []).length ? ` — ${(hierarchy.tier9ChangeControl || []).slice(0, 3).map((c) => `${c.refNumber} (${c.recordType.toUpperCase()}, ${c.status})`).join("; ")}` : ""}`,
     ];
 
     reasoning = rationaleLines.join("\n");
@@ -455,6 +470,17 @@ export async function processIncomingEmail(
     recordType: "email_draft",
     recordId: draft.id,
   });
+
+  // Automatically extract Layer 10 Change Orders, VOs, MOCs, TQs, RFIs, Deviations & MOMs on every ingested email (Web & Desktop)
+  try {
+    await extractAndRecordChangeControlFromEmail(workspaceId, {
+      id: draft.id,
+      sender,
+      subject,
+      body: cleanedBody,
+      receivedAt: effectiveDate,
+    });
+  } catch {}
 
   return draft;
 }

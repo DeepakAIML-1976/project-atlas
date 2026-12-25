@@ -33,6 +33,7 @@ export const ATLAS_MIGRATION_TABLES = [
   "atlas_app_health",
   "atlas_chat_drafts",
   "atlas_device_tokens",
+  "atlas_change_control",
 ] as const;
 
 export interface DatabaseSnapshot {

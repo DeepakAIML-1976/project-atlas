@@ -734,7 +734,7 @@ export function EmailInbox() {
                       <div style={{ background: '#f8f6fb', border: '1px solid #ddd6e8', borderLeft: '4px solid #6366f1', padding: '12px 16px', borderRadius: 6, fontSize: 12.5, color: '#3f3a4d', marginBottom: 14 }}>
                         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
                           <strong style={{ color: '#4338ca', fontSize: 11.5, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
-                            9-Layer Intelligence &amp; Engineering Rationale (Separate from Email)
+                            10-Layer Intelligence &amp; Engineering Rationale (Separate from Email)
                           </strong>
                           {draft.reasoning.includes('Not Configured') && (
                             <Link href="/platform" className="btn btn-outline" style={{ fontSize: 11, padding: '3px 9px', minHeight: 26 }}>
