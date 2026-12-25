@@ -151,9 +151,12 @@ Check and synthesize all 9 layers in strict precedence order across the entire t
 
 RULES FOR DRAFTING:
 1. Address the sender naturally (e.g. "Dear ${firstName}," or "Hi ${firstName},") while staying mindful of the full thread audience if colleagues have participated.
-2. Write an ELABORATIVE, THOROUGH, EXECUTIVE-GRADE response—never a generic 2-line acknowledgment! Explicitly weave in ALL concrete facts discovered across the 9 layers (project/job numbers, line/valve/equipment tags, colleague replies with sender names & dates, prior sent commitments, Teams/Zoom discussions, matched ASME B31.3 / piping SME heuristics, project specifications, meeting notes/action items, formal engineering decisions, and delegation/governance limits).
-3. Structure longer technical replies cleanly with clear paragraphs or bullet points (e.g., Technical Assessment, Thread/Action Alignment, Recommended Next Steps / Clarifications Needed).
-4. Keep the tone professional, senior, calm, pragmatic, and courteous, signing off naturally:
+2. Be DIRECT, TO THE POINT, AND SPECIFIC TO THE EXACT EMAIL SUBJECT & REQUEST. Answer the exact technical or project question being asked (e.g., CII stress model review, nozzle load, RFI clarification, drawing hold, schedule/progress update) using the concrete facts found in the 10 layers (exact tags, line numbers, project numbers, colleague updates, prior commitments, RFI/VO status).
+3. CRITICAL — NO META-ANALYSIS INSIDE THE EMAIL BODY:
+   - NEVER write "I have cross-referenced X records", "based on Layer 1 / Layer 5", "Key Piping Engineering Points to Observe", or dump unrelated engineering heuristics into 'draftResponse'!
+   - ONLY reference a piping heuristic or code clause if it is DIRECTLY applicable to the exact question in this email (e.g., never mention cryogenic LNG specs on an emulsion pump stress review!).
+   - Put ALL 10-layer analysis, citations, matched record counts, and engineering rationale STRICTLY inside the separate 'reasoning' field — NEVER inside 'draftResponse'!
+4. Keep the tone senior, clear, pragmatic, and natural—just like a real Lead Piping Engineer replying in Outlook:
    Best regards,
    ${ownerName}
    Senior Piping Engineering Specialist
@@ -162,8 +165,8 @@ ${effectiveStyleExamples.length ? `${ownerName}'s actual writing style examples 
 
 Respond with valid JSON:
 {
-  "draftResponse": "Complete, elaborative, thoroughly grounded email reply ready for executive review (NO meta commentary inside draftResponse—put all rationale in the separate reasoning field)",
-  "reasoning": "Structured 9-Layer Intelligence Rationale (displayed separately from the email). Break down clearly: (a) Context Extracted Per Active Layer (citing exact emails/colleague replies with dates & senders, Sent Items, Teams/Zoom chats, matched SME Heuristics by topic, Sources, Meetings, Decisions, and Delegation Rules), (b) Engineering Justification for each key point in the draft, and (c) Any missing information or governance sign-offs required.",
+  "draftResponse": "Clean, direct, to-the-point, contextually accurate email reply ONLY — zero layer analysis, zero raw rule dumps, zero unrelated specs",
+  "reasoning": "Separate 10-Layer Intelligence Rationale (shown only to the user, NOT sent in the email). Clearly list what relevant facts were pulled from active layers, why the reply takes this exact position, and any commercial/VO/governance flags.",
   "confidence": 0.95
 }`,
           },
@@ -190,81 +193,34 @@ ${incomingBody}`,
     }
   }
 
-  // Rich 9-layer deterministic synthesis fallback when LLM API key is not configured or temporarily unreachable
+  // Clean, concise fallback when LLM API key is not configured yet (NEVER dump layer analysis or raw heuristics into the email body!)
   if (!twinDraftResponse) {
+    const cleanSubject = subject.replace(/^(re|fw|fwd)\s*:\s*/gi, "").trim();
     const subsequentThreadReplies = hierarchy.tier1Emails.filter(
       (e) => e.isSameThread && e.temporalRelation === "subsequent_reply",
     );
-    const priorThreadEmails = hierarchy.tier1Emails.filter((e) => !subsequentThreadReplies.includes(e));
 
-    const bodySections: string[] = [];
-    bodySections.push(`Dear ${firstName},`);
-    bodySections.push(`Thank you for your email regarding "${subject}".`);
-
+    const lines: string[] = [`Dear ${firstName},`];
     if (subsequentThreadReplies.length > 0) {
       const latest = subsequentThreadReplies[subsequentThreadReplies.length - 1];
-      const latestDate = latest.createdAt ? new Date(latest.createdAt).toLocaleDateString() : "recent";
-      bodySections.push(
-        `Further to the subsequent thread update from ${latest.sender} (${latestDate}), I have cross-checked the latest details against our project records and align with progressing accordingly.`,
+      lines.push(
+        `Thanks for your email on "${cleanSubject}". Further to ${extractFirstName(latest.sender)}'s latest update on this thread, I am reviewing the details and will confirm my technical comments shortly.`,
       );
-    } else if (priorThreadEmails.length > 0) {
-      bodySections.push(
-        `I have cross-referenced this with ${priorThreadEmails.length} related inbox correspondence record(s) (most recently "${priorThreadEmails[0].subject}" from ${priorThreadEmails[0].sender}).`,
-      );
-    }
-
-    if (hierarchy.tier2SentEmails.length > 0) {
-      const topSent = hierarchy.tier2SentEmails[0];
-      bodySections.push(
-        `In line with my prior outgoing correspondence ("${topSent.subject}"), please ensure all engineering deliverables remain consistent with our previously communicated position.`,
+    } else {
+      lines.push(
+        `Thanks for sharing "${cleanSubject}". I have received this for review and will get back to you with my specific technical comments shortly.`,
       );
     }
-
-    if (hierarchy.tier4Heuristics.length > 0) {
-      const topRules = hierarchy.tier4Heuristics
-        .slice(0, 3)
-        .map((h) => `• ${h.topic} (${h.domain || "Piping Engineering"}): ${h.heuristic || ""}`.trim())
-        .filter((line) => line.length > 5);
-      if (topRules.length > 0) {
-        bodySections.push(`Key Piping Engineering Points to Observe:\n${topRules.join("\n")}`);
-      }
-    }
-
-    if (hierarchy.tier2Teams.length > 0 || hierarchy.tier3Zoom.length > 0) {
-      bodySections.push(
-        `I have also noted the related discussion context from our ${hierarchy.tier2Teams.length > 0 ? "Microsoft Teams" : "live meeting"} threads and will confirm any remaining action items once reviewed.`,
-      );
-    }
-
-    if (hierarchy.tier9ChangeControl && hierarchy.tier9ChangeControl.length > 0) {
-      const ccBullets = hierarchy.tier9ChangeControl
-        .slice(0, 3)
-        .map(
-          (cc) =>
-            `• [${cc.recordType.toUpperCase()} ${cc.refNumber} — ${cc.status.toUpperCase()}${cc.costScheduleImpact === "commercial_vo_required" ? " | COMMERCIAL VO/CHANGE APPROVAL REQUIRED" : ""}]: ${cc.title}`,
-        );
-      bodySections.push(`Change Control, RFI & MOM References Checked:\n${ccBullets.join("\n")}`);
-    }
-
-    if (hierarchy.tier7Decisions.length > 0) {
-      bodySections.push(
-        `Reference Engineering Decision: "${hierarchy.tier7Decisions[0].title}" — ${hierarchy.tier7Decisions[0].recommendation || ""}`.trim(),
-      );
-    }
-
-    bodySections.push(
-      `Please let me know if any additional drawings, specifications, or clarifications are needed before finalizing.\n\nBest regards,\n${ownerName}\nSenior Piping Engineering Specialist`,
-    );
-
-    twinDraftResponse = bodySections.join("\n\n");
+    lines.push(`Best regards,\n${ownerName}\nSenior Piping Engineering Specialist`);
+    twinDraftResponse = lines.join("\n\n");
 
     const llmNotice = !llm.isConfigured
-      ? `⚠️ AI Generative Model Not Configured on This Workstation: Open "Platform & Migration → AI Intelligence Engine" to enter your DeepSeek / OpenAI / Gemini API key (or Local Ollama URL) for full LLM-authored elaborative drafting.\n\n`
-      : `⚠️ AI LLM API was temporarily unreachable (${llm.provider}/${llm.model}); synthesized directly from matched 9-layer workspace records.\n\n`;
+      ? `⚠️ AI Generative Model Not Configured on This Workstation — this short placeholder was generated offline without calling an LLM.\nGo to "Platform & Migration → AI Intelligence Engine", paste your DeepSeek / OpenAI / Gemini API key (or Local Ollama URL), click Save & Test, then click "Re-draft with AI" for a full context-aware reply.\n\n`
+      : `⚠️ AI LLM API was temporarily unreachable (${llm.provider}/${llm.model}); short safe placeholder generated.\n\n`;
 
     const rationaleLines: string[] = [
-      `${llmNotice}10-Layer Context Verification Breakdown:`,
-      `• Layer 1 (Received Inbox Threads): ${hierarchy.tier1Emails.length} matched email(s)${hierarchy.tier1Emails.length ? ` — e.g. "${hierarchy.tier1Emails[0].subject}" (${hierarchy.tier1Emails[0].sender})` : ""}`,
+      `${llmNotice}10-Layer Context Retrieved (ready to feed into LLM once API key is configured):`,
+      `• Layer 1 (Received Inbox Threads): ${hierarchy.tier1Emails.length} matched email(s)${hierarchy.tier1Emails.length ? ` — e.g. "${hierarchy.tier1Emails[0].subject}"` : ""}`,
       `• Layer 2 (Sent Items & Commitments): ${hierarchy.tier2SentEmails.length} matched sent email(s)${hierarchy.tier2SentEmails.length ? ` — e.g. "${hierarchy.tier2SentEmails[0].subject}"` : ""}`,
       `• Layer 3 (Microsoft Teams Chats): ${hierarchy.tier2Teams.length} matched message(s)`,
       `• Layer 4 (Zoom / Live Call Transcripts): ${hierarchy.tier3Zoom.length} matched record(s)`,
@@ -272,12 +228,12 @@ ${incomingBody}`,
       `• Layer 6 (Sources & Specifications): ${hierarchy.tier5Sources.length} matched document(s)`,
       `• Layer 7 (Meetings & Action Items): ${hierarchy.tier6Meetings.length} matched meeting(s)`,
       `• Layer 8 (Engineering Decisions Log): ${hierarchy.tier7Decisions.length} matched decision(s)`,
-      `• Layer 9 (Delegation Rules & Governance): ${hierarchy.tier8DelegationRules.length} applicable boundary rule(s) — Executive Safety Ceiling active (human approval required).`,
+      `• Layer 9 (Delegation Rules & Governance): ${hierarchy.tier8DelegationRules.length} applicable boundary rule(s) — Executive Safety Ceiling active.`,
       `• Layer 10 (Change Orders, VOs, MOCs, TQs, RFIs & MOMs): ${(hierarchy.tier9ChangeControl || []).length} matched control record(s)${(hierarchy.tier9ChangeControl || []).length ? ` — ${(hierarchy.tier9ChangeControl || []).slice(0, 3).map((c) => `${c.refNumber} (${c.recordType.toUpperCase()}, ${c.status})`).join("; ")}` : ""}`,
     ];
 
     reasoning = rationaleLines.join("\n");
-    confidence = totalContentMatches > 0 ? 0.84 : 0.72;
+    confidence = llm.isConfigured ? 0.7 : 0.45;
   }
 
   return { twinDraftResponse, reasoning, confidence, isLLMFallback };

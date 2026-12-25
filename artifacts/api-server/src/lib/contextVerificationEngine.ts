@@ -892,7 +892,12 @@ export async function gather8TierHierarchyContext(
     .trim();
 
   const activeValidatedHeuristics = allHeuristics.filter(
-    (ku) => ku.isActive !== false && ku.validationStatus === "validated",
+    (ku) =>
+      ku.isActive !== false &&
+      ku.validationStatus === "validated" &&
+      !/^correction on meeting trigger:/i.test(ku.topic || "") &&
+      !/^context building for email replies/i.test(ku.topic || "") &&
+      !/^subject:\s*cryogenic liquid nitrogen/i.test(ku.topic || ""),
   );
 
   const scoredHeuristics = activeValidatedHeuristics
