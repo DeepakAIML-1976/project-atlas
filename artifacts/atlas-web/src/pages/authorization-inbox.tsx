@@ -379,8 +379,11 @@ export function AuthorizationInbox() {
                   </div>
                   <p style={{ margin: 0, whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>{email.twinDraftResponse}</p>
                   {email.reasoning && (
-                    <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed #e5dfd5', fontSize: 12, color: '#797480' }}>
-                      <strong>Engineering Rationale:</strong> {email.reasoning}
+                    <div style={{ marginTop: 12, padding: '10px 14px', background: '#f8f6fb', border: '1px solid #ddd6e8', borderLeft: '4px solid #6366f1', borderRadius: 6, fontSize: 12, color: '#3f3a4d', whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>
+                      <strong style={{ display: 'block', marginBottom: 4, color: '#4338ca', fontSize: 11, textTransform: 'uppercase', letterSpacing: '0.04em' }}>
+                        9-Layer Intelligence &amp; Engineering Rationale (Separate from Email)
+                      </strong>
+                      {email.reasoning}
                     </div>
                   )}
                 </div>

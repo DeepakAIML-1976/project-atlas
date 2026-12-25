@@ -13,6 +13,7 @@ import {
   Laptop,
   ShieldCheck,
   Smartphone,
+  Sparkles,
   Upload,
 } from 'lucide-react';
 import { getActiveOwnerEmail } from '@workspace/api-client-react';
@@ -66,6 +67,73 @@ export function PlatformSettings() {
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [copiedUri, setCopiedUri] = useState(false);
+
+  // AI Intelligence Engine (9-Layer LLM) local configuration state
+  const [llmProvider, setLlmProvider] = useState<'deepseek' | 'openai' | 'gemini' | 'ollama' | 'custom'>('deepseek');
+  const [llmApiKey, setLlmApiKey] = useState('');
+  const [llmModel, setLlmModel] = useState('deepseek-chat');
+  const [llmBaseUrl, setLlmBaseUrl] = useState('https://api.deepseek.com');
+  const [llmInitialized, setLlmInitialized] = useState(false);
+
+  const llmQuery = useQuery<any>({
+    queryKey: ['/api/atlas/llm/config'],
+    queryFn: async () => {
+      const data = await apiFetch<any>('/api/atlas/llm/config');
+      if (!llmInitialized && data) {
+        if (data.provider && data.provider !== 'none') {
+          setLlmProvider(data.provider);
+        }
+        if (data.model && data.model !== 'none') {
+          setLlmModel(data.model);
+        }
+        if (data.baseURL) {
+          setLlmBaseUrl(data.baseURL);
+        }
+        setLlmInitialized(true);
+      }
+      return data;
+    },
+  });
+
+  const saveLlmMutation = useMutation({
+    mutationFn: async () => {
+      return apiFetch('/api/atlas/llm/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          provider: llmProvider,
+          apiKey: llmApiKey.trim() || undefined,
+          model: llmModel.trim() || undefined,
+          baseURL: llmBaseUrl.trim() || undefined,
+        }),
+      });
+    },
+    onSuccess: () => {
+      setLlmApiKey('');
+      setErrorMessage(null);
+      setStatusMessage(`Saved AI Intelligence Engine (${llmProvider} / ${llmModel}) securely on this workstation. Active immediately for 9-layer drafting!`);
+      llmQuery.refetch();
+    },
+    onError: (err: any) => setErrorMessage(err?.message || 'Failed to save AI Engine configuration'),
+  });
+
+  const testLlmMutation = useMutation({
+    mutationFn: async () => apiFetch('/api/atlas/llm/test', { method: 'POST' }),
+    onSuccess: (data: any) => {
+      setErrorMessage(null);
+      setStatusMessage(`AI Engine Connected! ${data.provider} (${data.model}) responded in ${data.latencyMs}ms: "${data.reply}"`);
+    },
+    onError: (err: any) => setErrorMessage(err?.message || 'AI Engine connection test failed'),
+  });
+
+  const handleLlmProviderChange = (next: 'deepseek' | 'openai' | 'gemini' | 'ollama' | 'custom') => {
+    setLlmProvider(next);
+    const defaults = llmQuery.data?.defaults?.[next];
+    if (defaults) {
+      setLlmModel(defaults.model);
+      setLlmBaseUrl(defaults.baseURL);
+    }
+  };
 
   const platformQuery = useQuery<PlatformInfo>({
     queryKey: ['/api/atlas/platform'],
@@ -234,6 +302,94 @@ export function PlatformSettings() {
           <p className="muted tiny" style={{ margin: 0 }}>
             Installable on Android/iOS Home Screen today; Capacitor config &amp; push token API pre-wired for native APK/IPA.
           </p>
+        </div>
+      </div>
+
+      {/* Section 0: AI Intelligence Engine (Powers Full 9-Layer Contextual Drafting & Rationale) */}
+      <div className="card card-pad" style={{ marginBottom: 22, border: llmQuery.data?.isConfigured ? '1px solid #bbf7d0' : '1px solid #f59e0b' }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 12, marginBottom: 14 }}>
+          <div>
+            <div className="eyebrow">9-LAYER COGNITIVE ENGINE</div>
+            <h2 style={{ margin: '4px 0', fontSize: 20, display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Sparkles size={18} color="#c65131" /> AI Intelligence Engine (Email, Chat &amp; Live Bot)
+            </h2>
+            <p className="muted" style={{ fontSize: 13, margin: 0 }}>
+              Connect your LLM provider (DeepSeek, OpenAI, Gemini, or 100% offline Local Ollama) so your Digital Twin synthesizes all 9 workspace layers into elaborative contextual drafts and detailed engineering rationales. Keys are stored encrypted locally on this machine.
+            </p>
+          </div>
+          <span className={`badge ${llmQuery.data?.isConfigured ? 'green' : 'orange'}`}>
+            {llmQuery.data?.isConfigured
+              ? `ACTIVE: ${String(llmQuery.data.provider).toUpperCase()} (${llmQuery.data.model})`
+              : 'NOT CONFIGURED — FALLBACK MODE'}
+          </span>
+        </div>
+
+        <div style={{ background: '#faf8f5', border: '1px solid #e5e0d8', borderRadius: 8, padding: 14 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 210px), 1fr))', gap: 12, marginBottom: 12 }}>
+            <div>
+              <label className="label">AI Provider</label>
+              <select
+                className="input"
+                value={llmProvider}
+                onChange={(e) => handleLlmProviderChange(e.target.value as any)}
+              >
+                <option value="deepseek">DeepSeek (Recommended — matches Web App)</option>
+                <option value="openai">OpenAI (GPT-4o / GPT-4o-mini)</option>
+                <option value="gemini">Google Gemini (OpenAI-compatible)</option>
+                <option value="ollama">Local Offline Ollama (Zero Cloud / Air-Gapped)</option>
+                <option value="custom">Custom / Azure OpenAI Endpoint</option>
+              </select>
+            </div>
+
+            <div>
+              <label className="label">Model Name</label>
+              <input
+                className="input"
+                value={llmModel}
+                onChange={(e) => setLlmModel(e.target.value)}
+                placeholder="deepseek-chat"
+              />
+            </div>
+
+            <div>
+              <label className="label">API Endpoint Base URL</label>
+              <input
+                className="input"
+                value={llmBaseUrl}
+                onChange={(e) => setLlmBaseUrl(e.target.value)}
+                placeholder="https://api.deepseek.com"
+              />
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'flex-end' }}>
+            <div style={{ flex: '1 1 320px' }}>
+              <label className="label">
+                API Key {llmProvider === 'ollama' ? '(Optional for Local Ollama)' : llmQuery.data?.hasStoredKey || llmQuery.data?.source === 'env' ? '(Configured — leave blank to keep existing key)' : '(Required for Generative 9-Layer Drafting)'}
+              </label>
+              <input
+                type="password"
+                className="input"
+                value={llmApiKey}
+                onChange={(e) => setLlmApiKey(e.target.value)}
+                placeholder={llmProvider === 'ollama' ? 'Not required for Ollama' : 'sk-...'}
+              />
+            </div>
+            <button
+              className="btn btn-primary"
+              disabled={saveLlmMutation.isPending}
+              onClick={() => saveLlmMutation.mutate()}
+            >
+              {saveLlmMutation.isPending ? 'Saving…' : 'Save AI Engine'}
+            </button>
+            <button
+              className="btn btn-outline"
+              disabled={testLlmMutation.isPending}
+              onClick={() => testLlmMutation.mutate()}
+            >
+              {testLlmMutation.isPending ? 'Testing…' : 'Test Connection'}
+            </button>
+          </div>
         </div>
       </div>
 

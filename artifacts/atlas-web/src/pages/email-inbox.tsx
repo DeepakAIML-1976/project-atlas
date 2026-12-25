@@ -716,17 +716,35 @@ export function EmailInbox() {
                   </div>
                 ) : (
                   <>
-                    <div style={{ background: '#fffdf9', border: '1px solid #e5dfd5', padding: '14px 18px', borderRadius: 6, fontSize: 14, marginBottom: 14 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#c65131', fontWeight: 600, fontSize: 12, marginBottom: 6 }}>
-                        <Sparkles size={14} /> AI TWIN PROPOSED DRAFT RESPONSE:
-                      </div>
-                      <p style={{ margin: 0, whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>{draft.twinDraftResponse}</p>
-                      {draft.reasoning && (
-                        <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px dashed #e5dfd5', fontSize: 12, color: '#797480' }}>
-                          <strong>SME Engineering Rationale:</strong> {draft.reasoning}
+                    <div style={{ background: '#fffdf9', border: '1px solid #e5dfd5', padding: '14px 18px', borderRadius: 6, fontSize: 14, marginBottom: 12 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, color: '#c65131', fontWeight: 700, fontSize: 12 }}>
+                          <Sparkles size={14} /> AI TWIN PROPOSED DRAFT RESPONSE
                         </div>
-                      )}
+                        {typeof draft.confidence === 'number' && (
+                          <span className="badge green" style={{ fontSize: 11 }}>
+                            {Math.round(draft.confidence * 100)}% Confidence
+                          </span>
+                        )}
+                      </div>
+                      <p style={{ margin: 0, whiteSpace: 'pre-wrap', lineHeight: 1.65 }}>{draft.twinDraftResponse}</p>
                     </div>
+
+                    {draft.reasoning && (
+                      <div style={{ background: '#f8f6fb', border: '1px solid #ddd6e8', borderLeft: '4px solid #6366f1', padding: '12px 16px', borderRadius: 6, fontSize: 12.5, color: '#3f3a4d', marginBottom: 14 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 6 }}>
+                          <strong style={{ color: '#4338ca', fontSize: 11.5, letterSpacing: '0.04em', textTransform: 'uppercase' }}>
+                            9-Layer Intelligence &amp; Engineering Rationale (Separate from Email)
+                          </strong>
+                          {draft.reasoning.includes('Not Configured') && (
+                            <Link href="/platform" className="btn btn-outline" style={{ fontSize: 11, padding: '3px 9px', minHeight: 26 }}>
+                              Configure AI Key →
+                            </Link>
+                          )}
+                        </div>
+                        <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.6 }}>{draft.reasoning}</div>
+                      </div>
+                    )}
 
                     {draft.status === 'pending_authorization' && (
                       <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 10 }}>

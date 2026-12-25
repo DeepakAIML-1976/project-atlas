@@ -1,4 +1,11 @@
 import { Router, type IRouter } from "express";
+import {
+  clearStoredLLMConfig,
+  getLLMConfig,
+  getPublicLLMConfigSummary,
+  saveStoredLLMConfig,
+  type LLMProviderId,
+} from "../lib/atlasLLM.js";
 import { and, desc, eq } from "drizzle-orm";
 import {
   atlasDeviceTokensTable,
@@ -200,6 +207,84 @@ router.delete("/atlas/mobile/register-device", async (req, res): Promise<void> =
     .where(and(eq(atlasDeviceTokensTable.pushToken, pushToken), eq(atlasDeviceTokensTable.workspaceId, ctx.workspaceId)));
 
   res.status(204).send();
+});
+
+router.get("/atlas/llm/config", async (req, res): Promise<void> => {
+  const ctx = await workspaceContext(req, res);
+  if (!ctx) return;
+  res.json(getPublicLLMConfigSummary());
+});
+
+router.put("/atlas/llm/config", async (req, res): Promise<void> => {
+  const ctx = await workspaceContext(req, res);
+  if (!ctx) return;
+
+  const rawProvider = String(req.body?.provider || "deepseek").trim().toLowerCase();
+  const validProviders: Array<Exclude<LLMProviderId, "none">> = ["deepseek", "openai", "gemini", "ollama", "custom"];
+  if (!validProviders.includes(rawProvider as any)) {
+    res.status(400).json({ error: `Invalid provider. Choose one of: ${validProviders.join(", ")}` });
+    return;
+  }
+
+  const provider = rawProvider as Exclude<LLMProviderId, "none">;
+  const apiKey = typeof req.body?.apiKey === "string" ? req.body.apiKey : undefined;
+  const baseURL = typeof req.body?.baseURL === "string" ? req.body.baseURL : undefined;
+  const model = typeof req.body?.model === "string" ? req.body.model : undefined;
+
+  const saved = saveStoredLLMConfig({ provider, apiKey, baseURL, model });
+  res.json({
+    success: true,
+    ...getPublicLLMConfigSummary(),
+    saved,
+  });
+});
+
+router.delete("/atlas/llm/config", async (req, res): Promise<void> => {
+  const ctx = await workspaceContext(req, res);
+  if (!ctx) return;
+  clearStoredLLMConfig();
+  res.json({ success: true, ...getPublicLLMConfigSummary() });
+});
+
+router.post("/atlas/llm/test", async (req, res): Promise<void> => {
+  const ctx = await workspaceContext(req, res);
+  if (!ctx) return;
+
+  const llm = getLLMConfig();
+  if (!llm.isConfigured || !llm.client) {
+    res.status(400).json({
+      success: false,
+      error: "No AI LLM provider is configured yet. Enter your DeepSeek, OpenAI, Gemini, or Local Ollama settings and save first.",
+    });
+    return;
+  }
+
+  try {
+    const start = Date.now();
+    const completion = await llm.client.chat.completions.create({
+      model: llm.model,
+      max_tokens: 30,
+      messages: [
+        { role: "system", content: "Reply with exactly: ATLAS 9-LAYER AI READY" },
+        { role: "user", content: "Health check" },
+      ],
+    });
+    const reply = completion.choices[0]?.message?.content?.trim() || "OK";
+    res.json({
+      success: true,
+      provider: llm.provider,
+      model: llm.model,
+      latencyMs: Date.now() - start,
+      reply,
+    });
+  } catch (err: any) {
+    res.status(502).json({
+      success: false,
+      provider: llm.provider,
+      model: llm.model,
+      error: err?.message || "LLM connection test failed.",
+    });
+  }
 });
 
 export default router;
