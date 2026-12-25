@@ -130,7 +130,9 @@ async function localOutlookSyncCycle() {
     await syncOutlookCalendar(DEFAULT_WORKSPACE_ID, 7, DEFAULT_OWNER_EMAIL);
     if (health.apps.outlook.running) {
       await syncOutlookDesktop(DEFAULT_WORKSPACE_ID, "user_deepak_sme", {
-        count: 40,
+        count: 500,
+        sinceHours: 0,
+        sinceDate: "",
         targetEmail: DEFAULT_OWNER_EMAIL,
         generateDraft: false,
       });

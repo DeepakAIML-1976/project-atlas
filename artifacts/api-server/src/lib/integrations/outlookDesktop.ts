@@ -1,7 +1,11 @@
 import { spawn } from "node:child_process";
 import { and, eq } from "drizzle-orm";
 import { db, atlasEmailDraftsTable, atlasSentEmailsTable } from "@workspace/db";
-import { processIncomingEmail } from "../atlasEmailIngest";
+import {
+  buildEmailDedupKeys,
+  loadWorkspaceEmailDedupKeys,
+  processIncomingEmail,
+} from "../atlasEmailIngest";
 import { logger } from "../logger";
 
 /**
@@ -72,15 +76,30 @@ foreach ($m in $items) {
     $when = if ($folderId -eq 5) { $m.SentOn } else { $m.ReceivedTime }
     if ($cutoff -and $when -lt $cutoff) { break }
     if ($unread -and -not $m.UnRead) { continue }
-    $email = $m.SenderEmailAddress
-    if ($m.SenderEmailType -eq "EX") {
-      try { $email = $m.Sender.GetExchangeUser().PrimarySmtpAddress } catch { }
-    }
-    $body = if ($m.Body) { ($m.Body -replace "\\s+", " ").Trim() } else { "" }
+    $senderName = ""
+    try { $senderName = [string]$m.SenderName } catch { }
+    $email = ""
+    try { $email = [string]$m.SenderEmailAddress } catch { }
+    try {
+      if ($m.SenderEmailType -eq "EX") {
+        $exUser = $m.Sender.GetExchangeUser()
+        if ($exUser -and $exUser.PrimarySmtpAddress) { $email = [string]$exUser.PrimarySmtpAddress }
+      }
+    } catch { }
+    $subject = ""
+    try { $subject = [string]$m.Subject } catch { }
+    $toField = ""
+    try { $toField = [string]$m.To } catch { }
+    $body = ""
+    try {
+      if ($m.Body) { $body = ($m.Body -replace "\\s+", " ").Trim() }
+    } catch { }
     if ($body.Length -gt 8000) { $body = $body.Substring(0, 8000) }
+    $isUnread = $false
+    try { $isUnread = [bool]$m.UnRead } catch { }
     [void]$out.Add([pscustomobject]@{
-      subject = [string]$m.Subject; senderName = [string]$m.SenderName; senderEmail = [string]$email
-      to = [string]$m.To; receivedAt = $when.ToString("o"); unread = [bool]$m.UnRead; body = $body
+      subject = $subject; senderName = $senderName; senderEmail = $email
+      to = $toField; receivedAt = $when.ToString("o"); unread = $isUnread; body = $body
     })
   } catch { }
 }
@@ -212,18 +231,18 @@ export async function syncOutlookDesktop(
 
   try {
     const inbox = await readOutlookInbox(
-      opts.count ?? 50,
+      opts.count ?? 500,
       opts.sinceHours ?? 0,
       opts.unreadOnly ?? false,
       opts.targetEmail,
-      opts.sinceDate ?? "2026-10-18T00:00:00",
+      opts.sinceDate ?? "",
     );
     result.scanned = inbox.length;
 
     // Read Sent Items for both Layer 2 Context Verification persistence AND style examples
     let styleExamples: string[] = [];
     try {
-      const sent = await readOutlookSent(100, 0, opts.targetEmail);
+      const sent = await readOutlookSent(250, 0, opts.targetEmail);
       styleExamples = sent
         .map((s) => s.body)
         .filter((b) => b.length > 40)
@@ -242,7 +261,7 @@ export async function syncOutlookDesktop(
       const existingSentKeys = new Set(
         existingSent.map(
           (r) =>
-            `${(r.subject || "").trim().toLowerCase()}:::${(r.recipient || "").trim().toLowerCase()}:::${r.sentAt ? new Date(r.sentAt).toISOString() : ""}`,
+            `${(r.subject || "").trim().toLowerCase()}:::${(r.recipient || "").trim().toLowerCase()}:::${r.sentAt ? Math.floor(new Date(r.sentAt).getTime() / 60_000) : ""}`,
         ),
       );
 
@@ -250,7 +269,7 @@ export async function syncOutlookDesktop(
         const recipient = s.to || "Unknown Recipient";
         const subject = s.subject || "No Subject";
         const sentAt = s.receivedAt ? new Date(s.receivedAt) : new Date();
-        const key = `${subject.trim().toLowerCase()}:::${recipient.trim().toLowerCase()}:::${sentAt.toISOString()}`;
+        const key = `${subject.trim().toLowerCase()}:::${recipient.trim().toLowerCase()}:::${Math.floor(sentAt.getTime() / 60_000)}`;
         if (existingSentKeys.has(key)) continue;
 
         await db.insert(atlasSentEmailsTable).values({
@@ -266,44 +285,27 @@ export async function syncOutlookDesktop(
       logger.warn({ err: err?.message }, "Could not sync Sent Items for Layer 2 context");
     }
 
+    // Load all normalized dedup keys ONCE for the entire workspace (matches cleaned body + minute-bucket timestamp!)
+    const existingDedupKeys = await loadWorkspaceEmailDedupKeys(workspaceId);
+
     for (const mail of inbox) {
       const sender = mail.senderEmail
-        ? `${mail.senderName} <${mail.senderEmail}>`
-        : mail.senderName;
-
-      // Ensure critical EPC project / Aconex / RFI notifications are NOT skipped
-      const isProjectWorkflow = /aconex|bpo-w-btap|5884|5533/i.test(sender) || /5884|5533|alky|reactor/i.test(mail.subject || "");
-      if (!isProjectWorkflow && (AUTOMATED_SENDER.test(sender) || AUTOMATED_SENDER.test(mail.senderName))) {
-        result.skippedAutomated++;
-        continue;
-      }
+        ? `${mail.senderName || ""} <${mail.senderEmail}>`.trim()
+        : (mail.senderName || "Unknown Sender");
 
       const subject = mail.subject || "No Subject";
       const body = mail.body || "";
 
-      let isDuplicate = false;
-      try {
-        const existing = await db
-          .select({ id: atlasEmailDraftsTable.id })
-          .from(atlasEmailDraftsTable)
-          .where(
-            and(
-              eq(atlasEmailDraftsTable.workspaceId, workspaceId),
-              eq(atlasEmailDraftsTable.sender, sender),
-              eq(atlasEmailDraftsTable.subject, subject),
-              eq(atlasEmailDraftsTable.incomingBody, body),
-            ),
-          )
-          .limit(1);
-
-        if (existing.length > 0) {
-          isDuplicate = true;
-        }
-      } catch (dbErr: any) {
-        logger.warn({ err: dbErr?.message }, "Deduplication query fallback in syncOutlookDesktop");
+      // Only skip automated/bounce mail when auto-drafting replies — during Inbox ingestion, capture ALL real Inbox emails
+      const isBounce = /mailer-daemon|postmaster/i.test(sender);
+      const isProjectWorkflow = /aconex|bpo-w-btap|5884|5533/i.test(sender) || /5884|5533|alky|reactor/i.test(subject);
+      if (isBounce || (opts.generateDraft && !isProjectWorkflow && (AUTOMATED_SENDER.test(sender) || AUTOMATED_SENDER.test(mail.senderName)))) {
+        result.skippedAutomated++;
+        continue;
       }
 
-      if (isDuplicate) {
+      const candidateKeys = buildEmailDedupKeys(sender, subject, body, mail.receivedAt);
+      if (candidateKeys.some((k) => existingDedupKeys.has(k))) {
         result.skippedDuplicate++;
         continue;
       }
@@ -318,7 +320,12 @@ export async function syncOutlookDesktop(
           styleExamples,
           opts.generateDraft ?? false,
           mail.receivedAt,
+          existingDedupKeys,
         );
+        if (draft.skippedDuplicate) {
+          result.skippedDuplicate++;
+          continue;
+        }
         result.emails.push(draft);
         if (opts.generateDraft) {
           result.drafted++;

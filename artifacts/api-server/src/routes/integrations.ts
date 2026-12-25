@@ -316,9 +316,9 @@ router.post("/atlas/integrations/outlook/sync", async (req, res): Promise<void> 
     }
   }
 
-  const count = Math.min(Number(req.body?.count) || 50, 100);
+  const count = Math.min(Number(req.body?.count) || 500, 2000);
   const sinceHours = Number(req.body?.sinceHours) || 0;
-  const sinceDate = req.body?.sinceDate || "2026-10-18T00:00:00";
+  const sinceDate = typeof req.body?.sinceDate === "string" ? req.body.sinceDate : "";
   const unreadOnly = req.body?.unreadOnly === true;
   const generateDraft = req.body?.generateDraft === true || req.body?.autoDraft === true;
 

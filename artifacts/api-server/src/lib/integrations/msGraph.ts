@@ -3,7 +3,11 @@ import path from "path";
 import { eq } from "drizzle-orm";
 import { db, atlasEmailDraftsTable, atlasLinkedAccountsTable, atlasLiveMeetingsTable } from "@workspace/db";
 import { encryptCredential, decryptCredential } from "../authCrypto.js";
-import { processIncomingEmail } from "../atlasEmailIngest.js";
+import {
+  buildEmailDedupKeys,
+  loadWorkspaceEmailDedupKeys,
+  processIncomingEmail,
+} from "../atlasEmailIngest.js";
 import { logger } from "../logger.js";
 
 export interface MSGraphConfig {
@@ -158,64 +162,62 @@ export async function fetchLiveOutlookEmails(
       return { success: false, error: "No target user email configured for mailbox ingestion." };
     }
 
-    const response = await fetch(
-      `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(userTarget)}/mailFolders/inbox/messages?$top=25&$orderby=receivedDateTime desc`,
-      {
+    // Paginate through ALL inbox messages (up to 500) using @odata.nextLink instead of stopping at $top=25
+    type GraphMsg = {
+      id: string;
+      subject: string;
+      bodyPreview: string;
+      body?: { content?: string; contentType?: string };
+      from?: { emailAddress?: { name?: string; address?: string } };
+      receivedDateTime: string;
+    };
+    const messages: GraphMsg[] = [];
+    const maxEmails = 500;
+    let nextUrl: string | null =
+      `https://graph.microsoft.com/v1.0/users/${encodeURIComponent(userTarget)}/mailFolders/inbox/messages?$top=100&$orderby=receivedDateTime desc`;
+
+    while (nextUrl && messages.length < maxEmails) {
+      const response = await fetch(nextUrl, {
         headers: {
           Authorization: `Bearer ${token}`,
           Accept: "application/json",
           Prefer: 'outlook.body-content-type="text"',
         },
-      },
-    );
+      });
 
-    if (!response.ok) {
-      const errText = await response.text();
-      let friendlyError = `Microsoft Graph API error (${response.status}) for ${userTarget}: ${errText}`;
-      if (errText.includes("ErrorInvalidUser") || response.status === 404) {
-        friendlyError = `Corporate Mailbox Notice for ${userTarget}:\n\nCloud Microsoft Graph API access requires corporate IT admin consent. Since your laptop has the Outlook desktop application configured for ${userTarget}, emails sync directly from your workstation to the cloud database (no IT admin consent needed).`;
+      if (!response.ok) {
+        if (messages.length > 0) break;
+        const errText = await response.text();
+        let friendlyError = `Microsoft Graph API error (${response.status}) for ${userTarget}: ${errText}`;
+        if (errText.includes("ErrorInvalidUser") || response.status === 404) {
+          friendlyError = `Corporate Mailbox Notice for ${userTarget}:\n\nCloud Microsoft Graph API access requires corporate IT admin consent. Since your laptop has the Outlook desktop application configured for ${userTarget}, emails sync directly from your workstation to the cloud database (no IT admin consent needed).`;
+        }
+        return {
+          success: false,
+          error: friendlyError,
+        };
       }
-      return {
-        success: false,
-        error: friendlyError,
+
+      const data = (await response.json()) as {
+        value?: GraphMsg[];
+        "@odata.nextLink"?: string;
       };
+      if (Array.isArray(data.value)) {
+        messages.push(...data.value);
+      }
+      nextUrl = data["@odata.nextLink"] || null;
     }
 
-    const data = (await response.json()) as {
-      value: Array<{
-        id: string;
-        subject: string;
-        bodyPreview: string;
-        body?: { content?: string; contentType?: string };
-        from?: { emailAddress?: { name?: string; address?: string } };
-        receivedDateTime: string;
-      }>;
-    };
-
-    // Load existing drafts to deduplicate by subject + sender + body prefix (preserving multiple replies on the same thread!)
+    // Load unified normalized dedup keys (cleaned body prefix + minute-bucket timestamp)
     let existingKeys = new Set<string>();
     try {
-      const existingDrafts = await db
-        .select({
-          subject: atlasEmailDraftsTable.subject,
-          sender: atlasEmailDraftsTable.sender,
-          incomingBody: atlasEmailDraftsTable.incomingBody,
-        })
-        .from(atlasEmailDraftsTable)
-        .where(eq(atlasEmailDraftsTable.workspaceId, workspaceId));
-
-      existingKeys = new Set(
-        existingDrafts.map(
-          (d) =>
-            `${(d.subject || "").trim().toLowerCase()}:::${(d.sender || "").trim().toLowerCase()}:::${(d.incomingBody || "").trim().slice(0, 180).toLowerCase()}`,
-        ),
-      );
+      existingKeys = await loadWorkspaceEmailDedupKeys(workspaceId);
     } catch (dbErr: any) {
       logger.warn({ err: dbErr?.message }, "Deduplication query fallback in fetchLiveOutlookEmails");
     }
 
     const ingestedDrafts = [];
-    const messages = data.value ?? [];
+    let skippedDuplicate = 0;
 
     for (const msg of messages) {
       const sender = msg.from?.emailAddress
@@ -224,10 +226,10 @@ export async function fetchLiveOutlookEmails(
       const subject = msg.subject || "No Subject";
       const rawBody = msg.body?.content || msg.bodyPreview || "";
       const incomingBody = cleanEmailBody(rawBody, msg.bodyPreview);
-      const key = `${subject.trim().toLowerCase()}:::${sender.trim().toLowerCase()}:::${incomingBody.trim().slice(0, 180).toLowerCase()}`;
+      const candidateKeys = buildEmailDedupKeys(sender, subject, incomingBody, msg.receivedDateTime);
 
-      if (existingKeys.has(key)) {
-        // Skip exact duplicate email already ingested into the database
+      if (candidateKeys.some((k) => existingKeys.has(k))) {
+        skippedDuplicate++;
         continue;
       }
 
@@ -241,9 +243,13 @@ export async function fetchLiveOutlookEmails(
           [],
           generateDraft,
           msg.receivedDateTime,
+          existingKeys,
         );
+        if (draft.skippedDuplicate) {
+          skippedDuplicate++;
+          continue;
+        }
         ingestedDrafts.push(draft);
-        existingKeys.add(key);
       } catch (ingestErr: any) {
         logger.warn({ err: ingestErr?.message, subject, sender }, "Failed to process incoming email draft");
       }
@@ -254,6 +260,7 @@ export async function fetchLiveOutlookEmails(
       scanned: messages.length,
       drafted: generateDraft ? ingestedDrafts.length : 0,
       ingested: ingestedDrafts.length,
+      skippedDuplicate,
       count: ingestedDrafts.length,
       emails: ingestedDrafts,
     };

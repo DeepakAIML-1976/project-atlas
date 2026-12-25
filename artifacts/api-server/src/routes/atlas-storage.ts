@@ -68,7 +68,7 @@ router.get("/storage/objects/*objectPath", async (req, res): Promise<void> => {
     const [metadata] = await file.getMetadata();
     res.setHeader("Content-Type", metadata.contentType || "application/octet-stream");
     res.setHeader("Cache-Control", "private, no-store");
-    file.createReadStream().on("error", (error) => {
+    file.createReadStream().on("error", (error: unknown) => {
       req.log.error({ err: error }, "Private object stream failed");
       res.destroy();
     }).pipe(res);

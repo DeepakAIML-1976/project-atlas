@@ -220,7 +220,7 @@ ${incomingBody}`,
   return { twinDraftResponse, reasoning, confidence, isLLMFallback };
 }
 
-function cleanHtml(text: string): string {
+export function cleanHtml(text: string): string {
   if (!text) return "";
   if (/<[a-z][\s\S]*>/i.test(text)) {
     return text
@@ -246,6 +246,65 @@ function cleanHtml(text: string): string {
   return text.trim();
 }
 
+export function normalizeEmailDedupText(val: string | null | undefined, maxLen = 200): string {
+  return cleanHtml(val || "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, maxLen);
+}
+
+/**
+ * Generates stable deduplication keys for an incoming email so the same message
+ * is NEVER ingested twice across Desktop Outlook COM, MS Graph Cloud Sync, or manual API calls,
+ * while still preserving distinct replies in the same email thread.
+ */
+export function buildEmailDedupKeys(
+  sender: string,
+  subject: string,
+  body: string,
+  receivedAt?: Date | string | null,
+): string[] {
+  const normSender = (sender || "").toLowerCase().replace(/\s+/g, " ").trim();
+  const normSubject = (subject || "no subject").toLowerCase().replace(/\s+/g, " ").trim();
+  const normBodyPrefix = normalizeEmailDedupText(body, 180);
+
+  const keys: string[] = [
+    `body:::${normSender}:::${normSubject}:::${normBodyPrefix}`,
+  ];
+
+  if (receivedAt) {
+    const parsed = new Date(receivedAt);
+    if (!Number.isNaN(parsed.getTime())) {
+      // Round to the nearest minute so millisecond/timezone formatting differences never cause duplicates
+      const minuteBucket = Math.floor(parsed.getTime() / 60_000);
+      keys.push(`time:::${normSender}:::${normSubject}:::${minuteBucket}`);
+    }
+  }
+
+  return keys;
+}
+
+export async function loadWorkspaceEmailDedupKeys(workspaceId: string): Promise<Set<string>> {
+  const existing = await db
+    .select({
+      sender: atlasEmailDraftsTable.sender,
+      subject: atlasEmailDraftsTable.subject,
+      incomingBody: atlasEmailDraftsTable.incomingBody,
+      createdAt: atlasEmailDraftsTable.createdAt,
+    })
+    .from(atlasEmailDraftsTable)
+    .where(eq(atlasEmailDraftsTable.workspaceId, workspaceId));
+
+  const keySet = new Set<string>();
+  for (const row of existing) {
+    for (const k of buildEmailDedupKeys(row.sender, row.subject, row.incomingBody, row.createdAt)) {
+      keySet.add(k);
+    }
+  }
+  return keySet;
+}
+
 export async function processIncomingEmail(
   workspaceId: string,
   userId: string,
@@ -255,9 +314,48 @@ export async function processIncomingEmail(
   styleExamples: string[] = [],
   generateDraft: boolean = false,
   receivedAt?: Date | string | null,
-): Promise<typeof atlasEmailDraftsTable.$inferSelect> {
+  knownDedupKeys?: Set<string>,
+): Promise<typeof atlasEmailDraftsTable.$inferSelect & { skippedDuplicate?: boolean }> {
   const cleanedBody = cleanHtml(incomingBody);
   const effectiveDate = receivedAt && !Number.isNaN(new Date(receivedAt).getTime()) ? new Date(receivedAt) : new Date();
+  const candidateKeys = buildEmailDedupKeys(sender, subject, cleanedBody, effectiveDate);
+
+  // Fast in-memory dedup check when caller passes workspace key set, or DB-backed check when called directly
+  if (knownDedupKeys) {
+    if (candidateKeys.some((k) => knownDedupKeys.has(k))) {
+      const [existingRow] = await db
+        .select()
+        .from(atlasEmailDraftsTable)
+        .where(
+          and(
+            eq(atlasEmailDraftsTable.workspaceId, workspaceId),
+            eq(atlasEmailDraftsTable.sender, sender),
+            eq(atlasEmailDraftsTable.subject, subject),
+          ),
+        )
+        .orderBy(desc(atlasEmailDraftsTable.createdAt))
+        .limit(1);
+      if (existingRow) {
+        return { ...existingRow, skippedDuplicate: true };
+      }
+    }
+  } else {
+    const existingForSubject = await db
+      .select()
+      .from(atlasEmailDraftsTable)
+      .where(
+        and(
+          eq(atlasEmailDraftsTable.workspaceId, workspaceId),
+          eq(atlasEmailDraftsTable.subject, subject),
+        ),
+      );
+    for (const row of existingForSubject) {
+      const rowKeys = buildEmailDedupKeys(row.sender, row.subject, row.incomingBody, row.createdAt);
+      if (candidateKeys.some((k) => rowKeys.includes(k))) {
+        return { ...row, skippedDuplicate: true };
+      }
+    }
+  }
 
   let twinDraftResponse = "";
   let reasoning: string | null = null;
@@ -297,6 +395,10 @@ export async function processIncomingEmail(
       createdAt: effectiveDate,
     })
     .returning();
+
+  if (knownDedupKeys) {
+    for (const k of candidateKeys) knownDedupKeys.add(k);
+  }
 
   await db.insert(atlasActivityTable).values({
     workspaceId,
