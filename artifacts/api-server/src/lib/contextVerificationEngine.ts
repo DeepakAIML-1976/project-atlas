@@ -877,9 +877,20 @@ export async function gather8TierHierarchyContext(
     }));
 
   // =========================================================================
-  // LAYER 5: KNOWLEDGE & GOLDEN ENGINEERING HEURISTICS (Active & Validated Only, Semantic + Priority Weighted)
+  // LAYER 5: KNOWLEDGE & GOLDEN ENGINEERING HEURISTICS (Active & Validated Only, Precision Topic + Priority Weighted)
   // =========================================================================
-  const combinedQueryForSemantic = `${options?.subject || ""} ${messageText}`.trim();
+  // Strip quoted thread history & email signatures before semantic heuristic lookup so boilerplate words never pull off-topic rules
+  const latestMessageOnly = (messageText || "")
+    .split(/\bFrom:\s|-----Original Message-----|________________________________/i)[0]
+    .replace(/best regards[\s\S]*$/i, "")
+    .replace(/kind regards[\s\S]*$/i, "")
+    .trim()
+    .slice(0, 400);
+  const combinedQueryForSemantic = `${normalizeEmailSubject(options?.subject || "")} ${signals.identifiers.slice(0, 6).join(" ")} ${latestMessageOnly}`
+    .replace(/\b(deepak|paranjape|kent|kentplc|subject|email|reply|regards|thanks|thank|please|attached|fyi|urgent)\b/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
   const activeValidatedHeuristics = allHeuristics.filter(
     (ku) => ku.isActive !== false && ku.validationStatus === "validated",
   );
@@ -891,7 +902,10 @@ export async function gather8TierHierarchyContext(
         .join(" | ");
       const rel = scoreRecordRelevance(`${ku.domain} ${ku.topic}`, fullKuText, signals);
       const sem = scoreKnowledgeUnitSearch(ku, combinedQueryForSemantic, true);
-      const isRelevant = rel.isRelevant || (sem.matched && sem.score >= 18);
+      // Require strong topical match (avoid matching unrelated rules on a single generic word like "line" or "subject")
+      const strongRel = rel.isRelevant && rel.score >= 12;
+      const strongSem = sem.matched && sem.score >= 38 && sem.matchedTerms.length >= 2;
+      const isRelevant = strongRel || strongSem;
       let combinedScore = rel.score + (sem.matched ? Math.round(sem.score * 0.45) : 0);
       if (isRelevant) {
         if (ku.priority === "safety_critical") combinedScore += 30;
@@ -904,7 +918,7 @@ export async function gather8TierHierarchyContext(
 
   const matchedHeuristicsCount = scoredHeuristics.length;
 
-  const tier4Heuristics = scoredHeuristics.slice(0, 12).map(({ ku }) => {
+  const tier4Heuristics = scoredHeuristics.slice(0, 8).map(({ ku }) => {
     const details = [
       ku.heuristic || ku.decision,
       ku.reasoning && ku.reasoning !== ku.heuristic ? `Reasoning: ${ku.reasoning}` : null,

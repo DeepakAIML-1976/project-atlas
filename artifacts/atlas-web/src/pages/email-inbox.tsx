@@ -77,8 +77,13 @@ export function EmailInbox() {
   const [authEmail, setAuthEmail] = useState('');
   const [authPassword, setAuthPassword] = useState('');
   const [showAuthPassword, setShowAuthPassword] = useState(false);
-  const [authSinceDate, setAuthSinceDate] = useState('2026-10-18T00:00:00');
+  const [authSinceDate, setAuthSinceDate] = useState('');
   const [autoDraftOnSync, setAutoDraftOnSync] = useState(false);
+
+  const llmStatusQuery = useQuery<{ isConfigured: boolean; provider: string; model: string }>({
+    queryKey: ['/api/atlas/llm/status'],
+    queryFn: () => apiFetch('/api/atlas/llm/status'),
+  });
   const [manualAutoDraft, setManualAutoDraft] = useState(false);
   const [redraftingId, setRedraftingId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
@@ -314,6 +319,31 @@ export function EmailInbox() {
           </div>
         }
       />
+
+      {llmStatusQuery.data && !llmStatusQuery.data.isConfigured && (
+        <div
+          style={{
+            background: '#fffbeb',
+            border: '1px solid #f59e0b',
+            borderLeft: '4px solid #d97706',
+            borderRadius: 8,
+            padding: '12px 16px',
+            marginBottom: 18,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            flexWrap: 'wrap',
+            gap: 12,
+          }}
+        >
+          <div style={{ fontSize: 13, color: '#78350f', lineHeight: 1.5 }}>
+            <strong>AI Generative Engine Not Configured on This Workstation:</strong> Drafts are currently using offline template synthesis rather than DeepSeek / OpenAI / Local Ollama. Configure your AI key once to unlock full, elaborative 10-layer contextual replies.
+          </div>
+          <Link href="/platform" className="btn btn-primary" style={{ fontSize: 12.5 }}>
+            Configure AI Engine →
+          </Link>
+        </div>
+      )}
 
       {/* Primary Navigation Switcher: Received Emails (Inbox) vs Email Sent */}
       <div style={{ display: 'flex', gap: 12, marginBottom: 20, borderBottom: '2px solid #e5dfd5', paddingBottom: 12 }}>
