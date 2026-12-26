@@ -155,6 +155,19 @@ function createMainWindow() {
     },
   });
 
+  let loadRetries = 0;
+  mainWindow.webContents.on("did-fail-load", (_ev, errorCode, errorDesc) => {
+    console.warn(`[AtlasDesktop] Page load failed (${errorCode}: ${errorDesc}), retry #${loadRetries + 1}`);
+    if (loadRetries < 5 && mainWindow && !mainWindow.isDestroyed()) {
+      loadRetries++;
+      setTimeout(() => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.loadURL(`http://127.0.0.1:${apiPort}/overview`);
+        }
+      }, 1500);
+    }
+  });
+
   mainWindow.loadURL(`http://127.0.0.1:${apiPort}/overview`);
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

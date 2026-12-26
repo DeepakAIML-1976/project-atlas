@@ -31,11 +31,13 @@ const server = app.listen(port, bindHost, async () => {
     logger.warn({ err: lwErr?.message }, "Local workstation daemon startup notice");
   }
 
-  try {
-    const { startTeamsSyncDaemon } = await import("./lib/integrations/teamsSyncService.js");
-    startTeamsSyncDaemon(5000);
-  } catch (syncErr: any) {
-    logger.warn({ err: syncErr?.message }, "Teams universal sync daemon startup notice");
+  if (process.env.ATLAS_DISABLE_LOCAL_DAEMON !== "true") {
+    try {
+      const { startTeamsSyncDaemon } = await import("./lib/integrations/teamsSyncService.js");
+      startTeamsSyncDaemon(30000);
+    } catch (syncErr: any) {
+      logger.warn({ err: syncErr?.message }, "Teams universal sync daemon startup notice");
+    }
   }
 
   if (process.env.AUTO_START_LIVE_RESPONDER === "true") {

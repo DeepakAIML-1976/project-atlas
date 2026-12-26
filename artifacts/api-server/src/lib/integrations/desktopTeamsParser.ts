@@ -1,9 +1,14 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execSync } from "node:child_process";
+import { execFile, execSync } from "node:child_process";
+import { promisify } from "node:util";
 import { logger } from "../logger.js";
 import { isDeepakIdentity, isAddressedToDeepak, ingestCleanChatMessage } from "./chatMonitoringService.js";
+
+const execFileAsync = promisify(execFile);
+const scannedFileFingerprints = new Map<string, string>();
+const yieldEventLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 
 export interface TaskManagerStatus {
   outlook: boolean;
@@ -14,6 +19,28 @@ export interface TaskManagerStatus {
 /**
  * Checks system task manager for running desktop applications
  */
+export async function checkSystemTasksAsync(): Promise<TaskManagerStatus> {
+  if (process.platform !== "win32") {
+    return { outlook: false, teams: false, zoom: false };
+  }
+  try {
+    const { stdout } = await execFileAsync("tasklist", ["/FO", "CSV", "/NH"], {
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 8000,
+    });
+    const taskOut = stdout.toLowerCase();
+    return {
+      outlook: taskOut.includes("outlook.exe") || taskOut.includes("olk.exe"),
+      teams: taskOut.includes("ms-teams.exe") || taskOut.includes("teams.exe"),
+      zoom: taskOut.includes("zoom.exe"),
+    };
+  } catch (err: any) {
+    logger.warn({ err: err?.message }, "Failed to check system tasks async");
+    return { outlook: false, teams: false, zoom: false };
+  }
+}
+
 export function checkSystemTasks(): TaskManagerStatus {
   if (process.platform !== "win32") {
     return { outlook: false, teams: false, zoom: false };
@@ -183,6 +210,180 @@ export function parseLevelDbBlocks(buf: Buffer): Buffer[] {
 /**
  * Scans local LevelDB files of Microsoft Teams desktop app with full Snappy decompression
  */
+export async function extractDesktopTeamsMessagesAsync(): Promise<
+  Array<{
+    senderName: string;
+    senderEmail?: string;
+    incomingMessage: string;
+    chatId: string;
+    messageId: string;
+    createdAt: Date;
+  }>
+> {
+  const localApp = process.env.LOCALAPPDATA || "";
+  const roamingApp = process.env.APPDATA || "";
+
+  const candidateDirs = [
+    path.join(
+      localApp,
+      "Packages",
+      "MSTeams_8wekyb3d8bbwe",
+      "LocalCache",
+      "Microsoft",
+      "MSTeams",
+      "EBWebView",
+      "WV2Profile_tfw",
+      "IndexedDB",
+      "https_teams.microsoft.com_0.indexeddb.leveldb",
+    ),
+    path.join(
+      localApp,
+      "Packages",
+      "MSTeams_8wekyb3d8bbwe",
+      "LocalCache",
+      "Microsoft",
+      "MSTeams",
+      "EBWebView",
+      "WV2Profile_tfl",
+      "IndexedDB",
+      "https_teams.microsoft.com_0.indexeddb.leveldb",
+    ),
+    path.join(roamingApp, "Microsoft", "Teams", "IndexedDB", "https_teams.microsoft.com_0.indexeddb.leveldb"),
+  ];
+
+  const results: Array<{
+    senderName: string;
+    senderEmail?: string;
+    incomingMessage: string;
+    chatId: string;
+    messageId: string;
+    createdAt: Date;
+  }> = [];
+
+  const seenHashes = new Set<string>();
+  const needle = Buffer.from([0x22, 0x07, 0x63, 0x6f, 0x6e, 0x74, 0x65, 0x6e, 0x74, 0x22]);
+
+  for (const dir of candidateDirs) {
+    if (!fs.existsSync(dir)) continue;
+
+    let filesWithStat: Array<{ fullPath: string; file: string; mtimeMs: number; size: number; mtime: Date }> = [];
+    try {
+      const names = (await fs.promises.readdir(dir)).filter((f) => f.endsWith(".ldb") || f.endsWith(".log"));
+      const nowMs = Date.now();
+      for (const file of names) {
+        const fullPath = path.join(dir, file);
+        try {
+          const stat = await fs.promises.stat(fullPath);
+          // Only look at files modified in last 14 days and <= 8MB to keep UI responsive
+          if (nowMs - stat.mtimeMs > 14 * 86400 * 1000) continue;
+          if (stat.size > 8 * 1024 * 1024) continue;
+          filesWithStat.push({ fullPath, file, mtimeMs: stat.mtimeMs, size: stat.size, mtime: stat.mtime });
+        } catch {}
+      }
+    } catch {
+      continue;
+    }
+
+    // Newest 30 files first; skip unchanged files already scanned at identical (mtimeMs, size)
+    filesWithStat.sort((a, b) => b.mtimeMs - a.mtimeMs);
+    filesWithStat = filesWithStat.slice(0, 30);
+
+    for (const item of filesWithStat) {
+      const fp = `${Math.round(item.mtimeMs)}:${item.size}`;
+      if (scannedFileFingerprints.get(item.fullPath) === fp) {
+        continue;
+      }
+      scannedFileFingerprints.set(item.fullPath, fp);
+
+      // Yield back to Express HTTP loop before every LevelDB file so UI never freezes
+      await yieldEventLoop();
+
+      try {
+        const fileBuf = await fs.promises.readFile(item.fullPath);
+        const blocks = item.file.endsWith(".ldb") ? parseLevelDbBlocks(fileBuf) : [fileBuf];
+
+        let blockIdx = 0;
+        for (const b of blocks) {
+          if (++blockIdx % 25 === 0) {
+            await yieldEventLoop();
+          }
+          let pos = 0;
+          while ((pos = b.indexOf(needle, pos)) !== -1) {
+            const marker = pos;
+            pos += needle.length;
+
+            let p = pos;
+            let len = 0;
+            let shift = 0;
+            while (p < b.length) {
+              const byte = b[p++];
+              len |= (byte & 0x7f) << shift;
+              if ((byte & 0x80) === 0) break;
+              shift += 7;
+            }
+
+            if (len > 3 && len < 4000 && p + len <= b.length) {
+              const text = b.slice(p, p + len).toString("utf8");
+              let clean = text.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+              if (clean.length < 4) continue;
+              if (clean.startsWith("8:orgid:") || clean.startsWith("1785") || clean.startsWith("28:app:")) continue;
+              if (
+                clean.includes("AI Representative") ||
+                clean.includes("my twin is currently offline") ||
+                clean.includes("🔔 [Digital Twin") ||
+                clean.includes("i am an AI representative")
+              ) {
+                continue;
+              }
+
+              const pre = b.slice(Math.max(0, marker - 600), marker).toString("latin1");
+              const post = b.slice(marker, Math.min(b.length, marker + 600)).toString("latin1");
+              if (pre.includes("isSentByCurrentUserT") || post.includes("isSentByCurrentUserT")) continue;
+
+              const m =
+                pre.match(/imDisplayName[^\w]{1,4}([A-Z][a-zA-Z\s\.\-]{2,35})/i) ||
+                pre.match(/fromDisplayNameInToken[^\w]{1,4}([A-Z][a-zA-Z\s\.\-]{2,35})/i);
+              const sender = m ? m[1].replace(/[^\x20-\x7E]/g, "").trim() : "Colleague";
+              if (isDeepakIdentity(sender)) continue;
+
+              let chatId = "Teams Direct Chat";
+              const convMatch = (pre + post).match(/19:[a-zA-Z0-9_\-]+@[a-zA-Z0-9_\.]+/);
+              if (convMatch) chatId = convMatch[0];
+
+              const isDirectMessage =
+                chatId.includes("unq.gbl.spaces") ||
+                chatId.includes("uni01_") ||
+                pre.includes("personal_dm") ||
+                pre.includes("oneOnOne");
+
+              if (!isAddressedToDeepak({ senderName: sender, messageText: clean, isDirectMessage })) continue;
+
+              const hash = crypto.createHash("md5").update(`${sender}:::${clean}`).digest("hex");
+              if (seenHashes.has(hash)) continue;
+              seenHashes.add(hash);
+
+              clean = clean.replace(/[^\x20-\x7E\r\n]/g, "").trim();
+              if (clean.length < 4) continue;
+
+              results.push({
+                senderName: sender,
+                incomingMessage: clean,
+                chatId,
+                messageId: `teams_local_${hash.substring(0, 24)}`,
+                createdAt: item.mtime || new Date(),
+              });
+            }
+          }
+        }
+      } catch (e: any) {
+        logger.debug({ err: e?.message, file: item.file }, "Notice parsing leveldb file");
+      }
+    }
+  }
+
+  return results;
+}
+
 export function extractDesktopTeamsMessages(): Array<{
   senderName: string;
   senderEmail?: string;
@@ -434,13 +635,13 @@ export function extractDesktopZoomMessages(): Array<{
  * Ingests all desktop Teams messages directly from the running desktop app into Supabase
  */
 export async function syncFromDesktopTeamsApp(workspaceId: string): Promise<number> {
-  const { teams } = checkSystemTasks();
+  const { teams } = await checkSystemTasksAsync();
   if (!teams) {
     logger.info("Microsoft Teams is not running in system tasks; skipping desktop Teams ingestion");
     return 0;
   }
 
-  const messages = extractDesktopTeamsMessages();
+  const messages = await extractDesktopTeamsMessagesAsync();
   let count = 0;
 
   for (const m of messages) {
@@ -463,7 +664,7 @@ export async function syncFromDesktopTeamsApp(workspaceId: string): Promise<numb
  * Ingests all desktop Zoom messages directly from the running desktop app into Supabase
  */
 export async function syncFromDesktopZoomApp(workspaceId: string): Promise<number> {
-  const { zoom } = checkSystemTasks();
+  const { zoom } = await checkSystemTasksAsync();
   if (!zoom) {
     logger.info("Zoom is not running in system tasks; skipping desktop Zoom ingestion");
     return 0;

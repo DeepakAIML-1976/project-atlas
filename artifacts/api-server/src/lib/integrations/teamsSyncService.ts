@@ -63,8 +63,8 @@ export async function runTeamsSyncCycle(): Promise<SyncStatusResult> {
 
     // Desktop Teams Application Sync (when running on workstation)
     if (process.platform === "win32") {
-      const { syncFromDesktopTeamsApp, checkSystemTasks } = await import("./desktopTeamsParser.js");
-      const tasks = checkSystemTasks();
+      const { syncFromDesktopTeamsApp, checkSystemTasksAsync } = await import("./desktopTeamsParser.js");
+      const tasks = await checkSystemTasksAsync();
       if (tasks.teams) {
         let targetWorkspace = allWorkspaces.find((w) => w.name.toLowerCase().includes("deepak")) || allWorkspaces[0];
         const targetWorkspaceId = targetWorkspace?.id || "1a39970a-abf0-48c3-8b89-08b669e80bbe";
@@ -124,14 +124,14 @@ let syncDaemonTimer: NodeJS.Timeout | null = null;
 /**
  * Starts continuous background polling for all workspaces
  */
-export function startTeamsSyncDaemon(intervalMs = 4000) {
+export function startTeamsSyncDaemon(intervalMs = 30000) {
   if (syncDaemonTimer) return;
   logger.info({ intervalMs }, "[TEAMS UNIVERSAL SYNC] Starting background multi-workspace sync daemon");
 
-  // Run initial cycle after brief delay to let tables initialize
+  // Delay initial heavy LevelDB scan so Desktop App UI loads instantaneously (<100ms)
   setTimeout(() => {
     runTeamsSyncCycle().catch((e) => logger.warn({ err: e?.message }, "Initial teams sync cycle notice"));
-  }, 2000);
+  }, 18000);
 
   syncDaemonTimer = setInterval(() => {
     runTeamsSyncCycle().catch((e) => logger.warn({ err: e?.message }, "Teams sync cycle tick notice"));
