@@ -1220,9 +1220,21 @@ async function joinViaAuthenticatedTeamsWeb({
             .locator('[data-tid="closed-captions-renderer"] [data-tid="closed-caption-text"], [data-tid*="caption" i]')
             .allTextContents()
             .catch(() => []);
-          for (const raw of captionItems) {
+          const chatItems = await frame
+            .locator('[data-tid="chat-pane-message"], [data-tid="message-body"]')
+            .allTextContents()
+            .catch(() => []);
+          const combinedItems = [
+            ...captionItems.map((raw) => ({ raw, sourceChannel: "voice" })),
+            ...chatItems.map((raw) => ({ raw, sourceChannel: "chat" })),
+          ];
+          for (const { raw, sourceChannel } of combinedItems) {
             const text = (raw || "").replace(/\s+/g, " ").trim();
-            if (text.length < 12 || seenCaptions.has(text)) continue;
+            if (text.length < 10 || seenCaptions.has(text)) continue;
+            if (text.toLowerCase().includes("atlas ai assistant is active") || text.toLowerCase().includes("deepak's ai representative")) {
+              seenCaptions.add(text);
+              continue;
+            }
             seenCaptions.add(text);
             const roomActive = Date.now() - lastCaptionActivityMs < silenceWaitMs;
             lastCaptionActivityMs = Date.now();
@@ -1231,9 +1243,9 @@ async function joinViaAuthenticatedTeamsWeb({
             const evalRes = await evaluateUtteranceWithAtlas({
               workspaceId,
               liveMeetingId: meetingId,
-              speakerName: "Meeting Speaker",
+              speakerName: sourceChannel === "chat" ? "Meeting Chat Participant" : "Meeting Speaker",
               text,
-              sourceChannel: "voice",
+              sourceChannel,
               roomActive,
             });
 

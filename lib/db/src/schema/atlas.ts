@@ -326,6 +326,35 @@ export const atlasLiveMeetingsTable = pgTable(
       .$type<Array<{ id: string; text: string; status: "pending" | "covered"; coveredAt?: string | null }>>()
       .notNull()
       .default([]),
+    transcriptLog: jsonb("transcript_log")
+      .$type<
+        Array<{
+          timestamp: string;
+          speaker: string;
+          text: string;
+          channel: "voice" | "chat";
+          noteTag?: "action" | "decision" | "risk" | "technical" | null;
+        }>
+      >()
+      .notNull()
+      .default([]),
+    meetingMomSummary: jsonb("meeting_mom_summary").$type<{
+      executiveSummary: string;
+      preliminaryAnalysis: string;
+      keyDiscussionPoints: string[];
+      decisionsMade: string[];
+      actionItems: Array<{ title: string; owner: string; dueHint?: string | null }>;
+      risksAndFollowUps: string[];
+      participantsDetected: string[];
+      botResponsesSummary: string[];
+      linkedMeetingId?: string | null;
+      generatedAt: string;
+      emailedTo?: string | null;
+      emailedAt?: string | null;
+      emailDeliveryMethod?: "outlook_desktop" | "ms_graph" | "not_sent" | "failed" | null;
+      emailDeliveryError?: string | null;
+    } | null>(),
+    momEmailedAt: timestamp("mom_emailed_at", { withTimezone: true }),
     joinedAt: timestamp("joined_at", { withTimezone: true }),
     leftAt: timestamp("left_at", { withTimezone: true }),
     createdAt: createdAt(),

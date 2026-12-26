@@ -1013,6 +1013,7 @@ export async function sendOutlookEmailViaGraph(params: {
   toEmail: string;
   subject: string;
   bodyText: string;
+  bodyHtml?: string;
 }): Promise<{ success: boolean; error?: string }> {
   const { accessToken } = await getWorkspaceValidGraphToken(params.workspaceId);
   if (!accessToken) {
@@ -1028,7 +1029,9 @@ export async function sendOutlookEmailViaGraph(params: {
     body: JSON.stringify({
       message: {
         subject: params.subject,
-        body: { contentType: "Text", content: params.bodyText },
+        body: params.bodyHtml
+          ? { contentType: "HTML", content: params.bodyHtml }
+          : { contentType: "Text", content: params.bodyText },
         toRecipients: [{ emailAddress: { address: params.toEmail } }],
       },
       saveToSentItems: true,

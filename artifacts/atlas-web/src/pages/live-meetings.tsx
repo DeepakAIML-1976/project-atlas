@@ -1,12 +1,37 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock, ClipboardList } from 'lucide-react';
+import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock, ClipboardList, Mail, FileText } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
 import { BotInteractionGuidelinesPanel } from '@/components/BotInteractionGuidelinesPanel';
 import { MeetingTalkingPointsModal, type MeetingTalkingPoint } from '@/components/MeetingTalkingPointsModal';
 import { Link } from 'wouter';
 import { apiFetch } from '@/lib/api-fetch';
+
+interface TranscriptLogEntry {
+  timestamp: string;
+  speaker: string;
+  text: string;
+  channel: 'voice' | 'chat';
+  noteTag?: 'action' | 'decision' | 'risk' | 'technical' | null;
+}
+
+interface MeetingMomSummary {
+  executiveSummary: string;
+  preliminaryAnalysis: string;
+  keyDiscussionPoints: string[];
+  decisionsMade: string[];
+  actionItems: Array<{ title: string; owner: string; dueHint?: string | null }>;
+  risksAndFollowUps: string[];
+  participantsDetected: string[];
+  botResponsesSummary: string[];
+  linkedMeetingId?: string | null;
+  generatedAt: string;
+  emailedTo?: string | null;
+  emailedAt?: string | null;
+  emailDeliveryMethod?: 'outlook_desktop' | 'ms_graph' | 'not_sent' | 'failed' | null;
+  emailDeliveryError?: string | null;
+}
 
 interface LiveMeeting {
   id: string;
@@ -26,6 +51,9 @@ interface LiveMeeting {
   lastAlarmError?: string | null;
   meetingScriptNotes?: string | null;
   meetingTalkingPoints?: MeetingTalkingPoint[] | null;
+  transcriptLog?: TranscriptLogEntry[] | null;
+  meetingMomSummary?: MeetingMomSummary | null;
+  momEmailedAt?: string | null;
   joinedAt?: string | null;
   leftAt?: string | null;
   createdAt: string;
@@ -109,6 +137,8 @@ export function LiveMeetings() {
   // Live simulator transcript state
   const [speakerName, setSpeakerName] = useState('VP Projects');
   const [transcriptText, setTranscriptText] = useState('Deepak, what flange rating and material specification do you recommend for the wet sour gas line?');
+  const [momRecipientEmail, setMomRecipientEmail] = useState('deepak.paranjape@kentplc.com');
+  const [momFeedback, setMomFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [lastTranscriptResult, setLastTranscriptResult] = useState<{
     triggerDetected: boolean;
     note?: string;
@@ -357,6 +387,53 @@ export function LiveMeetings() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings', selectedMeetingId] });
+    },
+  });
+
+  const generateMomMutation = useMutation({
+    mutationFn: async (opts: { sendEmail: boolean }) => {
+      if (!selectedMeetingId) throw new Error('No meeting selected');
+      return apiFetch<{
+        success: boolean;
+        mom?: MeetingMomSummary;
+        emailed?: boolean;
+        emailDeliveryMethod?: string;
+        emailError?: string;
+      }>(`/api/atlas/live-meetings/${selectedMeetingId}/generate-mom`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sendEmail: opts.sendEmail,
+          recipientEmail: momRecipientEmail.trim() || 'deepak.paranjape@kentplc.com',
+        }),
+      });
+    },
+    onSuccess: (data, vars) => {
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings', selectedMeetingId] });
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/meetings'] });
+      if (vars.sendEmail) {
+        if (data.emailed) {
+          const via = data.emailDeliveryMethod === 'ms_graph' ? 'Microsoft 365 Graph' : 'Outlook Desktop';
+          setMomFeedback({
+            type: 'success',
+            message: `MOM & Preliminary Analysis generated, saved to Meetings (Layer 7), and emailed to ${momRecipientEmail.trim() || 'deepak.paranjape@kentplc.com'} via ${via}.`,
+          });
+        } else {
+          setMomFeedback({
+            type: 'error',
+            message: `MOM & Preliminary Analysis generated and saved to Meetings, but email delivery failed: ${data.emailError || 'Check that Outlook Desktop is open.'}`,
+          });
+        }
+      } else {
+        setMomFeedback({
+          type: 'success',
+          message: 'MOM & Preliminary Analysis compiled and saved to Live Bot, Meetings (Layer 7), and Change Control (Layer 10).',
+        });
+      }
+    },
+    onError: (err: any) => {
+      setMomFeedback({ type: 'error', message: err?.message || 'Failed to generate meeting MOM.' });
     },
   });
 
@@ -1085,6 +1162,238 @@ export function LiveMeetings() {
                   )}
                 </div>
               )}
+
+              {/* Meeting Notes, MOM & Preliminary Analysis + Email Briefing */}
+              {(() => {
+                const meetingObj = detailQuery.data.meeting;
+                const transcriptLines = Array.isArray(meetingObj.transcriptLog) ? meetingObj.transcriptLog : [];
+                const mom = meetingObj.meetingMomSummary || null;
+                return (
+                  <div style={{ marginBottom: 22, paddingTop: 6 }}>
+                    <div className="section-heading">
+                      <h2>Meeting Notes, MOM &amp; Preliminary Analysis</h2>
+                      <span>AUTO-EMAILED AFTER CALL</span>
+                    </div>
+
+                    <div
+                      style={{
+                        background: '#faf8f5',
+                        border: '1px solid #e5dfd5',
+                        borderRadius: 8,
+                        padding: '12px 14px',
+                        marginBottom: 14,
+                      }}
+                    >
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 }}>
+                        <div style={{ flex: '1 1 220px' }}>
+                          <label className="label" style={{ marginBottom: 4, fontSize: 11 }}>
+                            Send MOM &amp; Preliminary Analysis Email To
+                          </label>
+                          <input
+                            className="input"
+                            type="email"
+                            value={momRecipientEmail}
+                            onChange={(e) => setMomRecipientEmail(e.target.value)}
+                            placeholder="deepak.paranjape@kentplc.com"
+                            style={{ padding: '6px 10px', fontSize: 12 }}
+                          />
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, alignSelf: 'flex-end', flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn btn-outline"
+                            disabled={generateMomMutation.isPending}
+                            onClick={() => {
+                              setMomFeedback(null);
+                              generateMomMutation.mutate({ sendEmail: false });
+                            }}
+                            style={{ fontSize: 12, padding: '6px 10px' }}
+                          >
+                            <FileText size={13} />
+                            {generateMomMutation.isPending ? 'Analyzing…' : 'Generate MOM'}
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            disabled={generateMomMutation.isPending}
+                            onClick={() => {
+                              setMomFeedback(null);
+                              generateMomMutation.mutate({ sendEmail: true });
+                            }}
+                            style={{ fontSize: 12, padding: '6px 12px' }}
+                          >
+                            <Mail size={13} />
+                            {generateMomMutation.isPending ? 'Generating & Sending…' : 'Generate & Email Briefing'}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div style={{ fontSize: 11, color: '#6b7280' }}>
+                        Captured transcript lines: <strong>{transcriptLines.length}</strong> • Triggers logged:{' '}
+                        <strong>{detailQuery.data.triggers.length}</strong> • Automatically compiles and emails you when a live Teams call ends.
+                      </div>
+
+                      {momFeedback && (
+                        <div
+                          style={{
+                            marginTop: 10,
+                            padding: '8px 10px',
+                            borderRadius: 6,
+                            fontSize: 12,
+                            background: momFeedback.type === 'success' ? '#f0fdf4' : '#fef2f2',
+                            border: `1px solid ${momFeedback.type === 'success' ? '#bbf7d0' : '#fecaca'}`,
+                            color: momFeedback.type === 'success' ? '#166534' : '#991b1b',
+                          }}
+                        >
+                          {momFeedback.message}
+                        </div>
+                      )}
+
+                      {mom && (
+                        <div style={{ marginTop: 14, display: 'flex', flexDirection: 'column', gap: 12 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
+                            <span style={{ fontSize: 11, color: '#6b7280' }}>
+                              Compiled: {new Date(mom.generatedAt).toLocaleString()}
+                            </span>
+                            {mom.emailedAt ? (
+                              <span className="badge green" style={{ fontSize: 11 }}>
+                                ✓ Emailed to {mom.emailedTo} ({mom.emailDeliveryMethod === 'ms_graph' ? 'MS Graph' : 'Outlook'})
+                              </span>
+                            ) : mom.emailDeliveryMethod === 'failed' ? (
+                              <span className="badge red" style={{ fontSize: 11 }}>
+                                ⚠ Email failed: {mom.emailDeliveryError || 'Check Outlook'}
+                              </span>
+                            ) : (
+                              <span className="badge" style={{ fontSize: 11 }}>Saved locally (not emailed yet)</span>
+                            )}
+                          </div>
+
+                          <div
+                            style={{
+                              background: '#fff7ed',
+                              borderLeft: '4px solid #c65131',
+                              borderRadius: 6,
+                              padding: '10px 12px',
+                            }}
+                          >
+                            <div style={{ fontSize: 11, fontWeight: 700, textTransform: 'uppercase', color: '#9a3412', marginBottom: 4 }}>
+                              Preliminary Engineering &amp; Executive Analysis for Deepak
+                            </div>
+                            <div style={{ fontSize: 12.5, lineHeight: 1.55, color: '#431407', whiteSpace: 'pre-line' }}>
+                              {mom.preliminaryAnalysis}
+                            </div>
+                          </div>
+
+                          <div>
+                            <div style={{ fontSize: 12, fontWeight: 700, color: '#111827', marginBottom: 4 }}>Executive Summary</div>
+                            <div style={{ fontSize: 12.5, color: '#374151', lineHeight: 1.55 }}>{mom.executiveSummary}</div>
+                          </div>
+
+                          {mom.keyDiscussionPoints.length > 0 && (
+                            <div>
+                              <div style={{ fontSize: 12, fontWeight: 700, color: '#111827', marginBottom: 4 }}>Key Discussion Points</div>
+                              <ul style={{ margin: '0 0 0 18px', padding: 0, fontSize: 12, color: '#374151', lineHeight: 1.5 }}>
+                                {mom.keyDiscussionPoints.map((pt, idx) => (
+                                  <li key={idx} style={{ marginBottom: 3 }}>{pt}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {mom.decisionsMade.length > 0 && (
+                            <div>
+                              <div style={{ fontSize: 12, fontWeight: 700, color: '#111827', marginBottom: 4 }}>Decisions Confirmed</div>
+                              <ul style={{ margin: '0 0 0 18px', padding: 0, fontSize: 12, color: '#166534', lineHeight: 1.5 }}>
+                                {mom.decisionsMade.map((d, idx) => (
+                                  <li key={idx} style={{ marginBottom: 3 }}>{d}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+
+                          {mom.actionItems.length > 0 && (
+                            <div>
+                              <div style={{ fontSize: 12, fontWeight: 700, color: '#111827', marginBottom: 4 }}>Action Items ({mom.actionItems.length})</div>
+                              <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                                {mom.actionItems.map((act, idx) => (
+                                  <div
+                                    key={idx}
+                                    style={{
+                                      background: '#fff',
+                                      border: '1px solid #e5dfd5',
+                                      borderRadius: 5,
+                                      padding: '6px 10px',
+                                      fontSize: 12,
+                                      display: 'flex',
+                                      justifyContent: 'space-between',
+                                      gap: 8,
+                                      flexWrap: 'wrap',
+                                    }}
+                                  >
+                                    <span style={{ color: '#111827' }}>{act.title}</span>
+                                    <span style={{ color: '#c65131', fontWeight: 600, fontSize: 11 }}>
+                                      {act.owner}{act.dueHint ? ` · ${act.dueHint}` : ''}
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {mom.risksAndFollowUps.length > 0 && (
+                            <div>
+                              <div style={{ fontSize: 12, fontWeight: 700, color: '#991b1b', marginBottom: 4 }}>Risks, Open Questions &amp; Escalations</div>
+                              <ul style={{ margin: '0 0 0 18px', padding: 0, fontSize: 12, color: '#7f1d1d', lineHeight: 1.5 }}>
+                                {mom.risksAndFollowUps.map((r, idx) => (
+                                  <li key={idx} style={{ marginBottom: 3 }}>{r}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {transcriptLines.length > 0 && (
+                        <details style={{ marginTop: 12 }}>
+                          <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 600, color: '#475569' }}>
+                            View Live Captured Transcript ({transcriptLines.length} line{transcriptLines.length === 1 ? '' : 's'})
+                          </summary>
+                          <div
+                            style={{
+                              marginTop: 8,
+                              maxHeight: 210,
+                              overflowY: 'auto',
+                              background: '#fff',
+                              border: '1px solid #e5dfd5',
+                              borderRadius: 6,
+                              padding: '8px 10px',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 6,
+                            }}
+                          >
+                            {transcriptLines.map((line, idx) => (
+                              <div key={idx} style={{ fontSize: 11.5, lineHeight: 1.45, color: '#374151' }}>
+                                <strong>{line.speaker}</strong>{' '}
+                                <span style={{ color: '#9ca3af' }}>[{line.channel}]</span>
+                                {line.noteTag && (
+                                  <span
+                                    className={`badge ${line.noteTag === 'action' ? 'blue' : line.noteTag === 'decision' ? 'green' : line.noteTag === 'risk' ? 'red' : ''}`}
+                                    style={{ marginLeft: 5, fontSize: 9.5, padding: '1px 5px' }}
+                                  >
+                                    {line.noteTag.toUpperCase()}
+                                  </span>
+                                )}
+                                : {line.text}
+                              </div>
+                            ))}
+                          </div>
+                        </details>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Recorded Triggers list */}
               <div className="section-heading">

@@ -94,7 +94,11 @@ import {
   workspaceContext,
 } from "../lib/atlas";
 import { extractCorrectionKnowledgeUnit } from "../lib/atlasAI";
-import { normalizeTalkingPoints, processLiveTranscriptChunk } from "../lib/atlasMeetingBot";
+import {
+  generateAndEmailMeetingBriefing,
+  normalizeTalkingPoints,
+  processLiveTranscriptChunk,
+} from "../lib/atlasMeetingBot";
 import { processIncomingEmail, regenerateEmailDraft } from "../lib/atlasEmailIngest.js";
 import { getLLMConfig } from "../lib/atlasLLM.js";
 import { TOP_100_HEURISTICS } from "../lib/top100HeuristicsData";
@@ -2453,13 +2457,46 @@ router.get("/atlas/live-meetings/:id", async (req, res): Promise<void> => {
     )
     .orderBy(desc(atlasMeetingTriggersTable.createdAt));
 
+  const summaryPreview = meeting.meetingMomSummary?.executiveSummary
+    ? meeting.meetingMomSummary.executiveSummary
+    : Array.isArray(meeting.transcriptLog) && meeting.transcriptLog.length > 0
+      ? `${meeting.transcriptLog.length} transcript line(s) captured. Click 'Generate & Email Briefing' to compile MOM & Preliminary Analysis.`
+      : "Automatic transcript, MOM & preliminary analysis capture active.";
+
   res.json(
     GetLiveMeetingDetailResponse.parse({
       meeting,
       triggers,
-      notes: "Automatic transcript & action item logging active.",
+      notes: summaryPreview,
     }),
   );
+});
+
+router.post("/atlas/live-meetings/:id/generate-mom", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+  if (!requireSharedWrite(context, res)) return;
+
+  const { id } = req.params;
+  const sendEmail = req.body?.sendEmail !== false;
+  const recipientEmail =
+    typeof req.body?.recipientEmail === "string" && req.body.recipientEmail.trim()
+      ? req.body.recipientEmail.trim()
+      : context.ownerEmail;
+
+  const result = await generateAndEmailMeetingBriefing(context.workspaceId, id, {
+    recipientEmail,
+    sendEmail,
+    forceRegenerate: true,
+  });
+
+  if (!result.success) {
+    res.status(404).json({ error: result.error || "Could not generate meeting MOM." });
+    return;
+  }
+
+  await activity(context.workspaceId, context.userId, "generated_meeting_mom", "live_meeting", id);
+  res.json(result);
 });
 
 router.patch("/atlas/live-meetings/:id/talking-points", async (req, res): Promise<void> => {
@@ -2578,6 +2615,24 @@ router.patch("/atlas/live-meetings/:id/status", async (req, res): Promise<void> 
   }
 
   await activity(context.workspaceId, context.userId, "updated_status", "live_meeting", id);
+
+  // When a live meeting ends ('left'), automatically generate MOM + Preliminary Analysis & email Deepak if transcript/triggers exist
+  if (parsed.data.botStatus === "left" && !updated.momEmailedAt) {
+    const hasTranscript = Array.isArray(updated.transcriptLog) && updated.transcriptLog.length > 0;
+    const triggersCount = await db
+      .select({ id: atlasMeetingTriggersTable.id })
+      .from(atlasMeetingTriggersTable)
+      .where(eq(atlasMeetingTriggersTable.liveMeetingId, id))
+      .limit(1);
+    if (hasTranscript || triggersCount.length > 0) {
+      void generateAndEmailMeetingBriefing(context.workspaceId, id, {
+        recipientEmail: context.ownerEmail,
+        sendEmail: true,
+      }).catch((err: any) => {
+        logger.warn({ err: err?.message, meetingId: id }, "Post-meeting auto-MOM email warning");
+      });
+    }
+  }
 
   res.json(updated);
 });

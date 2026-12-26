@@ -899,6 +899,9 @@ export const GetLiveMeetingsResponse = zod.object({
   "lastAlarmError": zod.string().nullish(),
   "meetingScriptNotes": zod.string().nullish(),
   "meetingTalkingPoints": zod.array(MeetingTalkingPointSchema).nullish(),
+  "transcriptLog": zod.array(zod.any()).nullish(),
+  "meetingMomSummary": zod.any().nullish(),
+  "momEmailedAt": zod.coerce.date().nullish(),
   "joinedAt": zod.coerce.date().nullish(),
   "leftAt": zod.coerce.date().nullish(),
   "createdAt": zod.coerce.date()
@@ -939,6 +942,9 @@ export const CreateLiveMeetingResponse = zod.object({
   "botDisplayName": zod.string(),
   "meetingScriptNotes": zod.string().nullish(),
   "meetingTalkingPoints": zod.array(MeetingTalkingPointSchema).nullish(),
+  "transcriptLog": zod.array(zod.any()).nullish(),
+  "meetingMomSummary": zod.any().nullish(),
+  "momEmailedAt": zod.coerce.date().nullish(),
   "joinedAt": zod.coerce.date().nullish(),
   "leftAt": zod.coerce.date().nullish(),
   "createdAt": zod.coerce.date()
@@ -971,6 +977,9 @@ export const GetLiveMeetingDetailResponse = zod.object({
   "lastAlarmError": zod.string().nullish(),
   "meetingScriptNotes": zod.string().nullish(),
   "meetingTalkingPoints": zod.array(MeetingTalkingPointSchema).nullish(),
+  "transcriptLog": zod.array(zod.any()).nullish(),
+  "meetingMomSummary": zod.any().nullish(),
+  "momEmailedAt": zod.coerce.date().nullish(),
   "joinedAt": zod.coerce.date().nullish(),
   "leftAt": zod.coerce.date().nullish(),
   "createdAt": zod.coerce.date()

@@ -1,6 +1,7 @@
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import {
   atlasActionsTable,
+  atlasChangeControlTable,
   atlasDelegationRulesTable,
   atlasLiveMeetingsTable,
   atlasMeetingTriggersTable,
@@ -15,6 +16,95 @@ import {
 } from "./meetingGuidelines.js";
 import { getLLMConfig } from "./atlasLLM.js";
 import { tokenizeEngineeringText } from "./knowledgeHubEngine.js";
+import { sendOutlookDesktopEmail } from "./integrations/outlookDesktop.js";
+import { sendOutlookEmailViaGraph } from "./integrations/msGraph.js";
+
+export interface TranscriptLogEntry {
+  timestamp: string;
+  speaker: string;
+  text: string;
+  channel: "voice" | "chat";
+  noteTag?: "action" | "decision" | "risk" | "technical" | null;
+}
+
+export interface MeetingMomSummary {
+  executiveSummary: string;
+  preliminaryAnalysis: string;
+  keyDiscussionPoints: string[];
+  decisionsMade: string[];
+  actionItems: Array<{ title: string; owner: string; dueHint?: string | null }>;
+  risksAndFollowUps: string[];
+  participantsDetected: string[];
+  botResponsesSummary: string[];
+  linkedMeetingId?: string | null;
+  generatedAt: string;
+  emailedTo?: string | null;
+  emailedAt?: string | null;
+  emailDeliveryMethod?: "outlook_desktop" | "ms_graph" | "not_sent" | "failed" | null;
+  emailDeliveryError?: string | null;
+}
+
+function detectTranscriptNoteTag(text: string): TranscriptLogEntry["noteTag"] {
+  if (
+    /\b(action item|todo|to-do|assigned to|will send|will issue|please share|follow up|follow-up|by monday|by tuesday|by wednesday|by thursday|by friday|by tomorrow|need to issue|will submit|prepare and send)\b/i.test(
+      text,
+    )
+  ) {
+    return "action";
+  }
+  if (/\b(decided|agreed|approved|confirmed|finalized|we will go with|resolved to|accepted|sign off|signed off)\b/i.test(text)) {
+    return "decision";
+  }
+  if (/\b(risk|delay|on hold|hold point|deviation|clash|concern|blocker|critical|variation order|change order|\bvo\b|\bmoc\b|\brfi\b|\btq\b|overpressure|corrosion|safety)\b/i.test(text)) {
+    return "risk";
+  }
+  if (/\b(asme|b31\.3|b16\.5|api\s?\d+|nace|astm|flange|piping|valve|stress|cii|caesar|isometric|reactor|emulsion|flare|nozzle|spec|rev\s?[a-z0-9])\b/i.test(text)) {
+    return "technical";
+  }
+  return null;
+}
+
+async function ensureLinkedAtlasMeeting(
+  workspaceId: string,
+  liveMeeting: typeof atlasLiveMeetingsTable.$inferSelect,
+  participants: string[],
+): Promise<string> {
+  const existing = await db
+    .select()
+    .from(atlasMeetingsTable)
+    .where(and(eq(atlasMeetingsTable.workspaceId, workspaceId), eq(atlasMeetingsTable.title, liveMeeting.meetingTitle)))
+    .limit(1);
+
+  if (existing[0]) {
+    const mergedParticipants = Array.from(
+      new Set([...(Array.isArray(existing[0].participants) ? existing[0].participants : []), ...participants]),
+    ).slice(0, 30);
+    if (mergedParticipants.length > (existing[0].participants?.length || 0)) {
+      await db
+        .update(atlasMeetingsTable)
+        .set({ participants: mergedParticipants })
+        .where(eq(atlasMeetingsTable.id, existing[0].id))
+        .catch(() => {});
+    }
+    return existing[0].id;
+  }
+
+  const [created] = await db
+    .insert(atlasMeetingsTable)
+    .values({
+      workspaceId,
+      creatorId: "user_deepak_sme",
+      title: liveMeeting.meetingTitle,
+      scheduledAt: liveMeeting.scheduledAt ?? new Date(),
+      participants: Array.from(new Set(["Deepak Paranjape", ...participants])).slice(0, 30),
+      agenda: liveMeeting.meetingScriptNotes || `Live ${liveMeeting.platform.toUpperCase()} meeting attended by Atlas AI Representative.`,
+      notes: "Live meeting capture in progress...",
+      participantsInformed: liveMeeting.postDisclosure !== false,
+    })
+    .returning();
+
+  return created.id;
+}
 
 export interface MeetingTalkingPoint {
   id: string;
@@ -515,29 +605,70 @@ export async function processLiveTranscriptChunk(
     triggeredAlert = alert;
   }
 
-  // Action item & note logger
-  if (
-    lowerText.includes("action item") ||
-    lowerText.includes("todo") ||
-    lowerText.includes("assigned to")
-  ) {
-    extractedNote = `Action Item logged from ${speakerName}: "${cleanText}"`;
-
-    const meetings = await db
-      .select()
-      .from(atlasMeetingsTable)
-      .where(eq(atlasMeetingsTable.workspaceId, workspaceId))
-      .limit(1);
-
-    if (meetings[0]) {
-      await db.insert(atlasActionsTable).values({
-        workspaceId,
-        meetingId: meetings[0].id,
-        title: `Live Meeting Action (${speakerName}): ${cleanText.slice(0, 200)}`,
-        owner: speakerName,
-        status: "open",
-      });
+  // 1. Always append this utterance into the rolling live transcript log for MOM & Preliminary Analysis
+  const noteTag = detectTranscriptNoteTag(cleanText);
+  if (meeting && cleanText.length >= 4) {
+    const existingLog: TranscriptLogEntry[] = Array.isArray(meeting.transcriptLog)
+      ? (meeting.transcriptLog as TranscriptLogEntry[])
+      : [];
+    const newEntry: TranscriptLogEntry = {
+      timestamp: new Date().toISOString(),
+      speaker: speakerName || "Meeting Participant",
+      text: cleanText,
+      channel: sourceChannel,
+      noteTag,
+    };
+    const updatedLog = [...existingLog, newEntry].slice(-500);
+    try {
+      await db
+        .update(atlasLiveMeetingsTable)
+        .set({ transcriptLog: updatedLog })
+        .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)));
+      (meeting as any).transcriptLog = updatedLog;
+    } catch {
+      // Non-fatal
     }
+  }
+
+  // 2. Real-time structured note & action item capture (creates linked Meetings record automatically if needed)
+  if (meeting && (noteTag === "action" || noteTag === "decision" || noteTag === "risk")) {
+    const tagLabel =
+      noteTag === "action"
+        ? "Action Item logged"
+        : noteTag === "decision"
+          ? "Decision captured"
+          : "Risk / Technical Flag noted";
+    extractedNote = `${tagLabel} (${speakerName}): "${cleanText}"`;
+
+    try {
+      const linkedMeetingId = await ensureLinkedAtlasMeeting(workspaceId, meeting, [speakerName]);
+      if (noteTag === "action") {
+        const actionTitle = `${cleanText.slice(0, 220)}`;
+        const existingActions = await db
+          .select({ title: atlasActionsTable.title })
+          .from(atlasActionsTable)
+          .where(and(eq(atlasActionsTable.workspaceId, workspaceId), eq(atlasActionsTable.meetingId, linkedMeetingId)));
+        const alreadyLogged = existingActions.some(
+          (a) => a.title.trim().toLowerCase() === actionTitle.trim().toLowerCase(),
+        );
+        if (!alreadyLogged) {
+          // Extract named owner if "assigned to <Name>" appears, else default to speaker
+          const assignedMatch = cleanText.match(/\bassigned to\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/);
+          const owner = assignedMatch?.[1]?.trim() || speakerName || "Deepak Paranjape";
+          await db.insert(atlasActionsTable).values({
+            workspaceId,
+            meetingId: linkedMeetingId,
+            title: actionTitle,
+            owner,
+            status: "open",
+          });
+        }
+      }
+    } catch {
+      // Non-fatal
+    }
+  } else if (cleanText.length >= 12) {
+    extractedNote = `Transcript line recorded (${speakerName}${noteTag ? ` · ${noteTag}` : ""}).`;
   }
 
   return {
@@ -555,5 +686,545 @@ export async function processLiveTranscriptChunk(
     voiceConfig,
     triggeredAlert,
     extractedNote,
+  };
+}
+
+function escapeHtml(str: string): string {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function formatMomMarkdown(meetingTitle: string, scheduledAt: Date | null, mom: MeetingMomSummary): string {
+  const dateLabel = scheduledAt ? new Date(scheduledAt).toLocaleString() : new Date(mom.generatedAt).toLocaleString();
+  const lines: string[] = [
+    `# Minutes of Meeting & Preliminary Analysis — ${meetingTitle}`,
+    `Date: ${dateLabel}`,
+    mom.participantsDetected.length > 0 ? `Participants Observed: ${mom.participantsDetected.join(", ")}` : "",
+    "",
+    "## Preliminary Analysis for Deepak",
+    mom.preliminaryAnalysis,
+    "",
+    "## Executive Summary",
+    mom.executiveSummary,
+    "",
+    "## Key Discussion Points",
+    ...(mom.keyDiscussionPoints.length > 0
+      ? mom.keyDiscussionPoints.map((p) => `- ${p}`)
+      : ["- No major technical discussion points captured."]),
+    "",
+    "## Decisions Confirmed",
+    ...(mom.decisionsMade.length > 0
+      ? mom.decisionsMade.map((d) => `- ${d}`)
+      : ["- No formal decisions recorded in this session."]),
+    "",
+    "## Action Items",
+    ...(mom.actionItems.length > 0
+      ? mom.actionItems.map((a) => `- [${a.owner}] ${a.title}${a.dueHint ? ` (Target: ${a.dueHint})` : ""}`)
+      : ["- No explicit action items detected."]),
+    "",
+    "## Risks, Open Questions & Follow-Ups",
+    ...(mom.risksAndFollowUps.length > 0
+      ? mom.risksAndFollowUps.map((r) => `- ${r}`)
+      : ["- No critical risks or escalations flagged."]),
+  ];
+  if (mom.botResponsesSummary.length > 0) {
+    lines.push("", "## AI Representative Replies & Delivered Points", ...mom.botResponsesSummary.map((b) => `- ${b}`));
+  }
+  return lines.filter((l) => l !== undefined).join("\n");
+}
+
+function formatMomHtmlEmail(
+  meetingTitle: string,
+  scheduledAt: Date | null,
+  mom: MeetingMomSummary,
+  transcript: TranscriptLogEntry[],
+): string {
+  const dateLabel = scheduledAt ? new Date(scheduledAt).toLocaleString() : new Date(mom.generatedAt).toLocaleString();
+  const renderList = (items: string[], emptyMsg: string) =>
+    items.length > 0
+      ? `<ul style="margin:6px 0 0 18px;padding:0;color:#1f2937;line-height:1.55;">${items
+          .map((i) => `<li style="margin-bottom:5px;">${escapeHtml(i)}</li>`)
+          .join("")}</ul>`
+      : `<p style="margin:6px 0 0;color:#6b7280;font-style:italic;font-size:13px;">${escapeHtml(emptyMsg)}</p>`;
+
+  const actionsHtml =
+    mom.actionItems.length > 0
+      ? `<table style="width:100%;border-collapse:collapse;margin-top:8px;font-size:13px;">
+          <thead>
+            <tr style="background:#f3efe8;text-align:left;">
+              <th style="padding:8px 10px;border:1px solid #e5ddd0;">Action Item</th>
+              <th style="padding:8px 10px;border:1px solid #e5ddd0;width:150px;">Owner</th>
+              <th style="padding:8px 10px;border:1px solid #e5ddd0;width:120px;">Target / Due</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${mom.actionItems
+              .map(
+                (a) => `<tr>
+                  <td style="padding:8px 10px;border:1px solid #e5ddd0;color:#111827;">${escapeHtml(a.title)}</td>
+                  <td style="padding:8px 10px;border:1px solid #e5ddd0;color:#374151;font-weight:600;">${escapeHtml(a.owner)}</td>
+                  <td style="padding:8px 10px;border:1px solid #e5ddd0;color:#6b7280;">${escapeHtml(a.dueHint || "TBD")}</td>
+                </tr>`,
+              )
+              .join("")}
+          </tbody>
+        </table>`
+      : `<p style="margin:6px 0 0;color:#6b7280;font-style:italic;font-size:13px;">No explicit action items detected.</p>`;
+
+  const transcriptExcerpt = transcript.slice(-15);
+  const transcriptHtml =
+    transcriptExcerpt.length > 0
+      ? `<div style="margin-top:20px;padding-top:14px;border-top:1px solid #e5ddd0;">
+          <h3 style="margin:0 0 8px;font-size:13px;text-transform:uppercase;letter-spacing:0.06em;color:#6b7280;">Captured Transcript Excerpt (${transcript.length} total line${transcript.length === 1 ? "" : "s"})</h3>
+          <div style="background:#faf8f5;border:1px solid #ece5da;border-radius:6px;padding:10px 12px;font-size:12px;color:#374151;line-height:1.5;">
+            ${transcriptExcerpt
+              .map(
+                (t) =>
+                  `<div style="margin-bottom:5px;"><strong>${escapeHtml(t.speaker)}</strong> <span style="color:#9ca3af;">[${escapeHtml(t.channel)}]</span>: ${escapeHtml(t.text)}</div>`,
+              )
+              .join("")}
+          </div>
+        </div>`
+      : "";
+
+  return `<!DOCTYPE html>
+<html>
+<body style="margin:0;padding:20px;background:#f5f1e9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;color:#1f2937;">
+  <div style="max-width:720px;margin:0 auto;background:#ffffff;border:1px solid #e5ddd0;border-radius:10px;overflow:hidden;">
+    <div style="background:#292538;color:#ffffff;padding:20px 24px;">
+      <div style="font-size:11px;letter-spacing:0.12em;text-transform:uppercase;color:#e4af7d;font-weight:700;">Project Atlas · Post-Meeting Executive Briefing</div>
+      <h1 style="margin:6px 0 4px;font-size:20px;font-weight:700;color:#ffffff;">${escapeHtml(meetingTitle)}</h1>
+      <div style="font-size:12px;color:#d1d5db;">${escapeHtml(dateLabel)}${mom.participantsDetected.length > 0 ? ` &nbsp;•&nbsp; Participants: ${escapeHtml(mom.participantsDetected.join(", "))}` : ""}</div>
+    </div>
+
+    <div style="padding:22px 24px;">
+      <div style="background:#fff7ed;border-left:4px solid #c65131;border-radius:6px;padding:14px 16px;margin-bottom:20px;">
+        <div style="font-size:12px;font-weight:700;text-transform:uppercase;letter-spacing:0.06em;color:#9a3412;margin-bottom:6px;">Preliminary Engineering &amp; Executive Analysis for Deepak</div>
+        <div style="font-size:14px;line-height:1.6;color:#431407;white-space:pre-line;">${escapeHtml(mom.preliminaryAnalysis)}</div>
+      </div>
+
+      <h2 style="margin:0 0 6px;font-size:15px;color:#111827;border-bottom:1px solid #eee7dc;padding-bottom:4px;">Executive Summary</h2>
+      <p style="margin:6px 0 18px;font-size:14px;line-height:1.6;color:#374151;">${escapeHtml(mom.executiveSummary)}</p>
+
+      <h2 style="margin:0 0 6px;font-size:15px;color:#111827;border-bottom:1px solid #eee7dc;padding-bottom:4px;">Key Discussion Points</h2>
+      <div style="margin-bottom:18px;font-size:14px;">${renderList(mom.keyDiscussionPoints, "No key technical points recorded.")}</div>
+
+      <h2 style="margin:0 0 6px;font-size:15px;color:#111827;border-bottom:1px solid #eee7dc;padding-bottom:4px;">Decisions Confirmed</h2>
+      <div style="margin-bottom:18px;font-size:14px;">${renderList(mom.decisionsMade, "No formal decisions confirmed during this call.")}</div>
+
+      <h2 style="margin:0 0 6px;font-size:15px;color:#111827;border-bottom:1px solid #eee7dc;padding-bottom:4px;">Action Items</h2>
+      <div style="margin-bottom:18px;">${actionsHtml}</div>
+
+      <h2 style="margin:0 0 6px;font-size:15px;color:#111827;border-bottom:1px solid #eee7dc;padding-bottom:4px;">Risks, Open Questions &amp; Escalations</h2>
+      <div style="margin-bottom:18px;font-size:14px;">${renderList(mom.risksAndFollowUps, "No critical risks or escalations flagged.")}</div>
+
+      ${
+        mom.botResponsesSummary.length > 0
+          ? `<h2 style="margin:0 0 6px;font-size:15px;color:#111827;border-bottom:1px solid #eee7dc;padding-bottom:4px;">What Your AI Representative Replied / Covered</h2>
+             <div style="margin-bottom:18px;font-size:13px;">${renderList(mom.botResponsesSummary, "")}</div>`
+          : ""
+      }
+
+      ${transcriptHtml}
+    </div>
+
+    <div style="background:#faf8f5;border-top:1px solid #ece5da;padding:12px 24px;font-size:11px;color:#6b7280;">
+      Generated automatically by <strong>Project Atlas AI Representative</strong> • Saved to Meetings (Layer 7) &amp; Change Control / MOM Register (Layer 10).
+    </div>
+  </div>
+</body>
+</html>`;
+}
+
+export async function generateAndEmailMeetingBriefing(
+  workspaceId: string,
+  liveMeetingId: string,
+  options: {
+    recipientEmail?: string;
+    sendEmail?: boolean;
+    forceRegenerate?: boolean;
+  } = {},
+): Promise<{
+  success: boolean;
+  mom?: MeetingMomSummary;
+  emailed?: boolean;
+  emailDeliveryMethod?: string;
+  emailError?: string;
+  error?: string;
+}> {
+  const [meeting] = await db
+    .select()
+    .from(atlasLiveMeetingsTable)
+    .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)))
+    .limit(1);
+
+  if (!meeting) {
+    return { success: false, error: "Live meeting session not found." };
+  }
+
+  const [prefRows, triggers] = await Promise.all([
+    db
+      .select({ ownerEmail: atlasTwinPreferencesTable.ownerEmail })
+      .from(atlasTwinPreferencesTable)
+      .where(eq(atlasTwinPreferencesTable.workspaceId, workspaceId))
+      .limit(1),
+    db
+      .select()
+      .from(atlasMeetingTriggersTable)
+      .where(
+        and(
+          eq(atlasMeetingTriggersTable.liveMeetingId, liveMeetingId),
+          eq(atlasMeetingTriggersTable.workspaceId, workspaceId),
+        ),
+      )
+      .orderBy(desc(atlasMeetingTriggersTable.createdAt)),
+  ]);
+
+  const ownerEmail =
+    options.recipientEmail?.trim() ||
+    (meeting.botDisplayName && meeting.botDisplayName.includes("@") ? meeting.botDisplayName : "") ||
+    prefRows[0]?.ownerEmail ||
+    "deepak.paranjape@kentplc.com";
+
+  const transcript: TranscriptLogEntry[] = Array.isArray(meeting.transcriptLog)
+    ? (meeting.transcriptLog as TranscriptLogEntry[])
+    : [];
+  const talkingPoints = normalizeTalkingPoints(meeting.meetingTalkingPoints);
+
+  // Merge speakers from both rolling transcript & triggers
+  const participantSet = new Set<string>();
+  for (const t of transcript) {
+    if (t.speaker && t.speaker.trim()) participantSet.add(t.speaker.trim());
+  }
+  for (const tr of triggers) {
+    if (tr.speakerName && tr.speakerName.trim()) participantSet.add(tr.speakerName.trim());
+  }
+  const participantsDetected = Array.from(participantSet).slice(0, 25);
+
+  const botResponsesSummary = triggers.map(
+    (tr) =>
+      `[${tr.outputMode.toUpperCase()} · ${tr.humanAlertStatus === "auto_delivered" ? "Delivered" : "Escalated"}] Q (${tr.speakerName || "Speaker"}): "${tr.questionAsked.slice(0, 120)}" → "${tr.twinProposedResponse.slice(0, 180)}"`,
+  );
+
+  // Build deterministic baseline MOM so we always have reliable output even without LLM
+  const actionEntries = transcript.filter((t) => t.noteTag === "action");
+  const decisionEntries = transcript.filter((t) => t.noteTag === "decision");
+  const riskEntries = transcript.filter((t) => t.noteTag === "risk");
+  const technicalEntries = transcript.filter((t) => t.noteTag === "technical");
+
+  let executiveSummary =
+    transcript.length > 0 || triggers.length > 0
+      ? `Attended "${meeting.meetingTitle}" (${transcript.length} transcript line(s) captured, ${triggers.length} direct trigger(s) processed). ${
+          technicalEntries.length > 0
+            ? `Discussion focused on engineering topics including: ${technicalEntries[0].text.slice(0, 160)}.`
+            : transcript[0]
+              ? `Key discussion opened with ${transcript[0].speaker}: "${transcript[0].text.slice(0, 160)}".`
+              : ""
+        }`
+      : `Session "${meeting.meetingTitle}" was monitored by Atlas AI Representative with no spoken transcript or chat prompts recorded.`;
+
+  let preliminaryAnalysis =
+    transcript.length > 0 || triggers.length > 0
+      ? [
+          `1. Immediate Takeaways: ${triggers.length} direct question(s) addressed to Deepak (${triggers.filter((t) => t.humanAlertStatus !== "auto_delivered").length} escalated to your Executive Inbox for human sign-off).`,
+          riskEntries.length > 0
+            ? `2. Watch-Outs & Risks: ${riskEntries.length} risk/change-control flag(s) surfaced — verify design basis, code compliance, and commercial/schedule impact before formal commitment.`
+            : `2. Technical Alignment: No unmitigated blockers or unauthorized commercial commitments were made during the call.`,
+          actionEntries.length > 0
+            ? `3. Recommended Next Step: Review the ${actionEntries.length} captured action item(s) below and confirm target dates with the responsible leads.`
+            : `3. Recommended Next Step: Review the discussion notes and confirm if any follow-up email or technical clarification is needed.`,
+        ].join("\n")
+      : `No spoken captions or chat prompts were detected in this session. Verify that Live Captions are enabled in Teams if the meeting had active voice discussion.`;
+
+  let keyDiscussionPoints: string[] = [
+    ...technicalEntries.map((t) => `${t.speaker}: ${t.text}`),
+    ...transcript
+      .filter((t) => !t.noteTag && t.text.length >= 25)
+      .slice(0, 5)
+      .map((t) => `${t.speaker}: ${t.text}`),
+  ].slice(0, 8);
+
+  let decisionsMade: string[] = decisionEntries.map((d) => `${d.speaker}: ${d.text}`).slice(0, 6);
+
+  let actionItems: Array<{ title: string; owner: string; dueHint?: string | null }> = actionEntries.map((a) => {
+    const assignedMatch = a.text.match(/\bassigned to\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/);
+    const dueMatch = a.text.match(/\bby\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday|tomorrow|end of week|eow|next week|\d{1,2}\s+[a-z]+)/i);
+    return {
+      title: a.text.slice(0, 220),
+      owner: assignedMatch?.[1]?.trim() || a.speaker || "Deepak Paranjape",
+      dueHint: dueMatch?.[1] ? dueMatch[1] : null,
+    };
+  });
+
+  let risksAndFollowUps: string[] = [
+    ...riskEntries.map((r) => `${r.speaker}: ${r.text}`),
+    ...triggers
+      .filter((tr) => tr.humanAlertStatus !== "auto_delivered")
+      .map((tr) => `Escalated for Deepak's review (${tr.speakerName || "Speaker"}): "${tr.questionAsked.slice(0, 150)}"`),
+  ].slice(0, 8);
+
+  // Use configured LLM (DeepSeek / OpenAI / Gemini / Ollama) for rich executive MOM + Preliminary Engineering Analysis
+  const llm = getLLMConfig();
+  if (llm.isConfigured && llm.client && (transcript.length > 0 || triggers.length > 0)) {
+    try {
+      const transcriptBlock = transcript
+        .slice(-120)
+        .map((t) => `[${t.channel}] ${t.speaker}: ${t.text}`)
+        .join("\n");
+      const triggersBlock = triggers
+        .slice(0, 20)
+        .map(
+          (tr) =>
+            `- Speaker: ${tr.speakerName || "Unknown"} | Asked: "${tr.questionAsked}" | Bot (${tr.outputMode}, ${tr.humanAlertStatus}): "${tr.twinProposedResponse}"`,
+        )
+        .join("\n");
+      const talkingPtsBlock =
+        talkingPoints.length > 0
+          ? talkingPoints.map((p, i) => `${i + 1}. [${p.status.toUpperCase()}] ${p.text}`).join("\n")
+          : "";
+
+      const llmRes = await llm.client.chat.completions.create({
+        model: llm.model,
+        max_tokens: 1200,
+        temperature: 0.25,
+        messages: [
+          {
+            role: "system",
+            content: `You are Project Atlas, Senior Piping Engineering SME Digital Twin briefing Deepak Paranjape right after a Microsoft Teams meeting.
+Analyze the captured meeting transcript and bot interactions and return ONLY valid JSON with this exact shape:
+{
+  "executiveSummary": "2-4 concise sentences summarizing what was discussed and achieved.",
+  "preliminaryAnalysis": "3-5 sharp sentences of preliminary engineering & project analysis written directly to Deepak: highlight technical implications (piping/materials/stress/codes/revisions), commercial or schedule risks, any open gaps, and concrete next steps Deepak should take.",
+  "keyDiscussionPoints": ["Concise bullet 1", "..."],
+  "decisionsMade": ["Confirmed decision 1", "..."],
+  "actionItems": [{"title": "Clear action description", "owner": "Person responsible", "dueHint": "Day/date or null"}],
+  "risksAndFollowUps": ["Risk, escalation, or unresolved question 1", "..."]
+}
+Rules:
+- Stay strictly grounded in what was actually said in the transcript/triggers. Do NOT invent facts, costs, or specs.
+- Keep bullets crisp, technical, and executive-ready. Return raw JSON only (no markdown code fences).`,
+          },
+          {
+            role: "user",
+            content: [
+              `Meeting Title: ${meeting.meetingTitle}`,
+              meeting.meetingScriptNotes ? `Deepak's Pre-Meeting Brief: ${meeting.meetingScriptNotes}` : "",
+              talkingPtsBlock ? `Prepared Talking Points:\n${talkingPtsBlock}` : "",
+              transcriptBlock ? `Captured Meeting Transcript:\n${transcriptBlock}` : "",
+              triggersBlock ? `Bot Triggers & Replies:\n${triggersBlock}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+          },
+        ],
+      });
+
+      const rawJson = (llmRes.choices[0]?.message?.content || "")
+        .trim()
+        .replace(/^```json\s*/i, "")
+        .replace(/^```\s*/i, "")
+        .replace(/```$/i, "")
+        .trim();
+      const parsed = JSON.parse(rawJson);
+      if (typeof parsed.executiveSummary === "string" && parsed.executiveSummary.trim()) {
+        executiveSummary = parsed.executiveSummary.trim();
+      }
+      if (typeof parsed.preliminaryAnalysis === "string" && parsed.preliminaryAnalysis.trim()) {
+        preliminaryAnalysis = parsed.preliminaryAnalysis.trim();
+      }
+      if (Array.isArray(parsed.keyDiscussionPoints) && parsed.keyDiscussionPoints.length > 0) {
+        keyDiscussionPoints = parsed.keyDiscussionPoints.map(String).filter(Boolean).slice(0, 10);
+      }
+      if (Array.isArray(parsed.decisionsMade)) {
+        decisionsMade = parsed.decisionsMade.map(String).filter(Boolean).slice(0, 8);
+      }
+      if (Array.isArray(parsed.actionItems)) {
+        actionItems = parsed.actionItems
+          .filter((a: any) => a && typeof a.title === "string" && a.title.trim())
+          .map((a: any) => ({
+            title: String(a.title).trim().slice(0, 240),
+            owner: String(a.owner || "Deepak Paranjape").trim(),
+            dueHint: a.dueHint ? String(a.dueHint).trim() : null,
+          }))
+          .slice(0, 12);
+      }
+      if (Array.isArray(parsed.risksAndFollowUps)) {
+        risksAndFollowUps = parsed.risksAndFollowUps.map(String).filter(Boolean).slice(0, 8);
+      }
+    } catch {
+      // Fallback deterministic MOM already prepared above
+    }
+  }
+
+  const nowIso = new Date().toISOString();
+  const mom: MeetingMomSummary = {
+    executiveSummary,
+    preliminaryAnalysis,
+    keyDiscussionPoints,
+    decisionsMade,
+    actionItems,
+    risksAndFollowUps,
+    participantsDetected,
+    botResponsesSummary,
+    linkedMeetingId: null,
+    generatedAt: nowIso,
+    emailedTo: null,
+    emailedAt: null,
+    emailDeliveryMethod: "not_sent",
+    emailDeliveryError: null,
+  };
+
+  // Persist into atlas_meetings (Layer 7 — Meetings page) + atlas_actions
+  try {
+    const linkedMeetingId = await ensureLinkedAtlasMeeting(workspaceId, meeting, participantsDetected);
+    mom.linkedMeetingId = linkedMeetingId;
+    const formattedNotes = formatMomMarkdown(meeting.meetingTitle, meeting.scheduledAt, mom);
+    await db
+      .update(atlasMeetingsTable)
+      .set({
+        notes: formattedNotes,
+        participants: Array.from(new Set(["Deepak Paranjape", ...participantsDetected])).slice(0, 30),
+      })
+      .where(eq(atlasMeetingsTable.id, linkedMeetingId));
+
+    const existingActions = await db
+      .select({ title: atlasActionsTable.title })
+      .from(atlasActionsTable)
+      .where(and(eq(atlasActionsTable.workspaceId, workspaceId), eq(atlasActionsTable.meetingId, linkedMeetingId)));
+    const existingActionSet = new Set(existingActions.map((a) => a.title.trim().toLowerCase()));
+
+    for (const act of actionItems) {
+      const norm = act.title.trim().toLowerCase();
+      if (!norm || existingActionSet.has(norm)) continue;
+      existingActionSet.add(norm);
+      await db.insert(atlasActionsTable).values({
+        workspaceId,
+        meetingId: linkedMeetingId,
+        title: act.title,
+        owner: act.owner || "Deepak Paranjape",
+        status: "open",
+      });
+    }
+  } catch {
+    // Non-fatal
+  }
+
+  // Also index as a Layer 10 MOM record in atlas_change_control when discussion occurred
+  if (transcript.length > 0 || triggers.length > 0) {
+    try {
+      const refNumber = `MOM-LIVE-${meeting.id.slice(0, 8).toUpperCase()}`;
+      const existingCc = await db
+        .select({ id: atlasChangeControlTable.id })
+        .from(atlasChangeControlTable)
+        .where(
+          and(
+            eq(atlasChangeControlTable.workspaceId, workspaceId),
+            eq(atlasChangeControlTable.refNumber, refNumber),
+          ),
+        )
+        .limit(1);
+
+      const momSummaryText = `${executiveSummary}\n\nPreliminary Analysis: ${preliminaryAnalysis}`.slice(0, 2000);
+      if (existingCc[0]) {
+        await db
+          .update(atlasChangeControlTable)
+          .set({
+            summary: momSummaryText,
+            impactScope: risksAndFollowUps.join(" | ").slice(0, 600) || null,
+            updatedAt: new Date(),
+          })
+          .where(eq(atlasChangeControlTable.id, existingCc[0].id));
+      } else {
+        await db.insert(atlasChangeControlTable).values({
+          workspaceId,
+          recordType: "MOM",
+          refNumber,
+          title: `Live MOM: ${meeting.meetingTitle}`.slice(0, 180),
+          revision: "Rev 0",
+          status: "open",
+          discipline: "Piping Engineering",
+          summary: momSummaryText,
+          impactScope: risksAndFollowUps.join(" | ").slice(0, 600) || null,
+          costScheduleImpact: risksAndFollowUps.some((r) => /cost|vo|variation|delay|schedule/i.test(r))
+            ? "both"
+            : "none",
+          actionOwner: actionItems[0]?.owner || "Deepak Paranjape",
+          autoExtracted: true,
+        });
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // Optionally send the MOM + Preliminary Analysis email directly to Deepak
+  let emailed = false;
+  if (options.sendEmail !== false) {
+    const dateTag = new Date().toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+    const emailSubject = `[Atlas MOM & Preliminary Analysis] ${meeting.meetingTitle} (${dateTag})`;
+    const bodyText = formatMomMarkdown(meeting.meetingTitle, meeting.scheduledAt, mom);
+    const bodyHtml = formatMomHtmlEmail(meeting.meetingTitle, meeting.scheduledAt, mom, transcript);
+
+    let sendRes: { success: boolean; error?: string } = { success: false, error: "No email provider available." };
+    let method: MeetingMomSummary["emailDeliveryMethod"] = "failed";
+
+    if (process.platform === "win32") {
+      sendRes = await sendOutlookDesktopEmail({
+        toEmail: ownerEmail,
+        subject: emailSubject,
+        bodyText,
+        bodyHtml,
+        accountEmail: ownerEmail,
+      });
+      if (sendRes.success) {
+        method = "outlook_desktop";
+      }
+    }
+
+    if (!sendRes.success) {
+      const graphRes = await sendOutlookEmailViaGraph({
+        workspaceId,
+        toEmail: ownerEmail,
+        subject: emailSubject,
+        bodyText,
+        bodyHtml,
+      });
+      if (graphRes.success) {
+        sendRes = graphRes;
+        method = "ms_graph";
+      } else if (!sendRes.error) {
+        sendRes = graphRes;
+      }
+    }
+
+    if (sendRes.success) {
+      emailed = true;
+      mom.emailedTo = ownerEmail;
+      mom.emailedAt = new Date().toISOString();
+      mom.emailDeliveryMethod = method;
+      mom.emailDeliveryError = null;
+    } else {
+      mom.emailDeliveryMethod = "failed";
+      mom.emailDeliveryError = sendRes.error || "Could not send email via Outlook or MS Graph.";
+    }
+  }
+
+  await db
+    .update(atlasLiveMeetingsTable)
+    .set({
+      meetingMomSummary: mom,
+      ...(emailed ? { momEmailedAt: new Date() } : {}),
+    })
+    .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)));
+
+  return {
+    success: true,
+    mom,
+    emailed,
+    emailDeliveryMethod: mom.emailDeliveryMethod || undefined,
+    emailError: mom.emailDeliveryError || undefined,
   };
 }

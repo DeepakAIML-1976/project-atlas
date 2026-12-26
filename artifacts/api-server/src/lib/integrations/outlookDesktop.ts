@@ -1,4 +1,8 @@
 import { spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import crypto from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { db, atlasEmailDraftsTable, atlasSentEmailsTable } from "@workspace/db";
 import {
@@ -393,5 +397,116 @@ export async function syncOutlookDesktop(
   } catch (err: any) {
     logger.error({ err: err?.message }, "Outlook desktop sync failed");
     return { ...result, error: err?.message || "Outlook desktop sync failed" };
+  }
+}
+
+/**
+ * Send an executive meeting briefing / MOM email directly through the user's
+ * signed-in local Windows Microsoft Outlook Desktop client (COM automation).
+ * Works with zero SMTP passwords, zero firewall prompts, and zero Azure app approval.
+ */
+export async function sendOutlookDesktopEmail(params: {
+  toEmail: string;
+  subject: string;
+  bodyText: string;
+  bodyHtml?: string;
+  accountEmail?: string;
+}): Promise<{ success: boolean; error?: string }> {
+  if (process.platform !== "win32") {
+    return { success: false, error: "Local Outlook desktop email sending is only available on Windows." };
+  }
+  const toEmail = String(params.toEmail || "").trim();
+  const subject = String(params.subject || "").trim();
+  if (!toEmail || !subject) {
+    return { success: false, error: "Recipient email and subject are required." };
+  }
+
+  const tmpPayloadPath = path.join(os.tmpdir(), `atlas_mom_mail_${crypto.randomUUID()}.json`);
+  try {
+    fs.writeFileSync(
+      tmpPayloadPath,
+      JSON.stringify({
+        to: toEmail,
+        subject,
+        textBody: params.bodyText || "",
+        htmlBody: params.bodyHtml || "",
+        accountEmail: params.accountEmail || toEmail,
+      }),
+      "utf8",
+    );
+
+    const psSend = String.raw`
+$ErrorActionPreference = "Stop"
+$payloadPath = $env:ATLAS_MAIL_PAYLOAD
+$raw = [System.IO.File]::ReadAllText($payloadPath, [System.Text.Encoding]::UTF8)
+$p = $raw | ConvertFrom-Json
+
+$ol = New-Object -ComObject Outlook.Application
+$mail = $ol.CreateItem(0)
+$mail.To = [string]$p.to
+$mail.Subject = [string]$p.subject
+if ($p.htmlBody -and $p.htmlBody.Length -gt 0) {
+  $mail.HTMLBody = [string]$p.htmlBody
+} else {
+  $mail.Body = [string]$p.textBody
+}
+
+# Match the user's primary corporate Outlook sending account if multiple accounts are configured
+try {
+  $targetAcc = [string]$p.accountEmail
+  if ($targetAcc) {
+    foreach ($acc in $ol.Session.Accounts) {
+      $smtp = ""
+      try { $smtp = [string]$acc.SmtpAddress } catch { }
+      if ($smtp -and $smtp.ToLower() -eq $targetAcc.ToLower()) {
+        $mail.SendUsingAccount = $acc
+        break
+      }
+    }
+  }
+} catch { }
+
+$mail.Send()
+Write-Output "OUTLOOK_SENT_OK"
+`;
+
+    return await new Promise((resolve) => {
+      const encoded = Buffer.from(psSend, "utf16le").toString("base64");
+      const child = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+        {
+          env: { ...process.env, ATLAS_MAIL_PAYLOAD: tmpPayloadPath },
+          windowsHide: true,
+        },
+      );
+      let stdout = "";
+      let stderr = "";
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        resolve({ success: false, error: "Outlook email send timed out after 30s." });
+      }, 30_000);
+      child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
+      child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
+      child.on("error", (err) => {
+        clearTimeout(timer);
+        resolve({ success: false, error: err?.message || "Failed to spawn Outlook mail sender." });
+      });
+      child.on("close", (code) => {
+        clearTimeout(timer);
+        if (code === 0 && stdout.includes("OUTLOOK_SENT_OK")) {
+          resolve({ success: true });
+        } else {
+          resolve({
+            success: false,
+            error: stderr.trim().slice(0, 260) || `Outlook send exited with code ${code}`,
+          });
+        }
+      });
+    });
+  } finally {
+    try {
+      fs.unlinkSync(tmpPayloadPath);
+    } catch {}
   }
 }

@@ -1050,10 +1050,24 @@ router.patch("/atlas/integrations/companion/meeting-state", async (req, res): Pr
     if (fields.left_at !== undefined) safeUpdate.leftAt = fields.left_at ? new Date(fields.left_at) : null;
 
     if (Object.keys(safeUpdate).length > 0) {
-      await db
+      const [updated] = await db
         .update(atlasLiveMeetingsTable)
         .set(safeUpdate)
-        .where(eq(atlasLiveMeetingsTable.id, String(meetingId)));
+        .where(eq(atlasLiveMeetingsTable.id, String(meetingId)))
+        .returning();
+
+      // Automatically compile MOM + Preliminary Analysis and email Deepak the moment a live Teams call finishes
+      if (updated && safeUpdate.botStatus === "left" && !updated.momEmailedAt) {
+        const hasTranscript = Array.isArray(updated.transcriptLog) && updated.transcriptLog.length > 0;
+        if (hasTranscript) {
+          const { generateAndEmailMeetingBriefing } = await import("../lib/atlasMeetingBot.js");
+          void generateAndEmailMeetingBriefing(updated.workspaceId, updated.id, {
+            sendEmail: true,
+          }).catch((momErr: any) => {
+            logger.warn({ err: momErr?.message, meetingId: updated.id }, "Auto post-call MOM email notice");
+          });
+        }
+      }
     }
     res.json({ ok: true });
   } catch (err: any) {
