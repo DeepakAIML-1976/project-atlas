@@ -260,7 +260,7 @@ Write-Output "PLAYED_ON:$used"
       ATLAS_WAV_PATH: wavPath,
       ATLAS_AUDIO_DEVICE: deviceMatch || "",
     },
-    60000,
+    120000,
   );
 }
 

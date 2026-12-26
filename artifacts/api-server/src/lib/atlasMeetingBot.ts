@@ -285,12 +285,17 @@ const DOMAIN_FALLBACK_KEYWORDS = [
 ];
 
 function stripForSpeech(text: string): string {
-  return text
+  const cleaned = text
     .replace(/\*\*/g, "")
     .replace(/[`#*_]/g, "")
     .replace(/https?:\/\/\S+/gi, "")
     .replace(/\s+/g, " ")
     .trim();
+  if (cleaned.length <= 420) return cleaned;
+  // Keep live meeting speech crisp (2-3 natural sentences, ~15-25s) so it sounds executive and never monologues
+  const slice = cleaned.slice(0, 420);
+  const lastPeriod = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("? "), slice.lastIndexOf("! "));
+  return (lastPeriod >= 140 ? slice.slice(0, lastPeriod + 1) : slice.replace(/\s+\S*$/, "") + ".").trim();
 }
 
 function isDetailedTechnicalFormat(text: string): boolean {
@@ -381,7 +386,6 @@ export async function processLiveTranscriptChunk(
   const isDirectChatTrigger =
     sourceChannel === "chat" &&
     policy.respondToDirectChat &&
-    !speakerLower.includes("deepak") &&
     (Boolean(matchedWakePhrase) || cleanText.includes("?"));
   const isDomainTrigger =
     policy.respondToDomainQuestionsWithoutName &&
@@ -465,12 +469,11 @@ export async function processLiveTranscriptChunk(
     }
 
     // Assess risk against configured restricted topics + Delegation Rules
-    // (Pre-authored meeting talking points explicitly written by Deepak are pre-approved low-risk)
-    const combinedCheck = `${lowerText} ${proposedReply.toLowerCase()}`;
+    // (Check the incoming question for restricted topics so an AI reply mentioning "no variation order needed" doesn't self-block!)
     const matchedRestricted = hasScriptMatch
       ? undefined
       : policy.restrictedTopics.find(
-          (topic) => topic && combinedCheck.includes(topic.toLowerCase()),
+          (topic) => topic && lowerText.includes(topic.toLowerCase()),
         );
 
     const blockingRule = hasScriptMatch
@@ -479,8 +482,8 @@ export async function processLiveTranscriptChunk(
           const cat = (r.category || "").toLowerCase();
           const dom = (r.domain || "").toLowerCase();
           const hitsTopic =
-            (cat && combinedCheck.includes(cat)) ||
-            (dom && combinedCheck.includes(dom));
+            (cat && lowerText.includes(cat)) ||
+            (dom && lowerText.includes(dom));
           return hitsTopic && r.requiresHumanApproval && !r.autoExecutionEnabled && r.maxRiskLevel === "high";
         });
 

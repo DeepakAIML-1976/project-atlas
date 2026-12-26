@@ -1360,7 +1360,7 @@ async function tryFallbackToNativeTeamsDesktop({ meetingUrl, meetingId, workspac
   return true;
 }
 
-function runNativeTeamsAction(action, textPayload = "") {
+function runNativeTeamsAction(action, textPayload = "", extraEnv = {}) {
   const ps = String.raw`
 $ErrorActionPreference = "SilentlyContinue"
 Add-Type -AssemblyName UIAutomationClient
@@ -1370,13 +1370,41 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class AtlasCallWin32 {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+  public static System.Collections.Generic.List<IntPtr> GetChildHwnds(IntPtr parent) {
+    var list = new System.Collections.Generic.List<IntPtr>();
+    EnumChildWindows(parent, (child, lp) => {
+      list.Add(child);
+      return true;
+    }, IntPtr.Zero);
+    return list;
+  }
+  public static string GetWinClass(IntPtr h) {
+    var sb = new System.Text.StringBuilder(128);
+    GetClassName(h, sb, sb.Capacity);
+    return sb.ToString();
+  }
+  public static void WakeAllChildren(IntPtr parent) {
+    UIntPtr res;
+    SendMessageTimeout(parent, 0x003D, UIntPtr.Zero, (IntPtr)(-4), 2, 400, out res);
+    EnumChildWindows(parent, (child, lp) => {
+      UIntPtr r2;
+      SendMessageTimeout(child, 0x003D, UIntPtr.Zero, (IntPtr)(-4), 2, 200, out r2);
+      return true;
+    }, IntPtr.Zero);
+  }
 }
 "@
+try { [AtlasCallWin32]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch { }
 
 function Wake-Win($w, $bringFront = $false) {
   try {
@@ -1386,8 +1414,7 @@ function Wake-Win($w, $bringFront = $false) {
         [AtlasCallWin32]::ShowWindow($h, 9) | Out-Null
         [AtlasCallWin32]::SetForegroundWindow($h) | Out-Null
       }
-      $r = [UIntPtr]::Zero
-      [AtlasCallWin32]::SendMessageTimeout($h, 0x003D, [UIntPtr]::Zero, [IntPtr](-4), 2, 800, [ref]$r) | Out-Null
+      [AtlasCallWin32]::WakeAllChildren($h)
     }
   } catch { }
 }
@@ -1448,19 +1475,20 @@ if (-not $callWin) {
 
 if ($action -eq "enable_captions") {
   Wake-Win $callWin $true
+  Start-Sleep -Milliseconds 350
   foreach ($b in $callBtns) {
     $bn = ""; $ba = ""
     try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
     if ($ba -eq "callingButtons-showMoreBtn" -or $bn -match "^More(\s|$)") {
-      Click-El $b $false | Out-Null
-      Start-Sleep -Milliseconds 1200
+      Click-El $b $true | Out-Null
+      Start-Sleep -Milliseconds 1300
       $all = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
       foreach ($el in $all) {
         $en = ""; $ea = ""
         try { $en = [string]$el.Current.Name; $ea = [string]$el.Current.AutomationId } catch { }
         if ($ea -eq "LanguageSpeechMenuControl-id" -or $en -match "Language and speech") {
           Click-El $el $true | Out-Null
-          Start-Sleep -Milliseconds 900
+          Start-Sleep -Milliseconds 1000
           break
         }
       }
@@ -1494,7 +1522,7 @@ if ($action -eq "leave") {
     $bn = ""; $ba = ""
     try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
     if ($ba -eq "hangup-button" -or $bn -match "^Leave(\s|$|\()" -or $bn -match "Hang up") {
-      Click-El $b $false | Out-Null
+      Click-El $b $true | Out-Null
       Write-Output '{"left":true}'
       exit 0
     }
@@ -1509,12 +1537,12 @@ if ($action -eq "unmute" -or $action -eq "mute") {
     $bn = ""; $ba = ""
     try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
     if ($action -eq "unmute" -and (($ba -eq "microphone-button" -and $bn -match "^Unmute") -or $bn -match "^Unmute")) {
-      Click-El $b $false | Out-Null
+      Click-El $b $true | Out-Null
       Write-Output '{"ok":true,"action":"unmute"}'
       exit 0
     }
     if ($action -eq "mute" -and (($ba -eq "microphone-button" -and $bn -match "^Mute") -or $bn -match "^Mute")) {
-      Click-El $b $false | Out-Null
+      Click-El $b $true | Out-Null
       Write-Output '{"ok":true,"action":"mute"}'
       exit 0
     }
@@ -1523,96 +1551,288 @@ if ($action -eq "unmute" -or $action -eq "mute") {
   exit 0
 }
 
+function Find-ChatComposer($win) {
+  $composerCond = New-Object System.Windows.Automation.OrCondition(
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
+    (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document))
+  )
+  $eds = $win.FindAll([System.Windows.Automation.TreeScope]::Descendants, $composerCond)
+  foreach ($ed in $eds) {
+    $en = ""; $ea = ""; $ec = ""
+    try { $en = [string]$ed.Current.Name; $ea = [string]$ed.Current.AutomationId; $ec = [string]$ed.Current.ClassName } catch { }
+    if ($en -match "Type a message|message|chat" -or $ea -match "^new-message-|ckeditor" -or $ec -match "ck-editor|ckeditor") {
+      return $ed
+    }
+  }
+  return $null
+}
+
+function Is-ChatButtonOpen($btns) {
+  foreach ($b in $btns) {
+    $bn = ""; $ba = ""
+    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+    if ($ba -eq "chat-button" -or $bn -match "^Chat(\s|$|\()") {
+      try {
+        $tp = $b.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+        if ($tp.Current.ToggleState -eq [System.Windows.Automation.ToggleState]::On) { return $true }
+      } catch { }
+      try {
+        $sp = $b.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+        if ($sp.Current.IsSelected) { return $true }
+      } catch { }
+      if ($bn -match "Hide conversation|Close chat") { return $true }
+      return $false
+    }
+  }
+  return $false
+}
+
+if ($action -eq "ensure_chat_open") {
+  Wake-Win $callWin $true
+  Start-Sleep -Milliseconds 400
+  $composer = Find-ChatComposer $callWin
+  $btnOpen = Is-ChatButtonOpen $callBtns
+  if ($composer -or $btnOpen) {
+    Write-Output ('{"chatOpened":true,"alreadyOpen":true,"hasComposer":' + ($null -ne $composer).ToString().ToLower() + ',"btnOpen":' + $btnOpen.ToString().ToLower() + '}')
+    exit 0
+  }
+  foreach ($b in $callBtns) {
+    $bn = ""; $ba = ""
+    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+    if ($ba -eq "chat-button" -or $bn -match "^Chat(\s|$|\()") {
+      # Click ONCE only (never double-click a toggle button!)
+      Click-El $b $true | Out-Null
+      Start-Sleep -Milliseconds 2000
+      Wake-Win $callWin $false
+      $compAfter = Find-ChatComposer $callWin
+      Write-Output ('{"chatOpened":true,"alreadyOpen":false,"hasComposer":' + ($null -ne $compAfter).ToString().ToLower() + '}')
+      exit 0
+    }
+  }
+  Write-Output '{"chatOpened":false,"alreadyOpen":false}'
+  exit 0
+}
+
 if ($action -eq "send_chat" -and $payload) {
   Wake-Win $callWin $true
-  $editCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)
-  $edits = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
-  $targetEdit = $null
-  foreach ($ed in $edits) {
-    $en = ""; $ea = ""
-    try { $en = [string]$ed.Current.Name; $ea = [string]$ed.Current.AutomationId } catch { }
-    if ($en -match "Type a message|message|chat" -or $ea -match "^new-message-") { $targetEdit = $ed; break }
-  }
+  Start-Sleep -Milliseconds 350
+  $targetWin = $callWin
+  $targetEdit = Find-ChatComposer $callWin
   if (-not $targetEdit) {
+    # Also check sibling Teams Chat window (e.g. main Teams window showing the active meeting chat)
+    foreach ($ow in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
+      $owpid = 0; $own = ""
+      try { $owpid = $ow.Current.ProcessId; $own = [string]$ow.Current.Name } catch { }
+      if ($teamsPids -contains $owpid -and $ow.Current.NativeWindowHandle -ne $callWin.Current.NativeWindowHandle -and $own -match "Chat|Microsoft Teams") {
+        Wake-Win $ow $true
+        Start-Sleep -Milliseconds 350
+        $ed2 = Find-ChatComposer $ow
+        if ($ed2) {
+          $targetWin = $ow
+          $targetEdit = $ed2
+          break
+        }
+      }
+    }
+  }
+  if (-not $targetEdit -and -not (Is-ChatButtonOpen $callBtns)) {
+    Wake-Win $callWin $true
     foreach ($b in $callBtns) {
       $bn = ""; $ba = ""
       try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
       if ($ba -eq "chat-button" -or $bn -match "^Chat(\s|$|\()") {
-        Click-El $b $false | Out-Null
+        Click-El $b $true | Out-Null
         Start-Sleep -Seconds 2
         break
       }
     }
     Wake-Win $callWin $true
-    $edits = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
-    foreach ($ed in $edits) {
-      $en = ""; $ea = ""
-      try { $en = [string]$ed.Current.Name; $ea = [string]$ed.Current.AutomationId } catch { }
-      if ($en -match "Type a message|message|chat" -or $ea -match "^new-message-") { $targetEdit = $ed; break }
-    }
+    Start-Sleep -Milliseconds 400
+    $targetWin = $callWin
+    $targetEdit = Find-ChatComposer $callWin
   }
   if ($targetEdit) {
+    try { $targetEdit.SetFocus() } catch { }
     Click-El $targetEdit $true | Out-Null
-    Start-Sleep -Milliseconds 300
-    [System.Windows.Forms.Clipboard]::SetText($payload)
+    Start-Sleep -Milliseconds 350
+    try {
+      [System.Windows.Forms.Clipboard]::SetText($payload)
+    } catch {
+      Set-Clipboard -Value $payload
+    }
+    Start-Sleep -Milliseconds 120
     [System.Windows.Forms.SendKeys]::SendWait("^v")
-    Start-Sleep -Milliseconds 300
+    Start-Sleep -Milliseconds 350
     [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+    Start-Sleep -Milliseconds 250
+    # Fallback: click explicit Send button if Teams composer didn't submit on Enter
+    $postBtns = $targetWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    foreach ($sb in $postBtns) {
+      $sbn = ""; $sba = ""; $sbe = $false
+      try { $sbn = [string]$sb.Current.Name; $sba = [string]$sb.Current.AutomationId; $sbe = [bool]$sb.Current.IsEnabled } catch { }
+      if ($sbe -and ($sba -match "send-message|sendMessage" -or $sbn -match "^Send(\s|$|\()")) {
+        Click-El $sb $true | Out-Null
+        break
+      }
+    }
     Write-Output '{"sent":true}'
     exit 0
   }
-  Write-Output '{"sent":false}'
+  Write-Output '{"sent":false,"reason":"no_edit_box"}'
   exit 0
 }
 
-# Default action: poll live captions AND incoming meeting chat messages (with speaker extraction!)
+# Default action: poll live captions AND incoming meeting chat messages (New Teams Desktop v2 WebView2 compatible!)
 $captions = New-Object System.Collections.ArrayList
 $chats = New-Object System.Collections.ArrayList
-$textCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
-$texts = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
-foreach ($t in $texts) {
-  $tn = ""; $ta = ""; $tc = ""
-  try { $tn = [string]$t.Current.Name; $ta = [string]$t.Current.AutomationId; $tc = [string]$t.Current.ClassName } catch { }
-  if (-not $tn -or $tn.Length -lt 10) { continue }
-  if ($ta -match "caption|closed-caption" -or $tc -match "caption") {
-    [void]$captions.Add($tn)
-  } elseif ($tn -match "^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$" -and $tc -match "fui-Primitive") {
-    # Teams Desktop v2 exposes chat message summaries as "<text> by <Sender Name>" on fui-Primitive nodes
-    [void]$chats.Add($tn)
-  } elseif ($ta -match "message-body|chat-pane-message" -or $tc -match "message-body") {
-    [void]$chats.Add($tn)
+$debugNodes = New-Object System.Collections.ArrayList
+$wantDebug = $env:ATLAS_POLL_DEBUG -eq "1"
+
+$uiChromeRe = '^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Live captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Deepak Paranjape|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps)$'
+$ignoreBannerRe = 'Microsoft Teams|Kentech Group|@kentplc|Replying to external|You''re muted|Your mic is muted|Press Ctrl|Ctrl\+|Alt\+|Shift\+|Atlas AI assistant is active|Deepak''s AI Representative|noted that question for Deepak|Elapsed time \d|External unfamiliar|Context menu is available|Has control of production tools|video tile|camera is off|mic is off|is muted|^Chat\s+|\(You\)$|Unread message|Message preview|Chat list'
+
+# Scan ALL descendants of $callWin AND any child WebView2 HWNDs (New Teams v2 hosts Meeting Chat in separate WebView2 child HWNDs!)
+$scanRoots = New-Object System.Collections.ArrayList
+[void]$scanRoots.Add($callWin)
+$childInfo = @()
+try {
+  $parentHwnd = [IntPtr]$callWin.Current.NativeWindowHandle
+  $children = [AtlasCallWin32]::GetChildHwnds($parentHwnd)
+  foreach ($ch in $children) {
+    $cls = [AtlasCallWin32]::GetWinClass($ch)
+    if ($wantDebug) { $childInfo += $cls }
+    if ($cls -match "Chrome_RenderWidgetHostHWND|Chrome_WidgetWin|Intermediate D3D|WebView") {
+      try {
+        $cel = [System.Windows.Automation.AutomationElement]::FromHandle($ch)
+        if ($cel) { [void]$scanRoots.Add($cel) }
+      } catch { }
+    }
+  }
+} catch { }
+
+# Also check other ms-teams.exe windows (e.g. main Teams window showing the active meeting chat!)
+$otherWinNames = @()
+foreach ($ow in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
+  $owpid = 0; $own = ""
+  try { $owpid = $ow.Current.ProcessId; $own = [string]$ow.Current.Name } catch { }
+  if ($teamsPids -contains $owpid) {
+    if ($wantDebug) { $otherWinNames += $own }
+    if ($ow.Current.NativeWindowHandle -ne $callWin.Current.NativeWindowHandle -and $own -match "Chat|Microsoft Teams") {
+      Wake-Win $ow $false
+      [void]$scanRoots.Add($ow)
+    }
+  }
+}
+
+$totalScanned = 0
+foreach ($sr in $scanRoots) {
+  $allEls = $sr.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $totalScanned += $allEls.Count
+  foreach ($t in $allEls) {
+    $tn = ""; $ta = ""; $tc = ""; $ct = ""
+    try {
+      $ct = [string]$t.Current.ControlType.ProgrammaticName
+      $tn = [string]$t.Current.Name
+      $ta = [string]$t.Current.AutomationId
+      $tc = [string]$t.Current.ClassName
+    } catch { continue }
+
+    # Skip toolbar buttons / sidebar navigation / chrome containers unless they are explicit captions or message bodies
+    if ($ct -eq "ControlType.Button" -and $ta -notmatch "caption|message-body|chat-pane-message") { continue }
+    if ($ct -eq "ControlType.TreeItem" -or $ct -eq "ControlType.MenuItem" -or $ct -eq "ControlType.TabItem" -or $ct -eq "ControlType.Hyperlink") { continue }
+    if ($ct -eq "ControlType.Image" -or $ct -eq "ControlType.ScrollBar" -or $ct -eq "ControlType.Thumb") { continue }
+    if ($ta -match "chat-list-item|rail-|nav-|sidebar|search-box") { continue }
+
+    # If Name is empty on a message/caption/document node, try TextPattern
+    if (-not $tn -and ($ta -match "caption|message|chat|content-" -or $ct -eq "ControlType.Document")) {
+      try {
+        $tp = $t.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
+        if ($tp) { $tn = [string]$tp.DocumentRange.GetText(1500) }
+      } catch { }
+    }
+    if (-not $tn) { continue }
+    $tn = ($tn -replace '\s+', ' ').Trim()
+    if ($wantDebug -and $debugNodes.Count -lt 45 -and $tn.Length -ge 6) {
+      [void]$debugNodes.Add("$ct|$ta|$tc|$($tn.Substring(0, [Math]::Min(100, $tn.Length)))")
+    }
+    if ($tn.Length -lt 8 -or $tn -match $uiChromeRe -or $tn -match $ignoreBannerRe) { continue }
+
+    if ($ta -match "caption|closed-caption|transcript" -or $tc -match "caption") {
+      [void]$captions.Add($tn)
+    } elseif ($ta -match "message-body|chat-pane-message|content-\d|chat-message" -or $tc -match "message-body|chat-message") {
+      [void]$chats.Add($tn)
+    } elseif ($tn -match "^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$" -and $tc -match "fui-Primitive") {
+      [void]$chats.Add($tn)
+    } elseif ($tn -match "(?i)\b(deepak|piping|r6|5884|5333|alky|flange|valve|stress|emulsion|reactor|model|review|points|update|discuss|action item|todo|assigned to)\b|\?") {
+      # Broad WebView2 fallback: New Teams v2 often renders chat bubble text in Group/Text/Custom nodes
+      if ($tn.Length -le 500 -and ($tn -split '\s+').Count -ge 2) {
+        [void]$chats.Add($tn)
+      }
+    }
+  }
+}
+
+$btnSummary = @()
+if ($wantDebug) {
+  foreach ($db in $callBtns) {
+    $dbn = ""; $dba = ""
+    try { $dbn = [string]$db.Current.Name; $dba = [string]$db.Current.AutomationId } catch { }
+    if ($dbn -or $dba) { $btnSummary += ($dba + "=" + $dbn) }
   }
 }
 
 $obj = [pscustomobject]@{
   inCall = $true
-  captions = @($captions)
-  chats = @($chats)
+  captions = @($captions | Select-Object -Unique)
+  chats = @($chats | Select-Object -Unique)
+  totalScanned = $totalScanned
+  childHwnds = @($childInfo | Select-Object -Unique)
+  teamsWins = @($otherWinNames)
+  debugNodes = @($debugNodes)
+  debugBtns = @($btnSummary | Select-Object -First 20)
 }
 $obj | ConvertTo-Json -Depth 3 -Compress
 `;
   return new Promise((resolve) => {
-    const encoded = Buffer.from(ps, "utf16le").toString("base64");
+    const psFile = path.join(os.tmpdir(), `atlas_native_teams_action_${process.pid}.ps1`);
+    try {
+      fs.writeFileSync(psFile, "\uFEFF" + ps, "utf8");
+    } catch (err) {
+      console.warn("[TeamsJoiner] Failed to write native action ps1:", err?.message || err);
+      resolve(null);
+      return;
+    }
     const child = spawn(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+      ["-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", psFile],
       {
         windowsHide: true,
         env: {
           ...process.env,
           ATLAS_CALL_ACTION: action,
           ATLAS_CALL_PAYLOAD: textPayload,
+          ATLAS_POLL_DEBUG: extraEnv?.debug ? "1" : "0",
         },
       },
     );
     let out = "";
+    let errOut = "";
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
       resolve(null);
     }, 15000);
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      console.warn(`[TeamsJoiner] Native action "${action}" spawn error:`, err?.message || err);
+      resolve(null);
+    });
     child.stdout.on("data", (d) => (out += d.toString("utf8")));
+    child.stderr.on("data", (d) => (errOut += d.toString("utf8")));
     child.on("close", () => {
       clearTimeout(timer);
+      if (errOut.trim()) {
+        console.warn(`[TeamsJoiner] Native action "${action}" stderr: ${errOut.trim().slice(0, 300)}`);
+      }
       try {
         resolve(JSON.parse(out.trim() || "null"));
       } catch {
@@ -1631,20 +1851,39 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   const envOverrideSecs = Number(process.env.ATLAS_INACTIVITY_TIMEOUT_SECONDS || 0);
   const inactivityTimeoutMs = envOverrideSecs > 0 ? envOverrideSecs * 1000 : inactivityMins * 60 * 1000;
 
-  // Try to enable Teams Live Captions once at start of call
-  await runNativeTeamsAction("enable_captions");
+  // Ensure Meeting Chat pane is open (without closing if already open) & try enabling Live Captions
+  const chatOpenRes = await runNativeTeamsAction("ensure_chat_open");
+  console.log(`[TeamsJoiner] Chat pane ensure result: ${JSON.stringify(chatOpenRes)}`);
+  const capRes = await runNativeTeamsAction("enable_captions");
+  console.log(`[TeamsJoiner] Live captions enable result: ${JSON.stringify(capRes)}`);
 
   const seenUtterances = new Set();
+  const botSentPrefixes = new Set([
+    DISCLOSURE_MESSAGE.toLowerCase().slice(0, 48),
+    "i've noted that question for deepak",
+    "atlas ai assistant is active",
+    "deepak's ai representative",
+  ]);
   let lastAutoReplyMs = 0;
   let lastActivityMs = 0;
   let lastRoomActivityMs = Date.now();
   let autoLeftDueToInactivity = false;
   let missedInCallPolls = 0;
+  let pollCount = 0;
   const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
 
   while (Date.now() < maxEndMs) {
     await new Promise((r) => setTimeout(r, 3000));
-    const snap = await runNativeTeamsAction("poll");
+    pollCount++;
+    const snap = await runNativeTeamsAction("poll", "", { debug: pollCount === 1 });
+    if (pollCount === 1 && snap) {
+      console.log(
+        `[TeamsJoiner] Poll #1 snapshot: inCall=${snap.inCall} scanned=${snap.totalScanned || 0} captions=${(snap.captions || []).length} chats=${(snap.chats || []).length}`,
+      );
+      if ((snap.chats || []).length > 0) {
+        console.log(`[TeamsJoiner] Poll #1 Captured Chats preview: ${JSON.stringify((snap.chats || []).slice(-6))}`);
+      }
+    }
     if (!snap || !snap.inCall) {
       missedInCallPolls++;
       if (missedInCallPolls >= 3) {
@@ -1655,15 +1894,16 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
     }
     missedInCallPolls = 0;
 
+    // Prioritize the newest messages (reverse chat list) so we always answer the latest prompt first!
     const incoming = [
       ...(snap.captions || []).map((text) => ({ text, sourceChannel: "voice" })),
-      ...(snap.chats || []).map((text) => ({ text, sourceChannel: "chat" })),
+      ...(snap.chats || []).slice().reverse().map((text) => ({ text, sourceChannel: "chat" })),
     ];
 
     for (const item of incoming) {
       let clean = String(item.text || "").replace(/\s+/g, " ").trim();
-      if (clean.length < 10 || seenUtterances.has(clean)) continue;
-      seenUtterances.add(clean);
+      if (clean.length < 8 || seenUtterances.has(clean.toLowerCase())) continue;
+      seenUtterances.add(clean.toLowerCase());
 
       let speakerName = "Meeting Participant";
       const byMatch = clean.match(/^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$/);
@@ -1671,10 +1911,22 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         clean = byMatch[1].trim();
         speakerName = byMatch[2].trim();
       }
-      // Never reply to Deepak's own messages or the bot's own replies
-      if (speakerName.toLowerCase().includes("deepak") || clean.toLowerCase().includes("deepak's ai representative")) {
+      seenUtterances.add(clean.toLowerCase());
+
+      // Never reply to the bot's OWN previously sent messages / disclosure notes (while still allowing Deepak's second/external account to test!)
+      const cleanLower = clean.toLowerCase();
+      let isOwnBotEcho = false;
+      for (const pfx of botSentPrefixes) {
+        if (pfx && (cleanLower.includes(pfx) || pfx.includes(cleanLower.slice(0, 40)))) {
+          isOwnBotEcho = true;
+          break;
+        }
+      }
+      if (isOwnBotEcho) {
         continue;
       }
+
+      console.log(`[TeamsJoiner] Captured [${item.sourceChannel}] (${speakerName}): "${clean.slice(0, 140)}"`);
 
       const roomActive = Date.now() - lastActivityMs < silenceWaitMs;
       lastActivityMs = Date.now();
@@ -1689,13 +1941,19 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         roomActive,
       });
 
+      console.log(
+        `[TeamsJoiner] Evaluate result: trigger=${Boolean(evalRes?.triggerDetected)} decision=${evalRes?.actionDecision || "none"} replyLen=${evalRes?.replyText?.length || 0}`,
+      );
+
       if (!evalRes || !evalRes.triggerDetected || !evalRes.replyText) continue;
       if (Date.now() - lastAutoReplyMs < cooldownMs) {
         console.log("[TeamsJoiner] Cooldown active — skipped duplicate autonomous reply.");
         continue;
       }
       lastAutoReplyMs = Date.now();
-      seenUtterances.add(evalRes.replyText.trim());
+      const replyNorm = evalRes.replyText.replace(/\s+/g, " ").trim().toLowerCase();
+      seenUtterances.add(replyNorm);
+      botSentPrefixes.add(replyNorm.slice(0, 48));
       console.log(
         `[TeamsJoiner] Smart Decision: ${evalRes.actionDecision?.toUpperCase()} | Reason: ${evalRes.decisionReason || ""}`,
       );
@@ -1704,19 +1962,35 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         await new Promise((r) => setTimeout(r, silenceWaitMs));
         await runNativeTeamsAction("unmute");
         await new Promise((r) => setTimeout(r, 350));
-        await speakText(evalRes.spokenText || evalRes.replyText, evalRes.voiceConfig || policy);
+        try {
+          const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
+          const spoken = rawSpoken.length <= 420 ? rawSpoken : (rawSpoken.slice(0, 420).replace(/[^.!?]*$/, "").trim() || rawSpoken.slice(0, 420));
+          const sp = await speakText(spoken, evalRes.voiceConfig || policy);
+          console.log(`[TeamsJoiner] Voice playback result: ${JSON.stringify(sp)}`);
+        } catch (spErr) {
+          console.warn(`[TeamsJoiner] Voice playback error (non-fatal): ${spErr?.message || spErr}`);
+        }
         await new Promise((r) => setTimeout(r, 250));
         await runNativeTeamsAction("mute");
       } else if (evalRes.actionDecision === "both") {
-        await runNativeTeamsAction("send_chat", evalRes.replyText);
+        const sent = await runNativeTeamsAction("send_chat", evalRes.replyText);
+        console.log(`[TeamsJoiner] Chat send result: ${JSON.stringify(sent)}`);
         await new Promise((r) => setTimeout(r, silenceWaitMs));
         await runNativeTeamsAction("unmute");
         await new Promise((r) => setTimeout(r, 350));
-        await speakText(evalRes.spokenText || evalRes.replyText, evalRes.voiceConfig || policy);
+        try {
+          const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
+          const spoken = rawSpoken.length <= 420 ? rawSpoken : (rawSpoken.slice(0, 420).replace(/[^.!?]*$/, "").trim() || rawSpoken.slice(0, 420));
+          const sp = await speakText(spoken, evalRes.voiceConfig || policy);
+          console.log(`[TeamsJoiner] Voice playback result: ${JSON.stringify(sp)}`);
+        } catch (spErr) {
+          console.warn(`[TeamsJoiner] Voice playback error (non-fatal): ${spErr?.message || spErr}`);
+        }
         await new Promise((r) => setTimeout(r, 250));
         await runNativeTeamsAction("mute");
       } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
-        await runNativeTeamsAction("send_chat", evalRes.replyText);
+        const sent = await runNativeTeamsAction("send_chat", evalRes.replyText);
+        console.log(`[TeamsJoiner] Chat send result: ${JSON.stringify(sent)}`);
       }
     }
 
@@ -1831,16 +2105,6 @@ $postDisclosure = $env:ATLAS_POST_DISCLOSURE -eq "true"
 $disclosureMsg = $env:ATLAS_DISCLOSURE_MSG
 $testAutoLeave = $env:ATLAS_TEST_AUTO_LEAVE -eq "true"
 
-Write-Output "LAUNCHING_DEEPLINK:$deepLink"
-try {
-  Start-Process $deepLink
-} catch {
-  Write-Output "DEEPLINK_FALLBACK_WEBURL"
-  Start-Process $webUrl
-}
-
-Start-Sleep -Seconds 5
-
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $winCond = New-Object System.Windows.Automation.PropertyCondition(
   [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
@@ -1857,7 +2121,42 @@ $mediaDisabled = $false
 $wokeTeamsOnce = $false
 $zeroDesktopStreak = 0
 
-for ($attempt = 0; $attempt -lt 22; $attempt++) {
+# Fast pre-check: if Teams Desktop is ALREADY inside an active meeting room (Leave button visible), attach immediately without re-launching the deep link!
+$preTeamsPids = @(Get-Process -Name "ms-teams", "Teams" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+if ($preTeamsPids.Count -gt 0) {
+  foreach ($pw in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
+    $pwpid = 0; $pwname = ""
+    try { $pwpid = $pw.Current.ProcessId; $pwname = [string]$pw.Current.Name } catch { }
+    if ($preTeamsPids -notcontains $pwpid) { continue }
+    Wake-WebView2 $pw
+    Start-Sleep -Milliseconds 400
+    $pbtns = $pw.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    foreach ($pb in $pbtns) {
+      $pbn = ""; $pba = ""
+      try { $pbn = [string]$pb.Current.Name; $pba = [string]$pb.Current.AutomationId } catch { }
+      if ($pba -eq "hangup-button" -or $pbn -match "^Leave(\s|$|\()") {
+        $joined = $true
+        $activeMeetingWin = $pw
+        Write-Output "ALREADY_IN_CALL:$pwname"
+        break
+      }
+    }
+    if ($joined) { break }
+  }
+}
+
+if (-not $joined) {
+  Write-Output "LAUNCHING_DEEPLINK:$deepLink"
+  try {
+    Start-Process $deepLink
+  } catch {
+    Write-Output "DEEPLINK_FALLBACK_WEBURL"
+    Start-Process $webUrl
+  }
+  Start-Sleep -Seconds 5
+}
+
+for ($attempt = 0; (-not $joined) -and ($attempt -lt 22); $attempt++) {
   $teamsPids = @(Get-Process -Name "ms-teams", "Teams" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
   $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
   if ($windows.Count -eq 0) {
@@ -2067,10 +2366,15 @@ if ($joined) {
 `;
 
   const result = await new Promise((resolve, reject) => {
-    const encoded = Buffer.from(psScript, "utf16le").toString("base64");
+    const psFile = path.join(os.tmpdir(), `atlas_native_teams_join_${process.pid}.ps1`);
+    try {
+      fs.writeFileSync(psFile, "\uFEFF" + psScript, "utf8");
+    } catch (err) {
+      return reject(err);
+    }
     const child = spawn(
       "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+      ["-STA", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", psFile],
       {
         windowsHide: true,
         env: {
@@ -2084,9 +2388,11 @@ if ($joined) {
     );
     let stdout = "";
     let stderr = "";
+    child.on("error", (err) => reject(err));
     child.stdout.on("data", (d) => (stdout += d.toString("utf8")));
     child.stderr.on("data", (d) => (stderr += d.toString("utf8")));
     child.on("close", (code) => {
+      try { fs.unlinkSync(psFile); } catch {}
       if (code !== 0) return reject(new Error(stderr.trim().slice(0, 250) || `Exit code ${code}`));
       resolve(stdout.trim());
     });
@@ -2145,6 +2451,15 @@ if ($joined) {
 async function main() {
   if (process.argv.includes("--setup-login")) {
     await runSetupLogin();
+    return;
+  }
+
+  if (process.argv.includes("--attach-live")) {
+    const meetingId = process.env.LIVE_MEETING_ID || "";
+    const workspaceId = process.env.WORKSPACE_ID || "1a39970a-abf0-48c3-8b89-08b669e80bbe";
+    console.log(`[TeamsJoiner] Attaching live in-call monitor to already-open Teams Desktop call (meetingId=${meetingId})...`);
+    await monitorNativeTeamsInCall({ workspaceId, meetingId });
+    if (pool) await pool.end();
     return;
   }
 
