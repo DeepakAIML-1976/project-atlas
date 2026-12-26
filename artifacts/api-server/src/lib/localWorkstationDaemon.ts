@@ -30,12 +30,13 @@ async function localAlarmMonitorCycle(port: number) {
   alarmCheckBusy = true;
   try {
     // Auto-delete past meetings on local workstation DB continuously
+    // Never delete meetings currently armed, triggered, joining, joined, or recently failed (<45m grace window)
     await db.execute(sql`
       DELETE FROM "atlas_live_meetings"
       WHERE "workspace_id" = ${DEFAULT_WORKSPACE_ID}
         AND (
-          ("bot_status" <> 'in_call' AND COALESCE("alarm_status", 'none') <> 'armed' AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now())
-          OR ("bot_status" <> 'in_call' AND "alarm_status" = 'armed' AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now() - interval '10 minutes')
+          ("bot_status" <> 'in_call' AND COALESCE("alarm_status", 'none') NOT IN ('armed', 'triggered', 'joining', 'joined', 'failed') AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now())
+          OR ("bot_status" <> 'in_call' AND COALESCE("alarm_status", 'none') IN ('armed', 'triggered', 'joining', 'joined', 'failed') AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now() - interval '45 minutes')
           OR ("bot_status" = 'in_call' AND COALESCE("joined_at", "scheduled_at") < now() - interval '3 hours')
         )
     `);
@@ -105,7 +106,7 @@ async function localAlarmMonitorCycle(port: number) {
           ATLAS_API_BASE_URL: `http://127.0.0.1:${port}`,
           ATLAS_LOCAL_API_ONLY: "true",
           TARGET_MEETING_URL: m.meetingUrl,
-          OWNER_EMAIL: m.botDisplayName || DEFAULT_OWNER_EMAIL,
+          OWNER_EMAIL: m.botDisplayName && m.botDisplayName.includes("@") ? m.botDisplayName : DEFAULT_OWNER_EMAIL,
           JOIN_MODE: m.joinMode === "teams_web_auth" ? "teams_web_auth" : "teams_desktop_app",
           POST_DISCLOSURE: String(m.postDisclosure !== false),
           WORKSPACE_ID: DEFAULT_WORKSPACE_ID,

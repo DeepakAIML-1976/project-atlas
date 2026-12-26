@@ -305,8 +305,34 @@ Write-Output "NONE"
   });
 }
 
+function loadPlaywrightChromium() {
+  const candidates = [
+    new URL("./node_modules/playwright-core/package.json", import.meta.url),
+    new URL("../api-server/node_modules/playwright-core/package.json", import.meta.url),
+    new URL("../api-server/node_modules/playwright/package.json", import.meta.url),
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand)) {
+        const req = createRequire(cand);
+        const mod = req(".");
+        if (mod?.chromium) return mod.chromium;
+      }
+    } catch {}
+  }
+  for (const pkg of ["playwright-core", "playwright"]) {
+    try {
+      const mod = requireRoot(pkg);
+      if (mod?.chromium) return mod.chromium;
+    } catch {}
+  }
+  throw new Error(
+    "Playwright browser engine (playwright-core) not found in Desktop App resources. Please ensure resources/scripts/node_modules/playwright-core is bundled.",
+  );
+}
+
 async function launchPersistentBrowser(headless = false) {
-  const { chromium } = requireRoot("playwright");
+  const chromium = loadPlaywrightChromium();
   fs.mkdirSync(PROFILE_DIR, { recursive: true });
   disableExternalTeamsProtocolInProfile();
 
@@ -410,18 +436,146 @@ function getAllFrames(context) {
 }
 
 async function findVisibleAcrossFrames(context, selectors) {
-  const targets = getAllFrames(context);
-  for (const { page, frame } of targets) {
-    for (const sel of selectors) {
-      try {
-        const loc = frame.locator(sel).first();
-        if ((await loc.count()) > 0 && (await loc.isVisible())) {
-          return { page, frame, locator: loc, selector: sel };
-        }
-      } catch {}
+  const targets = getAllFrames(context).filter(({ frame }) => !frame.isDetached());
+  if (targets.length === 0) return null;
+
+  const checks = [];
+  for (let fi = 0; fi < targets.length; fi++) {
+    const { page, frame } = targets[fi];
+    for (let si = 0; si < selectors.length; si++) {
+      const sel = selectors[si];
+      checks.push(
+        (async () => {
+          try {
+            const loc = frame.locator(sel).first();
+            const cnt = await Promise.race([
+              loc.count().catch(() => 0),
+              new Promise((r) => setTimeout(() => r(0), 400)),
+            ]);
+            if (cnt > 0) {
+              const vis = await Promise.race([
+                loc.isVisible().catch(() => false),
+                new Promise((r) => setTimeout(() => r(false), 400)),
+              ]);
+              if (vis) return { priority: si * 100 + fi, page, frame, locator: loc, selector: sel };
+            }
+          } catch {}
+          return null;
+        })(),
+      );
     }
   }
-  return null;
+
+  const results = await Promise.all(checks);
+  const hits = results.filter(Boolean).sort((a, b) => a.priority - b.priority);
+  return hits[0] || null;
+}
+
+async function inspectTeamsWebState(context) {
+  const state = {
+    url: "",
+    title: "",
+    bodySnippet: "",
+    inCall: false,
+    inCallSelector: null,
+    hasContinueBrowser: false,
+    hasDismissPrompt: false,
+    hasSignIn: false,
+    hasJoinNow: false,
+    joinNowDisabled: false,
+    hasGuestNameBox: false,
+    hasErrorRetry: false,
+    onLoginPage: null,
+  };
+
+  for (const p of context.pages()) {
+    if (p.isClosed()) continue;
+    const u = p.url();
+    const uLower = u.toLowerCase();
+    if (uLower.includes("login.microsoftonline.com") || uLower.includes("login.live.com")) {
+      state.onLoginPage = p;
+    }
+    if (!state.url || uLower.includes("teams.microsoft.com")) {
+      state.url = u;
+      state.title = await Promise.race([
+        p.title().catch(() => ""),
+        new Promise((r) => setTimeout(() => r(""), 800)),
+      ]);
+    }
+    for (const f of p.frames()) {
+      if (f.isDetached()) continue;
+      const res = await Promise.race([
+        f
+          .evaluate(() => {
+            const isVis = (el) => {
+              if (!el) return false;
+              const style = window.getComputedStyle(el);
+              if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity || "1") === 0) {
+                return false;
+              }
+              const r = el.getBoundingClientRect();
+              return r.width > 2 && r.height > 2;
+            };
+            const body = (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 600);
+            const hangup =
+              document.querySelector('[data-tid="hangup-button"]') ||
+              document.querySelector("#hangup-button") ||
+              document.querySelector('button[aria-label*="Leave" i]');
+            const inCall = Boolean(hangup && isVis(hangup));
+
+            const joinEl =
+              document.querySelector('[data-tid="prejoin-join-button"]') ||
+              Array.from(document.querySelectorAll('button, [role="button"]')).find((b) =>
+                /^(Join now|Join meeting)$/i.test((b.textContent || "").trim()) && isVis(b),
+              );
+            const hasJoinNow = Boolean(joinEl && isVis(joinEl));
+            const joinNowDisabled = Boolean(
+              joinEl && (joinEl.disabled || joinEl.getAttribute("aria-disabled") === "true"),
+            );
+
+            const btns = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter(isVis);
+            const txtList = btns.map((b) => (b.textContent || "").replace(/\s+/g, " ").trim());
+            const hasContinueBrowser = txtList.some((t) => /continue on this browser|join on the web instead/i.test(t));
+            const hasDismissPrompt = txtList.some((t) =>
+              /^(Continue without audio or video|Continue without audio|Dismiss|Got it)$/i.test(t),
+            );
+            const hasSignIn = txtList.some((t) => /^Sign in$/i.test(t));
+            const hasErrorRetry = txtList.some((t) => /^(Clear cache and retry|Retry)$/i.test(t));
+            const guestBox = document.querySelector(
+              'input[data-tid="prejoin-display-name-input"], input[placeholder*="Type your name" i]',
+            );
+            const hasGuestNameBox = Boolean(guestBox && isVis(guestBox));
+
+            return {
+              body,
+              inCall,
+              hasJoinNow,
+              joinNowDisabled,
+              hasContinueBrowser,
+              hasDismissPrompt,
+              hasSignIn,
+              hasErrorRetry,
+              hasGuestNameBox,
+            };
+          })
+          .catch(() => null),
+        new Promise((r) => setTimeout(() => r(null), 1000)),
+      ]);
+      if (!res) continue;
+      if (res.body && res.body.length > state.bodySnippet.length) state.bodySnippet = res.body;
+      if (res.inCall) state.inCall = true;
+      if (res.hasJoinNow) {
+        state.hasJoinNow = true;
+        state.joinNowDisabled = res.joinNowDisabled;
+      }
+      if (res.hasContinueBrowser) state.hasContinueBrowser = true;
+      if (res.hasDismissPrompt) state.hasDismissPrompt = true;
+      if (res.hasSignIn) state.hasSignIn = true;
+      if (res.hasErrorRetry) state.hasErrorRetry = true;
+      if (res.hasGuestNameBox) state.hasGuestNameBox = true;
+    }
+  }
+  return state;
 }
 
 async function robustClick(locator, label) {
@@ -525,7 +679,14 @@ function addWebJoinHint(url) {
   return url;
 }
 
-async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure }) {
+async function joinViaAuthenticatedTeamsWeb({
+  meetingUrl,
+  meetingId,
+  workspaceId,
+  ownerEmail,
+  postDisclosure,
+  allowDesktopFallback = true,
+}) {
   const targetUrl = addWebJoinHint(meetingUrl);
   console.log(`[TeamsJoiner] Mode: teams_web_auth | Account: ${ownerEmail} | Meeting: ${targetUrl}`);
   await updateMeetingState(meetingId, {
@@ -537,11 +698,16 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
   const context = await launchPersistentBrowser(false);
   try {
     const page = context.pages()[0] || (await context.newPage());
-    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 60000 });
+    console.log("[TeamsJoiner] Navigating Edge to Teams meeting URL...");
+    await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45000 }).catch((e) => {
+      console.warn("[TeamsJoiner] Initial goto notice (continuing):", e?.message || e);
+    });
+    console.log(`[TeamsJoiner] Loaded initial page: ${page.url()}`);
 
     // Immediately check & dismiss any native external protocol prompt just in case
     await page.waitForTimeout(1200);
     await dismissNativeBrowserProtocolDialog();
+    console.log("[TeamsJoiner] Starting pre-join & meeting-entry monitor loop...");
 
     const continueBrowserSelectors = [
       'button:has-text("Continue on this browser")',
@@ -574,8 +740,8 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
       '[data-tid="hangup-button"]',
       '#hangup-button',
       'button[aria-label*="Leave" i]',
+      'button[data-tid*="hangup"]',
       'button:has-text("Leave")',
-      'text=/Someone in the meeting should let you in|Waiting for others to join|We\'ve let people in the meeting know/i',
     ];
 
     let clickedJoin = false;
@@ -585,41 +751,108 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
     let loginNotified = false;
     let joinClickAttempts = 0;
     let continueBrowserClicks = 0;
+    let retryClicks = 0;
+    let reNavAttempts = 0;
+    let loopIter = 0;
+    const loopStartMs = Date.now();
 
-    // Poll up to 120 seconds across ALL tabs and iframes until actually inside the meeting room / lobby
+    // Poll up to 120 seconds with a single lightweight DOM inspection per tick (zero CDP flood while Teams hydrates!)
     const deadlineMs = Date.now() + 120_000;
     while (Date.now() < deadlineMs) {
-      await page.waitForTimeout(1500);
+      await page.waitForTimeout(2500);
+      loopIter++;
+      const snap = await inspectTeamsWebState(context);
+      if (loopIter === 1 || loopIter % 3 === 0) {
+        console.log(
+          `[TeamsJoiner] Poll #${loopIter} | Title: "${snap.title}" | URL: ${snap.url} | join=${snap.hasJoinNow} inCall=${snap.inCall}`,
+        );
+      }
 
       // 1. Confirm if we already entered the call or lobby
-      const inCallHit = await findVisibleAcrossFrames(context, inCallOrLobbySelectors);
-      if (inCallHit) {
-        activePage = inCallHit.page;
-        activeFrame = inCallHit.frame;
+      if (snap.inCall) {
+        const inCallHit = await findVisibleAcrossFrames(context, inCallOrLobbySelectors);
+        activePage = inCallHit?.page || page;
+        activeFrame = inCallHit?.frame || page.mainFrame();
         enteredCall = true;
-        console.log(`[TeamsJoiner] Confirmed in call / lobby (matched: ${inCallHit.selector})`);
+        console.log(`[TeamsJoiner] Confirmed in call / lobby (matched: ${inCallHit?.selector || "hangup-button"})`);
+        break;
+      }
+      if (
+        clickedJoin &&
+        /Someone in the meeting should let you in|Waiting for others to join|We've let people in the meeting know|When the meeting starts, we'll let people know you're waiting/i.test(
+          snap.bodySnippet,
+        )
+      ) {
+        activePage = page;
+        activeFrame = page.mainFrame();
+        enteredCall = true;
+        console.log("[TeamsJoiner] Confirmed in meeting lobby / waiting room via page text.");
         break;
       }
 
-      // 2. If launcher page shows "Continue on this browser", dismiss any native dialog first then click it
-      const browserHit = await findVisibleAcrossFrames(context, continueBrowserSelectors);
-      if (browserHit) {
-        if (continueBrowserClicks > 0) {
-          // If the button is still visible after a click, ensure no native Edge modal is blocking input
-          await dismissNativeBrowserProtocolDialog();
+      // 1a. Recover automatically if browser briefly hit offline/sleep error (chrome-error:// or about:blank)
+      if (/^(chrome-error:|about:blank)/i.test(snap.url) && loopIter % 2 === 0 && reNavAttempts < 5) {
+        reNavAttempts++;
+        console.log(`[TeamsJoiner] Browser on ${snap.url} (network/sleep recovery) — retrying meeting URL (attempt ${reNavAttempts})...`);
+        await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
+        await page.waitForTimeout(2000);
+        continue;
+      }
+
+      // 1b. Handle genuine Microsoft Teams Web v2 fatal error screen (NEVER click hidden background Retry buttons while booting!)
+      const isGenuineTeamsError =
+        snap.hasErrorRetry &&
+        !snap.hasJoinNow &&
+        /something went wrong|we ran into a problem|couldn't load|oops|try again later|clear cache/i.test(
+          snap.bodySnippet,
+        ) &&
+        !/meeting join|join now|setting things up/i.test(snap.title + " " + snap.bodySnippet);
+      if (isGenuineTeamsError && retryClicks < 2) {
+        const clearCacheBtn = await findVisibleAcrossFrames(context, [
+          'button:has-text("Clear cache and retry")',
+          'button:has-text("Retry")',
+        ]);
+        if (clearCacheBtn) {
+          console.log(`[TeamsJoiner] Teams Web v2 showed genuine error screen — clicking '${clearCacheBtn.selector}' (attempt ${retryClicks + 1})...`);
+          await robustClick(clearCacheBtn.locator, "Clear cache and retry / Retry");
+          retryClicks++;
+          await page.waitForTimeout(4500);
+          continue;
         }
-        await robustClick(browserHit.locator, "Continue on this browser");
-        continueBrowserClicks++;
+      }
+
+      // 1c. Only if >75s have elapsed stuck on plain Teams home (NOT 'Meeting join' and NOT 'setting things up'), re-navigate once
+      if (
+        Date.now() - loopStartMs > 75_000 &&
+        /^https:\/\/teams\.microsoft\.com\/v2\/?(#\/?)?$/i.test(snap.url) &&
+        !snap.hasJoinNow &&
+        !/meeting join|join now|setting things up/i.test(snap.title + " " + snap.bodySnippet) &&
+        !clickedJoin &&
+        reNavAttempts < 2
+      ) {
+        reNavAttempts++;
+        console.log(`[TeamsJoiner] Teams Web stayed on home >75s without opening meeting — re-navigating to meeting URL (attempt ${reNavAttempts})...`);
+        await page.goto(targetUrl, { waitUntil: "domcontentloaded", timeout: 45000 }).catch(() => {});
         await page.waitForTimeout(3000);
         continue;
       }
 
+      // 2. If launcher page shows "Continue on this browser", dismiss any native dialog first then click it
+      if (snap.hasContinueBrowser) {
+        const browserHit = await findVisibleAcrossFrames(context, continueBrowserSelectors);
+        if (browserHit) {
+          if (continueBrowserClicks > 0) {
+            await dismissNativeBrowserProtocolDialog();
+          }
+          await robustClick(browserHit.locator, "Continue on this browser");
+          continueBrowserClicks++;
+          await page.waitForTimeout(2500);
+          continue;
+        }
+      }
+
       // 3. Handle Microsoft SSO account picker / "Stay signed in?" automatically
-      const anyLoginPage = context.pages().find((p) => {
-        if (p.isClosed()) return false;
-        const u = p.url().toLowerCase();
-        return u.includes("login.microsoftonline.com") || u.includes("login.live.com");
-      });
+      const anyLoginPage = snap.onLoginPage;
       if (anyLoginPage) {
         const accountTile = anyLoginPage
           .locator(`[data-test-id="${ownerEmail}"], div[role="button"]:has-text("${ownerEmail}"), small:has-text("${ownerEmail}")`)
@@ -666,14 +899,16 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
           if (stillOnLogin) {
             console.warn("[TeamsJoiner] Teams Web requires manual MFA/password — falling back automatically to signed-in Native Teams Desktop app!");
             await context.close().catch(() => {});
-            const fallbackOk = await tryFallbackToNativeTeamsDesktop({
-              meetingUrl,
-              meetingId,
-              workspaceId,
-              ownerEmail,
-              postDisclosure,
-              reason: "Teams Web profile needs one-time sign-in — automatically joined via your signed-in Native Teams Desktop app.",
-            });
+            const fallbackOk = allowDesktopFallback
+              ? await tryFallbackToNativeTeamsDesktop({
+                  meetingUrl,
+                  meetingId,
+                  workspaceId,
+                  ownerEmail,
+                  postDisclosure,
+                  reason: "Teams Web profile needs one-time sign-in — automatically joined via your signed-in Native Teams Desktop app.",
+                })
+              : false;
             if (fallbackOk) return;
 
             await updateMeetingState(meetingId, {
@@ -688,22 +923,23 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
       }
 
       // 4. Dismiss intermediate audio/video or coachmark prompts
-      const promptHit = await findVisibleAcrossFrames(context, dismissPromptSelectors);
-      if (promptHit) {
-        await robustClick(promptHit.locator, promptHit.selector);
-        await page.waitForTimeout(1500);
-        continue;
+      if (snap.hasDismissPrompt) {
+        const promptHit = await findVisibleAcrossFrames(context, dismissPromptSelectors);
+        if (promptHit) {
+          await robustClick(promptHit.locator, promptHit.selector);
+          await page.waitForTimeout(1500);
+          continue;
+        }
       }
 
-      // 5. If Teams Web opened the anonymous light-meetings page ("Sign in" button visible + Join now disabled),
-      // DO NOT wait forever on disabled Join now! Click "Sign in" or fall back to already-signed-in Teams Desktop app.
-      const signInBtn = await findVisibleAcrossFrames(context, [
-        'button[data-tid="prejoin-signin-button"]',
-        'button:has-text("Sign in")',
-        'a:has-text("Sign in")',
-      ]);
-      if (signInBtn) {
-        if (!loginNotified) {
+      // 5. If Teams Web opened the anonymous light-meetings page ("Sign in" button visible + Join now disabled), click Sign in
+      if (snap.hasSignIn && !snap.hasJoinNow && !loginNotified) {
+        const signInBtn = await findVisibleAcrossFrames(context, [
+          'button[data-tid="prejoin-signin-button"]',
+          'button:has-text("Sign in")',
+          'a:has-text("Sign in")',
+        ]);
+        if (signInBtn) {
           console.log("[TeamsJoiner] Teams Web opened unauthenticated pre-join ('Sign in' visible) — clicking Sign in to use corporate account...");
           await robustClick(signInBtn.locator, "Sign in");
           await page.waitForTimeout(3000);
@@ -711,31 +947,22 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
         }
       }
 
-      // 6. Look for the pre-join "Join now" button across ALL open tabs and iframes
-      const joinHit = await findVisibleAcrossFrames(context, joinSelectors);
-      if (joinHit) {
-        activePage = joinHit.page;
-        activeFrame = joinHit.frame;
-
-        // Wait until button is actually enabled (Teams disables Join now briefly while initializing audio)
-        const isDisabled = await joinHit.locator.isDisabled().catch(() => false);
-        if (isDisabled) {
-          // If Join now is disabled AND a guest name input is visible, we are NOT signed in!
-          const guestNameBox = await findVisibleAcrossFrames(context, [
-            'input[data-tid="prejoin-display-name-input"]',
-            'input[placeholder*="Type your name" i]',
-          ]);
-          if (guestNameBox && !loginNotified) {
+      // 6. Click pre-join "Join now" button once detected!
+      if (snap.hasJoinNow) {
+        if (snap.joinNowDisabled) {
+          if (snap.hasGuestNameBox && !loginNotified) {
             console.warn("[TeamsJoiner] Teams Web profile is not signed in (guest name prompt shown). Checking for signed-in Teams Desktop app fallback...");
             await context.close().catch(() => {});
-            const fallbackOk = await tryFallbackToNativeTeamsDesktop({
-              meetingUrl,
-              meetingId,
-              workspaceId,
-              ownerEmail,
-              postDisclosure,
-              reason: "Teams Web profile not signed in yet — automatically switched to your signed-in Native Teams Desktop app.",
-            });
+            const fallbackOk = allowDesktopFallback
+              ? await tryFallbackToNativeTeamsDesktop({
+                  meetingUrl,
+                  meetingId,
+                  workspaceId,
+                  ownerEmail,
+                  postDisclosure,
+                  reason: "Teams Web profile not signed in yet — automatically switched to your signed-in Native Teams Desktop app.",
+                })
+              : false;
             if (fallbackOk) return;
             await updateMeetingState(meetingId, {
               alarm_status: "failed",
@@ -748,14 +975,18 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
           continue;
         }
 
+        const joinHit = await findVisibleAcrossFrames(context, joinSelectors);
+        if (!joinHit) continue;
+        activePage = joinHit.page;
+        activeFrame = joinHit.frame;
+
         console.log(`[TeamsJoiner] Found enabled Join button via '${joinHit.selector}' on ${activePage.url()}`);
 
         if (joinClickAttempts === 0) {
           await disableMediaBeforeJoin(activeFrame);
-          await activePage.waitForTimeout(500);
+          await activePage.waitForTimeout(400);
         }
 
-        // Bring browser tab to front and click Join now
         await activePage.bringToFront().catch(() => {});
         const clicked = await robustClick(joinHit.locator, "Join now");
         if (clicked) {
@@ -805,6 +1036,24 @@ async function joinViaAuthenticatedTeamsWeb({ meetingUrl, meetingId, workspaceId
       last_alarm_error: null,
     });
     console.log("[TeamsJoiner] Entered meeting room! Status updated to IN_CALL in database.");
+
+    // If running in automated verification test mode, confirm entry and cleanly leave without spamming chat
+    if (process.env.ATLAS_TEST_AUTO_LEAVE === "true") {
+      await activePage.waitForTimeout(1500);
+      const hangupHit = await findVisibleAcrossFrames(context, [
+        '[data-tid="hangup-button"]',
+        '#hangup-button',
+        'button[aria-label*="Leave" i]',
+        'button:has-text("Leave")',
+      ]);
+      if (hangupHit) {
+        await robustClick(hangupHit.locator, "Leave meeting (test auto-leave)");
+        await activePage.waitForTimeout(1000);
+      }
+      console.log("[TeamsJoiner] TEST_WEB_LEFT_CALL_CLEANLY");
+      await updateMeetingState(meetingId, { bot_status: "left", left_at: new Date() });
+      return;
+    }
 
     // Optional disclosure note in meeting chat
     if (postDisclosure) {
@@ -1072,7 +1321,14 @@ async function tryFallbackToNativeTeamsDesktop({ meetingUrl, meetingId, workspac
     return false;
   }
   console.log(`[TeamsJoiner] ${reason}`);
-  await joinViaNativeTeamsDesktop({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure });
+  await joinViaNativeTeamsDesktop({
+    meetingUrl,
+    meetingId,
+    workspaceId,
+    ownerEmail,
+    postDisclosure,
+    allowWebFallback: false,
+  });
   return true;
 }
 
@@ -1461,7 +1717,14 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   });
 }
 
-async function joinViaNativeTeamsDesktop({ meetingUrl, meetingId, workspaceId, ownerEmail, postDisclosure }) {
+async function joinViaNativeTeamsDesktop({
+  meetingUrl,
+  meetingId,
+  workspaceId,
+  ownerEmail,
+  postDisclosure,
+  allowWebFallback = true,
+}) {
   console.log(`[TeamsJoiner] Mode: teams_desktop_app | Account: ${ownerEmail} | Meeting: ${meetingUrl}`);
   await updateMeetingState(meetingId, {
     alarm_status: "joining",
@@ -1469,9 +1732,15 @@ async function joinViaNativeTeamsDesktop({ meetingUrl, meetingId, workspaceId, o
     last_alarm_error: null,
   });
 
-  const deepLink = meetingUrl.startsWith("msteams:")
-    ? meetingUrl
-    : meetingUrl.replace(/^https?:\/\//i, "msteams://");
+  const cleanedUrl = meetingUrl.replace(/[?&]webjoin=true/gi, "");
+  // New Microsoft Teams Desktop v2 expects:
+  // - /l/meetup-join/... -> msteams:/l/meetup-join/...
+  // - /meet/... short links -> msteams://teams.microsoft.com/meet/...
+  const deepLink = cleanedUrl.startsWith("msteams:")
+    ? cleanedUrl
+    : /\/meet\//i.test(cleanedUrl)
+      ? cleanedUrl.replace(/^https?:\/\//i, "msteams://")
+      : cleanedUrl.replace(/^https?:\/\/teams\.microsoft\.com/i, "msteams:").replace(/^https?:\/\//i, "msteams://");
 
   const psScript = String.raw`
 $ErrorActionPreference = "Stop"
@@ -1534,9 +1803,11 @@ $postDisclosure = $env:ATLAS_POST_DISCLOSURE -eq "true"
 $disclosureMsg = $env:ATLAS_DISCLOSURE_MSG
 $testAutoLeave = $env:ATLAS_TEST_AUTO_LEAVE -eq "true"
 
+Write-Output "LAUNCHING_DEEPLINK:$deepLink"
 try {
   Start-Process $deepLink
 } catch {
+  Write-Output "DEEPLINK_FALLBACK_WEBURL"
   Start-Process $webUrl
 }
 
@@ -1555,21 +1826,33 @@ $btnCond = New-Object System.Windows.Automation.PropertyCondition(
 $joined = $false
 $activeMeetingWin = $null
 $mediaDisabled = $false
+$wokeTeamsOnce = $false
+$zeroDesktopStreak = 0
 
-for ($attempt = 0; $attempt -lt 30; $attempt++) {
+for ($attempt = 0; $attempt -lt 22; $attempt++) {
   $teamsPids = @(Get-Process -Name "ms-teams", "Teams" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
   $windows = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+  if ($windows.Count -eq 0) {
+    $zeroDesktopStreak++
+    if ($zeroDesktopStreak -ge 3) {
+      Write-Output "LOCKED_OR_NO_INTERACTIVE_DESKTOP"
+      exit 0
+    }
+    Start-Sleep -Seconds 2
+    continue
+  }
+  $zeroDesktopStreak = 0
+  $teamsWinCount = 0
 
   foreach ($w in $windows) {
     $wpid = 0; $wname = ""
     try { $wpid = $w.Current.ProcessId; $wname = [string]$w.Current.Name } catch { }
     if (($teamsPids -notcontains $wpid) -and ($wname -notmatch "Teams|Microsoft Teams")) { continue }
+    $teamsWinCount++
 
-    # Focus and wake WebView2 accessibility tree on every meeting-join window (or Teams window if no Meeting join title yet)
-    if ($wname -match "Meeting join|Microsoft Teams") {
-      Wake-WebView2 $w
-      Start-Sleep -Milliseconds 700
-    }
+    # Always focus and wake WebView2 accessibility tree on EVERY Teams window (meeting titles often omit 'Meeting join')
+    Wake-WebView2 $w
+    Start-Sleep -Milliseconds 600
 
     $buttons = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
 
@@ -1580,23 +1863,43 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
       if ($ba -eq "hangup-button" -or $bn -match "^Leave(\s|$|\()") {
         $joined = $true
         $activeMeetingWin = $w
-        Write-Output "ALREADY_IN_CALL"
+        Write-Output "ALREADY_IN_CALL:$wname"
         break
       }
     }
     if ($joined) { break }
 
+    # Dismiss intermediate audio/video or coachmark prompts inside Teams Desktop if present
+    foreach ($b in $buttons) {
+      $bn = ""
+      try { $bn = [string]$b.Current.Name } catch { }
+      if ($bn -match "^(Continue without audio|Continue without audio or video|Got it|Dismiss)$") {
+        Write-Output "DISMISSING_PROMPT:$bn"
+        Click-Element $b $false | Out-Null
+        Start-Sleep -Milliseconds 800
+      }
+    }
+
     # Locate the exact pre-join Join now button (AutoId='prejoin-join-button' or Name='Join now')
     $joinBtn = $null
+    $joinBtnEnabled = $true
     foreach ($b in $buttons) {
       $bn = ""; $ba = ""
-      try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+      try {
+        $bn = [string]$b.Current.Name
+        $ba = [string]$b.Current.AutomationId
+        $joinBtnEnabled = [bool]$b.Current.IsEnabled
+      } catch { }
       if ($ba -eq "prejoin-join-button" -or $bn -match "^(Join now|Join meeting)$") {
         $joinBtn = $b
         break
       }
     }
     if (-not $joinBtn) { continue }
+    if (-not $joinBtnEnabled) {
+      Write-Output "PREJOIN_INITIALIZING:$wname"
+      continue
+    }
 
     Write-Output "FOUND_PREJOIN_WINDOW:$wname"
 
@@ -1659,6 +1962,13 @@ for ($attempt = 0; $attempt -lt 30; $attempt++) {
     if ($joined) { break }
   }
   if ($joined) { break }
+  if ($attempt -eq 3 -and $teamsWinCount -eq 0 -and -not $wokeTeamsOnce) {
+    $wokeTeamsOnce = $true
+    Write-Output "NO_TEAMS_WINDOW_YET_WAKING_MS_TEAMS"
+    try { Start-Process "ms-teams.exe" } catch { }
+    Start-Sleep -Seconds 4
+    try { Start-Process $deepLink } catch { }
+  }
   Start-Sleep -Seconds 2
 }
 
@@ -1767,13 +2077,35 @@ if ($joined) {
 
   const autoClickedJoin = String(result).includes("JOINED_OK");
   console.log(`[TeamsJoiner] Native Teams Desktop result: ${result}`);
+  if (!autoClickedJoin) {
+    if (allowWebFallback) {
+      const reason = String(result).includes("LOCKED_OR_NO_INTERACTIVE_DESKTOP")
+        ? "Windows desktop is locked/non-interactive (UI Automation unavailable for ms-teams.exe)"
+        : "Native Teams Desktop did not complete auto-join within timeout";
+      console.warn(`[TeamsJoiner] ${reason} — seamlessly falling back to Authenticated Teams Web Profile (works even on locked screen)!`);
+      await joinViaAuthenticatedTeamsWeb({
+        meetingUrl,
+        meetingId,
+        workspaceId,
+        ownerEmail,
+        postDisclosure,
+        allowDesktopFallback: false,
+      });
+      return;
+    }
+    await updateMeetingState(meetingId, {
+      alarm_status: "failed",
+      last_alarm_error:
+        "Teams Desktop window did not reach 'Join now' automatically (ensure Windows screen is unlocked and Microsoft Teams Desktop is signed in).",
+    });
+    return;
+  }
+
   await updateMeetingState(meetingId, {
     bot_status: "in_call",
     alarm_status: "joined",
     joined_at: new Date(),
-    last_alarm_error: autoClickedJoin
-      ? null
-      : "Opened meeting directly in your native Teams Desktop app (if screen was locked, click 'Join now' in Teams).",
+    last_alarm_error: null,
   });
 
   // Stay attached during live call for continuous Voice + Text Smart Auto interaction (unless running short auto-leave verification test)
@@ -1816,6 +2148,15 @@ async function main() {
 
 main().catch(async (err) => {
   console.error("[TeamsJoiner] Fatal error:", err);
+  try {
+    const meetingId = process.env.LIVE_MEETING_ID || "";
+    if (meetingId) {
+      await updateMeetingState(meetingId, {
+        alarm_status: "failed",
+        last_alarm_error: String(err?.message || err).slice(0, 300),
+      });
+    }
+  } catch {}
   try {
     if (pool) await pool.end();
   } catch {}

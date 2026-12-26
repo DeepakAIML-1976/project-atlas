@@ -81,7 +81,7 @@ foreach ($m in $rangeItems) {
     $loc = if ($m.Location) { [string]$m.Location } else { "" }
     $combined = $body + " " + $loc
 
-    if ($combined -match 'https://teams\\.microsoft\\.com/l/meetup-join/[^\\s>"\\'']+') {
+    if ($combined -match 'https://teams\\.microsoft\\.com/(?:l/meetup-join|meet)/[^\\s>"\\'']+') {
       $url = $matches[0]
       $platform = "teams"
     } elseif ($combined -match 'https://[a-zA-Z0-9\\.\\-_]*zoom\\.us/j/[^\\s>"\\'']+') {
@@ -179,8 +179,9 @@ export async function syncOutlookCalendar(
     logger.info({ count: meetings.length, workspaceId }, "Scanned Outlook calendar items");
 
     // Automatically prune past meetings whose date and time have already passed
+    // Preserve armed/triggered/joining/joined/failed rows for 45 minutes so active auto-joins are never deleted mid-launch
     const now = new Date();
-    const armedGraceCutoff = new Date(now.getTime() - 10 * 60 * 1000);
+    const activeAlarmGraceCutoff = new Date(now.getTime() - 45 * 60 * 1000);
     const staleCallCutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
     await db
       .delete(atlasLiveMeetingsTable)
@@ -190,13 +191,13 @@ export async function syncOutlookCalendar(
           or(
             and(
               sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
-              sql`(${atlasLiveMeetingsTable.alarmStatus} IS NULL OR ${atlasLiveMeetingsTable.alarmStatus} <> 'armed')`,
+              sql`COALESCE(${atlasLiveMeetingsTable.alarmStatus}, 'none') NOT IN ('armed', 'triggered', 'joining', 'joined', 'failed')`,
               sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${now}`,
             ),
             and(
               sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
-              sql`${atlasLiveMeetingsTable.alarmStatus} = 'armed'`,
-              sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${armedGraceCutoff}`,
+              sql`COALESCE(${atlasLiveMeetingsTable.alarmStatus}, 'none') IN ('armed', 'triggered', 'joining', 'joined', 'failed')`,
+              sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${activeAlarmGraceCutoff}`,
             ),
             and(
               eq(atlasLiveMeetingsTable.botStatus, "in_call"),
@@ -249,7 +250,7 @@ export async function syncOutlookCalendar(
           location: m.location || null,
           scheduledAt: scheduledDate,
           botStatus: "idle", // Not assigned to bot by default - user selects
-          botDisplayName: "Deepak's AI Representative (Atlas)",
+          botDisplayName: targetAccount || "deepak.paranjape@kentplc.com",
         })
         .returning();
 

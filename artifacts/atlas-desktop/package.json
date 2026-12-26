@@ -38,6 +38,10 @@
         "to": "api-server/node_modules/@electric-sql/pglite"
       },
       {
+        "from": "../api-server/node_modules/playwright-core",
+        "to": "scripts/node_modules/playwright-core"
+      },
+      {
         "from": "../atlas-web/dist/public",
         "to": "atlas-web/dist/public"
       },

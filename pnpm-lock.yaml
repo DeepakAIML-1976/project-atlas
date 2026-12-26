@@ -138,6 +138,9 @@ importers:
       playwright:
         specifier: ^1.64.0
         version: 1.64.0
+      playwright-core:
+        specifier: ^1.64.0
+        version: 1.64.0
     devDependencies:
       '@types/cookie-parser':
         specifier: ^1.4.10
