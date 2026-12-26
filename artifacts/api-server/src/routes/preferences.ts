@@ -257,7 +257,41 @@ router.put("/atlas/voice/config", async (req, res): Promise<void> => {
       azureVoiceName: typeof body.azureVoiceName === "string" ? body.azureVoiceName : undefined,
       openaiApiKey: typeof body.openaiApiKey === "string" ? body.openaiApiKey : undefined,
     });
-    res.json({ success: true, config });
+
+    // If user selected/saved an ElevenLabs cloned Voice ID or Azure Speech voice, activate it in guidelines immediately
+    let updatedPolicy = null;
+    if (
+      (typeof body.elevenlabsVoiceId === "string" && body.elevenlabsVoiceId.trim()) ||
+      (typeof body.azureSpeechKey === "string" && body.azureSpeechKey.trim())
+    ) {
+      const [existingPref] = await db
+        .select()
+        .from(atlasTwinPreferencesTable)
+        .where(eq(atlasTwinPreferencesTable.workspaceId, context.workspaceId))
+        .limit(1);
+      const cur = normalizeMeetingPolicy(existingPref?.meetingInteractionPolicy);
+      const next = normalizeMeetingPolicy({
+        ...cur,
+        ...(typeof body.elevenlabsVoiceId === "string" && body.elevenlabsVoiceId.trim()
+          ? { voiceProvider: "elevenlabs_tts", voiceName: body.elevenlabsVoiceId.trim() }
+          : {
+              voiceProvider: "azure_neural_tts",
+              voiceName:
+                (typeof body.azureVoiceName === "string" && body.azureVoiceName.trim()) ||
+                config.azureVoiceName ||
+                "en-IN-PrabhatNeural",
+            }),
+      });
+      if (existingPref) {
+        await db
+          .update(atlasTwinPreferencesTable)
+          .set({ meetingInteractionPolicy: next as unknown as Record<string, unknown>, updatedAt: new Date() })
+          .where(eq(atlasTwinPreferencesTable.id, existingPref.id));
+        updatedPolicy = next;
+      }
+    }
+
+    res.json({ success: true, config, ...(updatedPolicy ? { guidelines: updatedPolicy } : {}) });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || "Failed to save voice configuration" });
   }

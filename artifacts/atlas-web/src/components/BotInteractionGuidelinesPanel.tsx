@@ -165,9 +165,10 @@ export function BotInteractionGuidelinesPanel() {
       }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/voice/config'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/meetings/guidelines'] });
       setElApiKeyInput('');
       setAzKeyInput('');
-      setVoiceFeedback({ type: 'success', message: 'Voice credentials encrypted and saved securely on this workstation.' });
+      setVoiceFeedback({ type: 'success', message: 'Voice credentials encrypted, saved, and activated on this workstation.' });
     },
     onError: (err: any) => {
       setVoiceFeedback({ type: 'error', message: err?.message || 'Could not save voice credentials.' });

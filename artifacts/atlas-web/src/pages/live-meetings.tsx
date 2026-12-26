@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock, ClipboardList, Mail, FileText } from 'lucide-react';
+import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock, ClipboardList, Mail, FileText, Volume2 } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
 import { BotInteractionGuidelinesPanel } from '@/components/BotInteractionGuidelinesPanel';
@@ -136,9 +136,12 @@ export function LiveMeetings() {
 
   // Live simulator transcript state
   const [speakerName, setSpeakerName] = useState('VP Projects');
+  const [transcriptChannel, setTranscriptChannel] = useState<'voice' | 'chat'>('voice');
   const [transcriptText, setTranscriptText] = useState('Deepak, what flange rating and material specification do you recommend for the wet sour gas line?');
   const [momRecipientEmail, setMomRecipientEmail] = useState('deepak.paranjape@kentplc.com');
   const [momFeedback, setMomFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [simVoiceAudioUrl, setSimVoiceAudioUrl] = useState<string | null>(null);
+  const [simVoiceStatus, setSimVoiceStatus] = useState<string | null>(null);
   const [lastTranscriptResult, setLastTranscriptResult] = useState<{
     triggerDetected: boolean;
     note?: string;
@@ -148,6 +151,7 @@ export function LiveMeetings() {
     riskLevel?: string;
     autonomousDelivered?: boolean;
     replyText?: string;
+    spokenText?: string;
   } | null>(null);
 
   const meetingsQuery = useQuery<{ liveMeetings: LiveMeeting[] }>({
@@ -350,8 +354,32 @@ export function LiveMeetings() {
     },
   });
 
+  const speakSimulatedReply = async (textToSpeak: string) => {
+    if (!textToSpeak.trim()) return;
+    setSimVoiceStatus('Synthesizing your cloned voice…');
+    setSimVoiceAudioUrl(null);
+    try {
+      const synth = await apiFetch<{ success: boolean; audioBase64: string; mimeType: string; providerUsed: string }>(
+        '/api/atlas/voice/test',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ text: textToSpeak }),
+        },
+      );
+      if (synth.success && synth.audioBase64) {
+        setSimVoiceAudioUrl(`data:${synth.mimeType || 'audio/wav'};base64,${synth.audioBase64}`);
+        setSimVoiceStatus(`Playing reply via ${synth.providerUsed}`);
+      } else {
+        setSimVoiceStatus('Voice synthesis did not return audio.');
+      }
+    } catch (err: any) {
+      setSimVoiceStatus(`Voice preview error: ${err?.message || 'Check Voice Studio settings'}`);
+    }
+  };
+
   const transcriptMutation = useMutation({
-    mutationFn: async (payload: { speakerName: string; text: string }) => {
+    mutationFn: async (payload: { speakerName: string; text: string; sourceChannel: 'voice' | 'chat' }) => {
       if (!selectedMeetingId) return;
       return apiFetch(`/api/atlas/live-meetings/${selectedMeetingId}/transcript`, {
         method: 'POST',
@@ -362,6 +390,8 @@ export function LiveMeetings() {
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings', selectedMeetingId] });
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/authorization-inbox'] });
+      setSimVoiceAudioUrl(null);
+      setSimVoiceStatus(null);
       setLastTranscriptResult({
         triggerDetected: data.triggerDetected,
         note: data.extractedNote,
@@ -371,7 +401,15 @@ export function LiveMeetings() {
         riskLevel: data.riskLevel,
         autonomousDelivered: data.autonomousDelivered,
         replyText: data.replyText,
+        spokenText: data.spokenText,
       });
+      // Automatically synthesize & play Deepak's cloned voice whenever the bot decides SPEAK or BOTH!
+      if (data.triggerDetected && (data.actionDecision === 'speak' || data.actionDecision === 'both')) {
+        const spoken = data.spokenText || data.replyText;
+        if (spoken) {
+          void speakSimulatedReply(spoken);
+        }
+      }
     },
   });
 
@@ -493,6 +531,7 @@ export function LiveMeetings() {
     transcriptMutation.mutate({
       speakerName: speakerName.trim() || 'Speaker',
       text: transcriptText.trim(),
+      sourceChannel: transcriptChannel,
     });
   };
 
@@ -1082,30 +1121,53 @@ export function LiveMeetings() {
               </div>
 
               <form onSubmit={handleSendTranscript} style={{ marginBottom: 20 }}>
-                <div className="field">
-                  <label className="label">Meeting Participant Speaker Name</label>
-                  <input
-                    className="input"
-                    value={speakerName}
-                    onChange={(e) => setSpeakerName(e.target.value)}
-                    required
-                  />
+                <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
+                  <div className="field">
+                    <label className="label">Meeting Participant Speaker Name</label>
+                    <input
+                      className="input"
+                      value={speakerName}
+                      onChange={(e) => setSpeakerName(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="field">
+                    <label className="label">Trigger Input Channel</label>
+                    <select
+                      className="input"
+                      value={transcriptChannel}
+                      onChange={(e) => setTranscriptChannel(e.target.value as 'voice' | 'chat')}
+                    >
+                      <option value="voice">🎙️ Spoken Audio (Voice Caption)</option>
+                      <option value="chat">💬 Typed Message (Teams Chat)</option>
+                    </select>
+                  </div>
                 </div>
 
                 <div className="field">
-                  <label className="label">Simulated Spoken Audio Transcript Text</label>
+                  <label className="label">
+                    {transcriptChannel === 'voice'
+                      ? 'Simulated Spoken Audio Transcript Text'
+                      : 'Simulated Teams Meeting Chat Message'}
+                  </label>
                   <textarea
                     className="input"
                     value={transcriptText}
                     onChange={(e) => setTranscriptText(e.target.value)}
                     style={{ minHeight: 80 }}
-                    placeholder="Type spoken sentence in call (include 'Deepak' to test acoustic trigger)..."
+                    placeholder="Type spoken sentence or chat question (include 'Deepak' to trigger)..."
                     required
                   />
                 </div>
 
                 <button className="btn btn-primary" disabled={transcriptMutation.isPending} style={{ width: '100%' }}>
-                  <Send size={14} /> Ingest Live Audio Stream Line <Sparkles size={14} />
+                  <Send size={14} />{' '}
+                  {transcriptMutation.isPending
+                    ? 'Evaluating Trigger & Generating Reply…'
+                    : transcriptChannel === 'voice'
+                    ? 'Test Voice Trigger (Auto-Plays Cloned Voice)'
+                    : 'Test Chat Trigger (Text Reply)'}{' '}
+                  <Sparkles size={14} />
                 </button>
               </form>
 
@@ -1139,9 +1201,35 @@ export function LiveMeetings() {
                           </p>
                         )}
                         {lastTranscriptResult.replyText && (
-                          <p style={{ margin: '6px 0 0', fontSize: 12, background: 'rgba(255,255,255,0.75)', padding: '6px 8px', borderRadius: 4 }}>
+                          <div style={{ margin: '6px 0 0', fontSize: 12, background: 'rgba(255,255,255,0.8)', padding: '8px 10px', borderRadius: 4 }}>
                             <strong>Delivered / Proposed Reply:</strong> {lastTranscriptResult.replyText}
-                          </p>
+                            <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                className="btn btn-outline"
+                                style={{ fontSize: 11, padding: '4px 10px' }}
+                                onClick={() =>
+                                  void speakSimulatedReply(
+                                    lastTranscriptResult.spokenText || lastTranscriptResult.replyText || '',
+                                  )
+                                }
+                              >
+                                <Volume2 size={12} /> Speak Reply in My Cloned Voice
+                              </button>
+                              {simVoiceStatus && (
+                                <span style={{ fontSize: 11, color: '#475569' }}>{simVoiceStatus}</span>
+                              )}
+                            </div>
+                            {simVoiceAudioUrl && (
+                              <audio
+                                key={simVoiceAudioUrl}
+                                controls
+                                autoPlay
+                                src={simVoiceAudioUrl}
+                                style={{ width: '100%', height: 34, marginTop: 8 }}
+                              />
+                            )}
+                          </div>
                         )}
                         {!lastTranscriptResult.autonomousDelivered && (
                           <Link href="/authorization-inbox" className="btn btn-outline" style={{ marginTop: 8, fontSize: 11, padding: '4px 10px' }}>
