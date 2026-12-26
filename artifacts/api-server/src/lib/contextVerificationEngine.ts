@@ -906,10 +906,13 @@ export async function gather8TierHierarchyContext(
         .filter(Boolean)
         .join(" | ");
       const rel = scoreRecordRelevance(`${ku.domain} ${ku.topic}`, fullKuText, signals);
-      const sem = scoreKnowledgeUnitSearch(ku, combinedQueryForSemantic, true);
+      const sem =
+        combinedQueryForSemantic.length >= 6
+          ? scoreKnowledgeUnitSearch(ku, combinedQueryForSemantic, true)
+          : { matched: false, score: 0, matchedViaSemantic: false };
       // Require strong topical match (avoid matching unrelated rules on a single generic word like "line" or "subject")
       const strongRel = rel.isRelevant && rel.score >= 12;
-      const strongSem = sem.matched && sem.score >= 38 && sem.matchedTerms.length >= 2;
+      const strongSem = sem.matched && sem.score >= 38;
       const isRelevant = strongRel || strongSem;
       let combinedScore = rel.score + (sem.matched ? Math.round(sem.score * 0.45) : 0);
       if (isRelevant) {
