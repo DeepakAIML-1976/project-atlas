@@ -1075,5 +1075,28 @@ router.patch("/atlas/integrations/companion/meeting-state", async (req, res): Pr
   }
 });
 
+// POST local companion TTS synthesis endpoint — keeps encrypted ElevenLabs/Azure/OpenAI keys strictly inside API server
+router.post("/atlas/integrations/companion/tts", async (req, res): Promise<void> => {
+  try {
+    const { text, voiceProvider, voiceName, speechRate } = req.body || {};
+    if (!text || typeof text !== "string") {
+      res.status(400).json({ error: "text is required" });
+      return;
+    }
+    const { synthesizeVoiceWavBuffer } = await import("../lib/atlasVoiceEngine.js");
+    const synth = await synthesizeVoiceWavBuffer({
+      text,
+      voiceProvider: voiceProvider || "windows_neural_tts",
+      voiceName: typeof voiceName === "string" ? voiceName : "",
+      speechRate: Number(speechRate || 1.0),
+    });
+    res.setHeader("Content-Type", "audio/wav");
+    res.setHeader("X-Atlas-TTS-Provider", synth.providerUsed);
+    res.send(synth.wavBuffer);
+  } catch (err: any) {
+    res.status(400).json({ error: err?.message || "Companion TTS synthesis failed" });
+  }
+});
+
 export default router;
 

@@ -13,7 +13,8 @@ export type VoiceProvider =
   | "windows_neural_tts"
   | "edge_neural_tts"
   | "openai_tts"
-  | "elevenlabs_tts";
+  | "elevenlabs_tts"
+  | "azure_neural_tts";
 
 export interface MeetingInteractionPolicy {
   defaultMode: MeetingInteractionMode;
@@ -88,6 +89,7 @@ const VALID_PROVIDERS = new Set<VoiceProvider>([
   "edge_neural_tts",
   "openai_tts",
   "elevenlabs_tts",
+  "azure_neural_tts",
 ]);
 
 export function normalizeMeetingPolicy(raw: unknown): MeetingInteractionPolicy {

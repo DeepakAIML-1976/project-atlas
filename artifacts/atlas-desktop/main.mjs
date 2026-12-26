@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog } from "electron";
+import { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, dialog, session } from "electron";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -309,6 +309,15 @@ app.on("before-quit", (event) => {
 
 app.whenReady().then(async () => {
   try {
+    // Allow microphone access strictly on the local loopback Desktop App origin (for in-app Voice Clone Recorder)
+    session.defaultSession.setPermissionRequestHandler((webContents, permission, callback) => {
+      const url = webContents?.getURL() || "";
+      if (permission === "media" && (url.startsWith("http://127.0.0.1") || url.startsWith("http://localhost"))) {
+        callback(true);
+        return;
+      }
+      callback(false);
+    });
     await startEmbeddedApiServer();
     createMainWindow();
     createSystemTray();

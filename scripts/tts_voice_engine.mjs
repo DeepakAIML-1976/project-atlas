@@ -365,6 +365,31 @@ async function synthesizeElevenLabsWav(text, wavPath, { voiceName = "" } = {}) {
   fs.writeFileSync(wavPath, Buffer.concat([header, pcm]));
 }
 
+async function synthesizeViaLocalCompanionApi(text, wavPath, { voiceProvider, voiceName, speechRate }) {
+  const apiBase = (process.env.ATLAS_API_BASE_URL || process.env.ATLAS_API_BASE || "").replace(/\/$/, "");
+  if (!apiBase) return null;
+  const res = await fetch(`${apiBase}/api/atlas/integrations/companion/tts`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      text,
+      voiceProvider,
+      voiceName: voiceName || "",
+      speechRate: Number(speechRate || 1.0),
+    }),
+  });
+  if (!res.ok) {
+    const errTxt = await res.text().catch(() => "");
+    throw new Error(`Companion TTS HTTP ${res.status}: ${errTxt.slice(0, 180)}`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 44) {
+    throw new Error("Companion TTS returned empty audio buffer");
+  }
+  fs.writeFileSync(wavPath, buf);
+  return res.headers.get("x-atlas-tts-provider") || voiceProvider;
+}
+
 export async function speakText(text, config = {}) {
   const cleanText = String(text || "").replace(/\s+/g, " ").trim();
   if (!cleanText) return { ok: false, error: "Empty text" };
@@ -377,21 +402,38 @@ export async function speakText(text, config = {}) {
 
   let usedProvider = provider;
   try {
-    if (provider === "openai_tts") {
+    if (provider === "elevenlabs_tts" || provider === "azure_neural_tts" || provider === "openai_tts") {
+      // 1. Prefer encrypted local API server TTS (keeps API keys strictly inside the API server)
+      let synthesizedViaApi = false;
       try {
-        await synthesizeOpenAIWav(cleanText, wavPath, { voiceName, speechRate });
-      } catch (err) {
-        console.warn("[TTSEngine] OpenAI TTS fallback to Windows TTS:", err?.message || err);
-        usedProvider = "windows_neural_tts";
-        await synthesizeWindowsWav(cleanText, wavPath, { voiceName: "", speechRate });
+        const apiProvider = await synthesizeViaLocalCompanionApi(cleanText, wavPath, {
+          voiceProvider: provider,
+          voiceName,
+          speechRate,
+        });
+        if (apiProvider) {
+          usedProvider = apiProvider;
+          synthesizedViaApi = true;
+        }
+      } catch (apiErr) {
+        console.warn(`[TTSEngine] Companion API ${provider} notice:`, apiErr?.message || apiErr);
       }
-    } else if (provider === "elevenlabs_tts") {
-      try {
-        await synthesizeElevenLabsWav(cleanText, wavPath, { voiceName });
-      } catch (err) {
-        console.warn("[TTSEngine] ElevenLabs TTS fallback to Windows TTS:", err?.message || err);
-        usedProvider = "windows_neural_tts";
-        await synthesizeWindowsWav(cleanText, wavPath, { voiceName: "", speechRate });
+
+      // 2. Fallback to direct env vars if running standalone, else graceful Windows Neural TTS fallback
+      if (!synthesizedViaApi) {
+        try {
+          if (provider === "openai_tts") {
+            await synthesizeOpenAIWav(cleanText, wavPath, { voiceName, speechRate });
+          } else if (provider === "elevenlabs_tts") {
+            await synthesizeElevenLabsWav(cleanText, wavPath, { voiceName });
+          } else {
+            throw new Error("Azure Speech requires local API voice-config.json");
+          }
+        } catch (err) {
+          console.warn(`[TTSEngine] ${provider} fallback to Windows TTS:`, err?.message || err);
+          usedProvider = "windows_neural_tts";
+          await synthesizeWindowsWav(cleanText, wavPath, { voiceName: "", speechRate });
+        }
       }
     } else {
       // windows_neural_tts & edge_neural_tts (local neural/OneCore synthesis with zero cloud latency)

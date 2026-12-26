@@ -5,7 +5,16 @@ import { workspaceContext, getTwinDisplayName } from "../lib/atlas";
 import {
   DEFAULT_MEETING_INTERACTION_POLICY,
   normalizeMeetingPolicy,
+  type VoiceProvider,
 } from "../lib/meetingGuidelines.js";
+import {
+  cloneVoiceWithElevenLabs,
+  getVoiceConfigStatus,
+  listElevenLabsVoices,
+  listWindowsAudioOutputDevices,
+  saveVoiceConfig,
+  synthesizeVoiceWavBuffer,
+} from "../lib/atlasVoiceEngine.js";
 
 const router: IRouter = Router();
 
@@ -212,6 +221,155 @@ router.put("/atlas/meetings/guidelines", async (req, res): Promise<void> => {
     res.json({ success: true, guidelines: policy });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || "Failed to save meeting guidelines" });
+  }
+});
+
+// GET /api/atlas/voice/config — safe masked voice credentials status + Windows audio output devices
+router.get("/atlas/voice/config", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  try {
+    const [config, devices] = await Promise.all([
+      Promise.resolve(getVoiceConfigStatus()),
+      listWindowsAudioOutputDevices(),
+    ]);
+    const vbCableDetected = devices.some((d) => /cable\s*input|vb-audio/i.test(d.name));
+    res.json({ config, devices, vbCableDetected, platform: process.platform });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to load voice configuration" });
+  }
+});
+
+// PUT /api/atlas/voice/config — encrypt & save ElevenLabs / Azure / OpenAI voice credentials locally
+router.put("/atlas/voice/config", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  try {
+    const body = req.body || {};
+    const config = saveVoiceConfig({
+      elevenlabsApiKey: typeof body.elevenlabsApiKey === "string" ? body.elevenlabsApiKey : undefined,
+      elevenlabsVoiceId: typeof body.elevenlabsVoiceId === "string" ? body.elevenlabsVoiceId : undefined,
+      elevenlabsVoiceLabel: typeof body.elevenlabsVoiceLabel === "string" ? body.elevenlabsVoiceLabel : undefined,
+      azureSpeechKey: typeof body.azureSpeechKey === "string" ? body.azureSpeechKey : undefined,
+      azureSpeechRegion: typeof body.azureSpeechRegion === "string" ? body.azureSpeechRegion : undefined,
+      azureVoiceName: typeof body.azureVoiceName === "string" ? body.azureVoiceName : undefined,
+      openaiApiKey: typeof body.openaiApiKey === "string" ? body.openaiApiKey : undefined,
+    });
+    res.json({ success: true, config });
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to save voice configuration" });
+  }
+});
+
+// GET /api/atlas/voice/elevenlabs-voices — fetch user's cloned & available ElevenLabs voices
+router.get("/atlas/voice/elevenlabs-voices", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  const result = await listElevenLabsVoices();
+  if (!result.success) {
+    res.status(400).json(result);
+    return;
+  }
+  res.json(result);
+});
+
+// POST /api/atlas/voice/clone — upload recorded/uploaded voice sample to ElevenLabs Instant Voice Clone & activate
+router.post("/atlas/voice/clone", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  try {
+    const { audioBase64, mimeType, filename, voiceName, description, apiKey } = req.body || {};
+    const cloned = await cloneVoiceWithElevenLabs({
+      audioBase64: String(audioBase64 || ""),
+      mimeType: typeof mimeType === "string" ? mimeType : undefined,
+      filename: typeof filename === "string" ? filename : undefined,
+      voiceName: typeof voiceName === "string" ? voiceName : `${context.ownerName || "Deepak"} (Atlas Twin)`,
+      description: typeof description === "string" ? description : undefined,
+      apiKeyOverride: typeof apiKey === "string" ? apiKey : undefined,
+    });
+
+    if (!cloned.success || !cloned.voiceId) {
+      res.status(400).json({ success: false, error: cloned.error || "Voice cloning failed." });
+      return;
+    }
+
+    // Automatically activate the newly cloned voice in the workspace's Meeting Interaction Guidelines!
+    const [existing] = await db
+      .select()
+      .from(atlasTwinPreferencesTable)
+      .where(eq(atlasTwinPreferencesTable.workspaceId, context.workspaceId))
+      .limit(1);
+
+    const currentPolicy = normalizeMeetingPolicy(existing?.meetingInteractionPolicy);
+    const updatedPolicy = normalizeMeetingPolicy({
+      ...currentPolicy,
+      voiceProvider: "elevenlabs_tts",
+      voiceName: cloned.voiceId,
+    });
+
+    if (existing) {
+      await db
+        .update(atlasTwinPreferencesTable)
+        .set({
+          meetingInteractionPolicy: updatedPolicy as unknown as Record<string, unknown>,
+          updatedAt: new Date(),
+        })
+        .where(eq(atlasTwinPreferencesTable.id, existing.id));
+    }
+
+    res.json({
+      success: true,
+      voiceId: cloned.voiceId,
+      voiceLabel: cloned.voiceLabel,
+      config: getVoiceConfigStatus(),
+      guidelines: updatedPolicy,
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || "Voice cloning error" });
+  }
+});
+
+// POST /api/atlas/voice/test — synthesize a test piping sentence and return playable WAV (audio/wav base64)
+router.post("/atlas/voice/test", async (req, res): Promise<void> => {
+  const context = await workspaceContext(req, res);
+  if (!context) return;
+
+  try {
+    const [pref] = await db
+      .select({ meetingInteractionPolicy: atlasTwinPreferencesTable.meetingInteractionPolicy })
+      .from(atlasTwinPreferencesTable)
+      .where(eq(atlasTwinPreferencesTable.workspaceId, context.workspaceId))
+      .limit(1);
+    const policy = normalizeMeetingPolicy(pref?.meetingInteractionPolicy);
+
+    const text =
+      typeof req.body?.text === "string" && req.body.text.trim()
+        ? req.body.text.trim()
+        : "Hi everyone, this is Deepak's AI representative. For the wet sour gas line on Project 5884, we require ASTM A105N carbon steel flanges compliant with NACE MR0175.";
+    const voiceProvider = (req.body?.voiceProvider || policy.voiceProvider) as VoiceProvider;
+    const voiceName = typeof req.body?.voiceName === "string" ? req.body.voiceName : policy.voiceName;
+    const speechRate = Number(req.body?.speechRate || policy.speechRate || 1.0);
+
+    const synth = await synthesizeVoiceWavBuffer({
+      text,
+      voiceProvider,
+      voiceName,
+      speechRate,
+    });
+
+    res.json({
+      success: true,
+      providerUsed: synth.providerUsed,
+      mimeType: "audio/wav",
+      audioBase64: synth.wavBuffer.toString("base64"),
+      bytes: synth.wavBuffer.length,
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, error: err?.message || "Voice synthesis test failed" });
   }
 });
 

@@ -331,24 +331,32 @@ function loadPlaywrightChromium() {
   );
 }
 
-async function launchPersistentBrowser(headless = false) {
+async function launchPersistentBrowser(headless = false, { useRealMicrophone = false } = {}) {
   const chromium = loadPlaywrightChromium();
   fs.mkdirSync(PROFILE_DIR, { recursive: true });
   disableExternalTeamsProtocolInProfile();
+
+  const launchArgs = [
+    "--use-fake-ui-for-media-stream",
+    "--disable-notifications",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-features=ExternalProtocolDialog",
+  ];
+  // Only inject a fake audio device when no real/virtual mic (e.g. VB-Cable) is configured;
+  // when useRealMicrophone=true, Edge passes real VB-Cable ("CABLE Output") voice straight into Teams!
+  if (!useRealMicrophone) {
+    launchArgs.push("--use-fake-device-for-media-stream");
+  } else {
+    console.log("[TeamsJoiner] Real/Virtual Microphone routing ENABLED for Teams Web (VB-Cable / system mic active).");
+  }
 
   const commonOpts = {
     headless,
     viewport: { width: 1280, height: 800 },
     permissions: ["microphone", "camera"],
     ignoreDefaultArgs: ["--enable-automation"],
-    args: [
-      "--use-fake-ui-for-media-stream",
-      "--use-fake-device-for-media-stream",
-      "--disable-notifications",
-      "--no-first-run",
-      "--no-default-browser-check",
-      "--disable-features=ExternalProtocolDialog",
-    ],
+    args: launchArgs,
   };
 
   for (const channel of ["msedge", "chrome", undefined]) {
@@ -413,7 +421,11 @@ async function runSetupLogin() {
   console.log("Sign in with deepak.paranjape@kentplc.com (+ MFA).");
   console.log("Once your Teams home/calendar loads, close the browser window.\n");
 
-  const context = await launchPersistentBrowser(false);
+  const prePolicy = await loadWorkspaceMeetingPolicy(workspaceId).catch(() => ({}));
+  const useRealMicrophone = Boolean(
+    prePolicy?.audioOutputDevice && String(prePolicy.audioOutputDevice).trim().length > 0,
+  );
+  const context = await launchPersistentBrowser(false, { useRealMicrophone });
   const page = context.pages()[0] || (await context.newPage());
   await page.goto("https://teams.microsoft.com/v2/", { waitUntil: "domcontentloaded", timeout: 60000 });
 
@@ -695,7 +707,11 @@ async function joinViaAuthenticatedTeamsWeb({
     last_alarm_error: null,
   });
 
-  const context = await launchPersistentBrowser(false);
+  const prePolicy = await loadWorkspaceMeetingPolicy(workspaceId).catch(() => ({}));
+  const useRealMicrophone = Boolean(
+    prePolicy?.audioOutputDevice && String(prePolicy.audioOutputDevice).trim().length > 0,
+  );
+  const context = await launchPersistentBrowser(false, { useRealMicrophone });
   try {
     const page = context.pages()[0] || (await context.newPage());
     console.log("[TeamsJoiner] Navigating Edge to Teams meeting URL...");

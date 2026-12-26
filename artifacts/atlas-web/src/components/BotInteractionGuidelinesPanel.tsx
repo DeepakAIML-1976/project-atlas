@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ChevronDown,
@@ -10,6 +10,12 @@ import {
   Save,
   CheckCircle2,
   Mic,
+  Square,
+  Upload,
+  Sparkles,
+  KeyRound,
+  RefreshCw,
+  Play,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api-fetch';
 
@@ -28,11 +34,30 @@ export interface MeetingInteractionPolicy {
   preferChatWhenRoomActive: boolean;
   restrictedTopics: string[];
   deferralMessage: string;
-  voiceProvider: 'windows_neural_tts' | 'edge_neural_tts' | 'openai_tts' | 'elevenlabs_tts';
+  voiceProvider: 'windows_neural_tts' | 'edge_neural_tts' | 'openai_tts' | 'elevenlabs_tts' | 'azure_neural_tts';
   voiceName: string;
   speechRate: number;
   audioOutputDevice: string;
   customInstructions: string;
+}
+
+interface VoiceConfigResponse {
+  config: {
+    elevenlabsConfigured: boolean;
+    elevenlabsKeyMasked: string | null;
+    elevenlabsVoiceId: string | null;
+    elevenlabsVoiceLabel: string | null;
+    azureConfigured: boolean;
+    azureKeyMasked: string | null;
+    azureSpeechRegion: string;
+    azureVoiceName: string;
+    openaiConfigured: boolean;
+    clonedAt: string | null;
+    configPath: string;
+  };
+  devices: Array<{ id: number; name: string }>;
+  vbCableDetected: boolean;
+  platform: string;
 }
 
 const DEFAULT_POLICY: MeetingInteractionPolicy = {
@@ -76,9 +101,13 @@ const MODE_LABELS: Record<MeetingInteractionPolicy['defaultMode'], string> = {
 const PROVIDER_LABELS: Record<MeetingInteractionPolicy['voiceProvider'], string> = {
   windows_neural_tts: 'Windows Neural TTS (Free / Local)',
   edge_neural_tts: 'Edge Neural TTS (Free)',
-  openai_tts: 'OpenAI API Voice (Expandable)',
-  elevenlabs_tts: 'ElevenLabs API Voice (Expandable)',
+  elevenlabs_tts: 'ElevenLabs (My Cloned Voice)',
+  azure_neural_tts: 'Azure AI Speech (Enterprise)',
+  openai_tts: 'OpenAI API Voice',
 };
+
+const CALIBRATION_SCRIPT =
+  'Good morning everyone, this is Deepak Paranjape speaking on Project 5884. For the wet sour gas piping and the twenty-inch emulsion transfer line connected to Reactor R6, please verify ASTM A105N flange metallurgy, NACE MR0175 compliance, and Rev E nozzle loads before issuing the final stress isometric.';
 
 export function BotInteractionGuidelinesPanel() {
   const queryClient = useQueryClient();
@@ -87,6 +116,223 @@ export function BotInteractionGuidelinesPanel() {
   const [wakeText, setWakeText] = useState(DEFAULT_POLICY.wakePhrases.join(', '));
   const [restrictedText, setRestrictedText] = useState(DEFAULT_POLICY.restrictedTopics.join(', '));
   const [savedBanner, setSavedBanner] = useState(false);
+
+  // Voice Clone Studio state
+  const [elApiKeyInput, setElApiKeyInput] = useState('');
+  const [azKeyInput, setAzKeyInput] = useState('');
+  const [azRegionInput, setAzRegionInput] = useState('centralindia');
+  const [azVoiceInput, setAzVoiceInput] = useState('en-IN-PrabhatNeural');
+  const [cloneVoiceLabel, setCloneVoiceLabel] = useState('Deepak Paranjape (Atlas Twin)');
+  const [elVoices, setElVoices] = useState<Array<{ voiceId: string; name: string; category: string }>>([]);
+  const [voiceFeedback, setVoiceFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  // In-app voice sample recorder & uploader state
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+  const [sampleAudioBase64, setSampleAudioBase64] = useState<string | null>(null);
+  const [sampleMimeType, setSampleMimeType] = useState<string>('audio/webm');
+  const [sampleFileName, setSampleFileName] = useState<string>('deepak_voice_sample.webm');
+  const [samplePreviewUrl, setSamplePreviewUrl] = useState<string | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<number | null>(null);
+
+  // Live "Test My Voice" preview state
+  const [testPhrase, setTestPhrase] = useState(
+    "Hi everyone, this is Deepak's AI representative. For the wet sour gas line on Project 5884, we require ASTM A105N carbon steel flanges compliant with NACE MR0175.",
+  );
+  const [testAudioUrl, setTestAudioUrl] = useState<string | null>(null);
+
+  const voiceConfigQuery = useQuery<VoiceConfigResponse>({
+    queryKey: ['/api/atlas/voice/config'],
+    queryFn: () => apiFetch<VoiceConfigResponse>('/api/atlas/voice/config'),
+    enabled: isOpen,
+  });
+
+  useEffect(() => {
+    if (voiceConfigQuery.data?.config) {
+      setAzRegionInput(voiceConfigQuery.data.config.azureSpeechRegion || 'centralindia');
+      setAzVoiceInput(voiceConfigQuery.data.config.azureVoiceName || 'en-IN-PrabhatNeural');
+    }
+  }, [voiceConfigQuery.data]);
+
+  const saveVoiceKeyMutation = useMutation({
+    mutationFn: async (payload: Record<string, string | undefined>) =>
+      apiFetch<{ success: boolean; config: VoiceConfigResponse['config'] }>('/api/atlas/voice/config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/voice/config'] });
+      setElApiKeyInput('');
+      setAzKeyInput('');
+      setVoiceFeedback({ type: 'success', message: 'Voice credentials encrypted and saved securely on this workstation.' });
+    },
+    onError: (err: any) => {
+      setVoiceFeedback({ type: 'error', message: err?.message || 'Could not save voice credentials.' });
+    },
+  });
+
+  const fetchElVoicesMutation = useMutation({
+    mutationFn: async () =>
+      apiFetch<{ success: boolean; voices: Array<{ voiceId: string; name: string; category: string }>; error?: string }>(
+        '/api/atlas/voice/elevenlabs-voices',
+      ),
+    onSuccess: (data) => {
+      setElVoices(data.voices || []);
+      setVoiceFeedback({
+        type: 'success',
+        message: `Loaded ${data.voices?.length || 0} ElevenLabs voice(s). Pick your cloned voice from the dropdown below.`,
+      });
+    },
+    onError: (err: any) => {
+      setVoiceFeedback({ type: 'error', message: err?.message || 'Save your ElevenLabs API key first.' });
+    },
+  });
+
+  const cloneVoiceMutation = useMutation({
+    mutationFn: async () => {
+      if (!sampleAudioBase64) throw new Error('Record or upload a voice sample first.');
+      return apiFetch<{
+        success: boolean;
+        voiceId: string;
+        voiceLabel: string;
+        guidelines?: MeetingInteractionPolicy;
+        error?: string;
+      }>('/api/atlas/voice/clone', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          audioBase64: sampleAudioBase64,
+          mimeType: sampleMimeType,
+          filename: sampleFileName,
+          voiceName: cloneVoiceLabel.trim() || 'Deepak Paranjape (Atlas Twin)',
+          apiKey: elApiKeyInput.trim() || undefined,
+        }),
+      });
+    },
+    onSuccess: (data) => {
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/voice/config'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/meetings/guidelines'] });
+      if (data.guidelines) {
+        setDraft(data.guidelines);
+      } else if (data.voiceId) {
+        setDraft((prev) => ({ ...prev, voiceProvider: 'elevenlabs_tts', voiceName: data.voiceId }));
+      }
+      setElApiKeyInput('');
+      setVoiceFeedback({
+        type: 'success',
+        message: `Cloned voice "${data.voiceLabel}" created (ID: ${data.voiceId}) and activated for Teams meetings! Click "Test My Voice Now" below to hear yourself.`,
+      });
+    },
+    onError: (err: any) => {
+      setVoiceFeedback({ type: 'error', message: err?.message || 'Voice cloning failed.' });
+    },
+  });
+
+  const testVoiceMutation = useMutation({
+    mutationFn: async () =>
+      apiFetch<{ success: boolean; audioBase64: string; mimeType: string; providerUsed: string; error?: string }>(
+        '/api/atlas/voice/test',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            text: testPhrase,
+            voiceProvider: draft.voiceProvider,
+            voiceName: draft.voiceName,
+            speechRate: draft.speechRate,
+          }),
+        },
+      ),
+    onSuccess: (data) => {
+      const dataUrl = `data:${data.mimeType || 'audio/wav'};base64,${data.audioBase64}`;
+      setTestAudioUrl(dataUrl);
+      setVoiceFeedback({
+        type: 'success',
+        message: `Voice preview synthesized via ${data.providerUsed}. Listen using the audio player below!`,
+      });
+    },
+    onError: (err: any) => {
+      setVoiceFeedback({ type: 'error', message: err?.message || 'Voice preview failed.' });
+    },
+  });
+
+  const startVoiceRecording = async () => {
+    setVoiceFeedback(null);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/webm')
+        ? 'audio/webm'
+        : '';
+      const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        const preview = URL.createObjectURL(blob);
+        setSamplePreviewUrl(preview);
+        setSampleMimeType(blob.type || 'audio/webm');
+        setSampleFileName('deepak_recorded_sample.webm');
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          if (typeof reader.result === 'string') {
+            setSampleAudioBase64(reader.result);
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+      setRecordingSeconds(0);
+      timerRef.current = window.setInterval(() => {
+        setRecordingSeconds((s) => s + 1);
+      }, 1000);
+    } catch (err: any) {
+      setVoiceFeedback({
+        type: 'error',
+        message: `Microphone access unavailable (${err?.message || 'permission denied'}). You can upload a voice recording file (.mp3/.wav/.m4a) instead.`,
+      });
+    }
+  };
+
+  const stopVoiceRecording = () => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecording(false);
+  };
+
+  const handleAudioFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setVoiceFeedback(null);
+    setSampleFileName(file.name);
+    setSampleMimeType(file.type || 'audio/mpeg');
+    setSamplePreviewUrl(URL.createObjectURL(file));
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      if (typeof reader.result === 'string') {
+        setSampleAudioBase64(reader.result);
+        setVoiceFeedback({
+          type: 'success',
+          message: `Loaded voice file "${file.name}" (${Math.round(file.size / 1024)} KB). Click "Clone My Voice & Activate" to create your personal voice!`,
+        });
+      }
+    };
+    reader.readAsDataURL(file);
+  };
 
   const guidelinesQuery = useQuery<{ guidelines: MeetingInteractionPolicy }>({
     queryKey: ['/api/atlas/meetings/guidelines'],
@@ -426,8 +672,9 @@ export function BotInteractionGuidelinesPanel() {
                 >
                   <option value="windows_neural_tts">Windows Neural TTS (Free, Offline Local)</option>
                   <option value="edge_neural_tts">Microsoft Edge Neural TTS (Free)</option>
-                  <option value="openai_tts">OpenAI API Voice (Requires OPENAI_API_KEY)</option>
-                  <option value="elevenlabs_tts">ElevenLabs API Voice (Requires ELEVENLABS_API_KEY)</option>
+                  <option value="elevenlabs_tts">ElevenLabs — My Cloned Voice (Recommended for Personal Voice)</option>
+                  <option value="azure_neural_tts">Microsoft Azure AI Speech — Enterprise / Personal Voice</option>
+                  <option value="openai_tts">OpenAI API Voice</option>
                 </select>
               </div>
 
@@ -459,14 +706,32 @@ export function BotInteractionGuidelinesPanel() {
                 <label className="label" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
                   <Mic size={12} /> Virtual Mic / Audio Output Device (Optional VB-Cable)
                 </label>
-                <input
-                  className="input"
-                  value={draft.audioOutputDevice}
-                  onChange={(e) => setDraft({ ...draft, audioOutputDevice: e.target.value })}
-                  placeholder="Leave blank for default, or enter CABLE Input for VB-Cable"
-                />
-                <span style={{ fontSize: 11, color: '#64748b' }}>
-                  Tip: Install VB-Cable, set <code>CABLE Input</code> here, and choose <code>CABLE Output</code> as your Teams mic for echo-free AI voice.
+                {voiceConfigQuery.data?.devices && voiceConfigQuery.data.devices.length > 0 ? (
+                  <select
+                    className="input"
+                    value={draft.audioOutputDevice}
+                    onChange={(e) => setDraft({ ...draft, audioOutputDevice: e.target.value })}
+                  >
+                    <option value="">Default Windows Audio Output</option>
+                    {voiceConfigQuery.data.devices.map((d) => (
+                      <option key={d.id} value={d.name}>
+                        {d.name}
+                        {/cable\s*input|vb-audio/i.test(d.name) ? ' ★ (VB-Cable Recommended)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                ) : (
+                  <input
+                    className="input"
+                    value={draft.audioOutputDevice}
+                    onChange={(e) => setDraft({ ...draft, audioOutputDevice: e.target.value })}
+                    placeholder="Leave blank for default, or enter CABLE Input for VB-Cable"
+                  />
+                )}
+                <span style={{ fontSize: 11, color: voiceConfigQuery.data?.vbCableDetected ? '#15803d' : '#64748b' }}>
+                  {voiceConfigQuery.data?.vbCableDetected
+                    ? '✓ VB-Audio Virtual Cable detected! Select CABLE Input here and set Teams Mic to CABLE Output.'
+                    : 'Tip: Install free VB-Cable, pick CABLE Input here, and choose CABLE Output as your Teams mic for echo-free AI voice.'}
                 </span>
               </div>
             </div>
@@ -516,6 +781,285 @@ export function BotInteractionGuidelinesPanel() {
                 >
                   <Save size={14} /> {saveMutation.isPending ? 'Saving Guidelines…' : 'Save Bot Guidelines'}
                 </button>
+              </div>
+            </div>
+          </div>
+
+          {/* Section 4: My Cloned Voice & Teams Audio Studio */}
+          <div
+            style={{
+              marginTop: 20,
+              paddingTop: 18,
+              borderTop: '1px solid #e2e8f0',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 12 }}>
+              <div style={{ fontWeight: 700, fontSize: 14, color: '#0f172a', display: 'flex', alignItems: 'center', gap: 7 }}>
+                <Mic size={15} color="#c65131" /> 4. My Cloned Voice &amp; Live Audio Studio
+              </div>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {voiceConfigQuery.data?.config.elevenlabsConfigured && (
+                  <span className="badge green">
+                    ✓ ElevenLabs Connected ({voiceConfigQuery.data.config.elevenlabsKeyMasked})
+                  </span>
+                )}
+                {voiceConfigQuery.data?.config.elevenlabsVoiceId && (
+                  <span className="badge blue">
+                    Voice ID: {voiceConfigQuery.data.config.elevenlabsVoiceId.slice(0, 12)}…
+                  </span>
+                )}
+                {voiceConfigQuery.data?.config.azureConfigured && (
+                  <span className="badge green">
+                    ✓ Azure Speech ({voiceConfigQuery.data.config.azureSpeechRegion})
+                  </span>
+                )}
+              </div>
+            </div>
+
+            {voiceFeedback && (
+              <div
+                style={{
+                  marginBottom: 14,
+                  padding: '9px 12px',
+                  borderRadius: 6,
+                  fontSize: 12,
+                  background: voiceFeedback.type === 'success' ? '#f0fdf4' : '#fef2f2',
+                  border: `1px solid ${voiceFeedback.type === 'success' ? '#bbf7d0' : '#fecaca'}`,
+                  color: voiceFeedback.type === 'success' ? '#166534' : '#991b1b',
+                }}
+              >
+                {voiceFeedback.message}
+              </div>
+            )}
+
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))',
+                gap: 16,
+              }}
+            >
+              {/* Box A: Encrypted API Credentials (ElevenLabs & Azure Speech) */}
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: 14 }}>
+                <div style={{ fontWeight: 700, fontSize: 12.5, color: '#1e293b', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10 }}>
+                  <KeyRound size={13} color="#2563eb" /> A. Connect Voice Clone API (Encrypted Locally)
+                </div>
+
+                <div className="field" style={{ marginBottom: 8 }}>
+                  <label className="label" style={{ fontSize: 11 }}>
+                    ElevenLabs API Key {voiceConfigQuery.data?.config.elevenlabsConfigured ? '(Saved — enter new to replace)' : ''}
+                  </label>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <input
+                      type="password"
+                      className="input"
+                      style={{ fontSize: 12, padding: '6px 8px' }}
+                      value={elApiKeyInput}
+                      onChange={(e) => setElApiKeyInput(e.target.value)}
+                      placeholder={voiceConfigQuery.data?.config.elevenlabsKeyMasked || 'sk_...'}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      style={{ fontSize: 11, padding: '5px 10px', whiteSpace: 'nowrap' }}
+                      disabled={!elApiKeyInput.trim() || saveVoiceKeyMutation.isPending}
+                      onClick={() =>
+                        saveVoiceKeyMutation.mutate({
+                          elevenlabsApiKey: elApiKeyInput.trim(),
+                          elevenlabsVoiceId:
+                            draft.voiceProvider === 'elevenlabs_tts' && draft.voiceName ? draft.voiceName : undefined,
+                        })
+                      }
+                    >
+                      Save Key
+                    </button>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 10, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="btn btn-outline"
+                    style={{ fontSize: 11, padding: '4px 9px' }}
+                    disabled={fetchElVoicesMutation.isPending}
+                    onClick={() => fetchElVoicesMutation.mutate()}
+                  >
+                    <RefreshCw size={12} /> {fetchElVoicesMutation.isPending ? 'Loading…' : 'Load My ElevenLabs Voices'}
+                  </button>
+                  {elVoices.length > 0 && (
+                    <select
+                      className="input"
+                      style={{ fontSize: 11.5, padding: '4px 8px', flex: 1, minWidth: 150 }}
+                      value={draft.voiceName}
+                      onChange={(e) => {
+                        const vid = e.target.value;
+                        setDraft((prev) => ({ ...prev, voiceProvider: 'elevenlabs_tts', voiceName: vid }));
+                        saveVoiceKeyMutation.mutate({ elevenlabsVoiceId: vid });
+                      }}
+                    >
+                      <option value="">Select cloned voice…</option>
+                      {elVoices.map((v) => (
+                        <option key={v.voiceId} value={v.voiceId}>
+                          {v.name} [{v.category}]
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <details style={{ borderTop: '1px solid #e2e8f0', paddingTop: 8 }}>
+                  <summary style={{ cursor: 'pointer', fontSize: 11.5, fontWeight: 600, color: '#475569' }}>
+                    Enterprise Option: Microsoft Azure AI Speech Setup
+                  </summary>
+                  <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <input
+                      type="password"
+                      className="input"
+                      style={{ fontSize: 11.5, padding: '5px 8px' }}
+                      value={azKeyInput}
+                      onChange={(e) => setAzKeyInput(e.target.value)}
+                      placeholder={voiceConfigQuery.data?.config.azureKeyMasked || 'Azure Speech Subscription Key'}
+                    />
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.4fr', gap: 6 }}>
+                      <input
+                        className="input"
+                        style={{ fontSize: 11.5, padding: '5px 8px' }}
+                        value={azRegionInput}
+                        onChange={(e) => setAzRegionInput(e.target.value)}
+                        placeholder="centralindia / eastus"
+                      />
+                      <input
+                        className="input"
+                        style={{ fontSize: 11.5, padding: '5px 8px' }}
+                        value={azVoiceInput}
+                        onChange={(e) => setAzVoiceInput(e.target.value)}
+                        placeholder="en-IN-PrabhatNeural"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      style={{ fontSize: 11, padding: '4px 10px', alignSelf: 'flex-start' }}
+                      disabled={saveVoiceKeyMutation.isPending}
+                      onClick={() => {
+                        saveVoiceKeyMutation.mutate({
+                          azureSpeechKey: azKeyInput.trim() || undefined,
+                          azureSpeechRegion: azRegionInput.trim(),
+                          azureVoiceName: azVoiceInput.trim(),
+                        });
+                        setDraft((prev) => ({
+                          ...prev,
+                          voiceProvider: 'azure_neural_tts',
+                          voiceName: azVoiceInput.trim() || 'en-IN-PrabhatNeural',
+                        }));
+                      }}
+                    >
+                      Save &amp; Select Azure Speech
+                    </button>
+                  </div>
+                </details>
+              </div>
+
+              {/* Box B: Record / Upload Voice Sample -> Clone My Voice */}
+              <div style={{ background: '#fff7ed', border: '1px solid #fed7aa', borderRadius: 8, padding: 14 }}>
+                <div style={{ fontWeight: 700, fontSize: 12.5, color: '#9a3412', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                  <Sparkles size={13} color="#c65131" /> B. Record or Upload Your Voice Sample (Instant Clone)
+                </div>
+
+                <div style={{ background: '#fff', border: '1px dashed #fdba74', borderRadius: 6, padding: '7px 9px', fontSize: 11, color: '#7c2d12', lineHeight: 1.45, marginBottom: 10 }}>
+                  <strong>Read aloud naturally (30–60 sec):</strong> “{CALIBRATION_SCRIPT}”
+                </div>
+
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 }}>
+                  {!isRecording ? (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      style={{ fontSize: 11.5, padding: '5px 10px' }}
+                      onClick={startVoiceRecording}
+                    >
+                      <Mic size={13} /> Record My Voice
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      style={{ fontSize: 11.5, padding: '5px 10px', borderColor: '#dc2626', color: '#dc2626', background: '#fef2f2' }}
+                      onClick={stopVoiceRecording}
+                    >
+                      <Square size={12} /> Stop Recording ({String(Math.floor(recordingSeconds / 60)).padStart(2, '0')}:{String(recordingSeconds % 60).padStart(2, '0')})
+                    </button>
+                  )}
+
+                  <label
+                    className="btn btn-outline"
+                    style={{ fontSize: 11.5, padding: '5px 10px', cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  >
+                    <Upload size={12} /> Upload Audio (.mp3/.wav/.m4a)
+                    <input
+                      type="file"
+                      accept="audio/*,.mp3,.wav,.m4a,.webm,.ogg"
+                      style={{ display: 'none' }}
+                      onChange={handleAudioFileUpload}
+                    />
+                  </label>
+                </div>
+
+                {samplePreviewUrl && (
+                  <div style={{ marginBottom: 8 }}>
+                    <audio controls src={samplePreviewUrl} style={{ width: '100%', height: 32 }} />
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5, padding: '5px 8px', flex: 1, minWidth: 140 }}
+                    value={cloneVoiceLabel}
+                    onChange={(e) => setCloneVoiceLabel(e.target.value)}
+                    placeholder="Voice Label (e.g. Deepak Paranjape)"
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-primary"
+                    style={{ fontSize: 11.5, padding: '5px 10px', whiteSpace: 'nowrap' }}
+                    disabled={!sampleAudioBase64 || cloneVoiceMutation.isPending}
+                    onClick={() => cloneVoiceMutation.mutate()}
+                  >
+                    <Sparkles size={12} /> {cloneVoiceMutation.isPending ? 'Cloning Voice…' : 'Clone My Voice & Activate'}
+                  </button>
+                </div>
+              </div>
+
+              {/* Box C: Instant Voice Preview Player */}
+              <div style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: 14 }}>
+                <div style={{ fontWeight: 700, fontSize: 12.5, color: '#1e293b', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8 }}>
+                  <Volume2 size={13} color="#2563eb" /> C. Test Active Voice Output
+                </div>
+
+                <textarea
+                  className="input"
+                  style={{ minHeight: 64, fontSize: 11.5, marginBottom: 8 }}
+                  value={testPhrase}
+                  onChange={(e) => setTestPhrase(e.target.value)}
+                />
+
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  style={{ fontSize: 12, padding: '6px 12px', width: '100%', marginBottom: 8 }}
+                  disabled={testVoiceMutation.isPending}
+                  onClick={() => testVoiceMutation.mutate()}
+                >
+                  <Play size={13} />{' '}
+                  {testVoiceMutation.isPending
+                    ? 'Synthesizing Voice…'
+                    : `Test Voice (${PROVIDER_LABELS[draft.voiceProvider]})`}
+                </button>
+
+                {testAudioUrl && (
+                  <audio key={testAudioUrl} controls autoPlay src={testAudioUrl} style={{ width: '100%', height: 34 }} />
+                )}
               </div>
             </div>
           </div>
