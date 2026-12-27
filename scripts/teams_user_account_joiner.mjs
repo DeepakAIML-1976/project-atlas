@@ -4,7 +4,7 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import crypto from "node:crypto";
-import { speakText } from "./tts_voice_engine.mjs";
+import { speakText, listAudioOutputDevices } from "./tts_voice_engine.mjs";
 
 const ATLAS_API_BASE = (process.env.ATLAS_API_BASE_URL || process.env.ATLAS_API_BASE || "https://digital-twin-suite.onrender.com").replace(/\/$/, "");
 const LOCAL_API_ONLY = process.env.ATLAS_LOCAL_API_ONLY === "true";
@@ -1137,6 +1137,16 @@ async function joinViaAuthenticatedTeamsWeb({
     const seenCaptions = new Set();
     const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
     const policy = await loadWorkspaceMeetingPolicy(workspaceId);
+    let resolvedWebAudioDevice = String(policy.audioOutputDevice || "").trim();
+    if (!resolvedWebAudioDevice) {
+      try {
+        const devs = await listAudioOutputDevices();
+        if (devs.some((d) => /cable input/i.test(d.name))) {
+          resolvedWebAudioDevice = "CABLE Input";
+          console.log("[TeamsJoiner] Auto-detected VB-Audio Virtual Cable for Teams Web -> routing cloned voice into CABLE Input.");
+        }
+      } catch {}
+    }
     const cooldownMs = Math.max(5, Number(policy.cooldownSeconds || 15)) * 1000;
     const silenceWaitMs = Math.max(0.5, Number(policy.silencePauseSeconds || 2)) * 1000;
     const inactivityMins = policy.inactivityTimeoutMinutes === 0 ? 0 : Math.max(1, Number(policy.inactivityTimeoutMinutes ?? 10));
@@ -1275,11 +1285,23 @@ async function joinViaAuthenticatedTeamsWeb({
                 `[TeamsJoiner] Decision: ${evalRes.actionDecision?.toUpperCase()} (${evalRes.decisionReason || ""})`,
               );
 
+              const webVoiceCfg = {
+                ...(evalRes.voiceConfig || policy),
+                audioOutputDevice: (evalRes.voiceConfig?.audioOutputDevice || "").trim() || resolvedWebAudioDevice,
+              };
+              const rawWebSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
+              const webSpoken = rawWebSpoken.length <= 420 ? rawWebSpoken : (rawWebSpoken.slice(0, 420).replace(/[^.!?]*$/, "").trim() || rawWebSpoken.slice(0, 420));
+
               if (evalRes.actionDecision === "speak") {
                 await activePage.waitForTimeout(silenceWaitMs);
                 await toggleWebMute(false);
                 await activePage.waitForTimeout(350);
-                await speakText(evalRes.spokenText || evalRes.replyText, evalRes.voiceConfig || policy);
+                try {
+                  const sp = await speakText(webSpoken, webVoiceCfg);
+                  console.log(`[TeamsJoiner] Teams Web voice playback result: ${JSON.stringify(sp)}`);
+                } catch (spErr) {
+                  console.warn(`[TeamsJoiner] Teams Web voice playback error: ${spErr?.message || spErr}`);
+                }
                 await activePage.waitForTimeout(250);
                 await toggleWebMute(true);
               } else if (evalRes.actionDecision === "both") {
@@ -1287,7 +1309,12 @@ async function joinViaAuthenticatedTeamsWeb({
                 await activePage.waitForTimeout(silenceWaitMs);
                 await toggleWebMute(false);
                 await activePage.waitForTimeout(350);
-                await speakText(evalRes.spokenText || evalRes.replyText, evalRes.voiceConfig || policy);
+                try {
+                  const sp = await speakText(webSpoken, webVoiceCfg);
+                  console.log(`[TeamsJoiner] Teams Web voice playback result: ${JSON.stringify(sp)}`);
+                } catch (spErr) {
+                  console.warn(`[TeamsJoiner] Teams Web voice playback error: ${spErr?.message || spErr}`);
+                }
                 await activePage.waitForTimeout(250);
                 await toggleWebMute(true);
               } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
@@ -1691,42 +1718,38 @@ $wantDebug = $env:ATLAS_POLL_DEBUG -eq "1"
 $uiChromeRe = '^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Live captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Deepak Paranjape|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps)$'
 $ignoreBannerRe = 'Microsoft Teams|Kentech Group|@kentplc|Replying to external|You''re muted|Your mic is muted|Press Ctrl|Ctrl\+|Alt\+|Shift\+|Atlas AI assistant is active|Deepak''s AI Representative|noted that question for Deepak|Elapsed time \d|External unfamiliar|Context menu is available|Has control of production tools|video tile|camera is off|mic is off|is muted|^Chat\s+|\(You\)$|Unread message|Message preview|Chat list'
 
-# Scan ALL descendants of $callWin AND any child WebView2 HWNDs (New Teams v2 hosts Meeting Chat in separate WebView2 child HWNDs!)
+# Scan ONLY $callWin once with a fast targeted ControlType filter (never duplicate-scanning 4 child HWNDs which caused 15s timeouts when captions + chat were both open!)
 $scanRoots = New-Object System.Collections.ArrayList
 [void]$scanRoots.Add($callWin)
-$childInfo = @()
-try {
-  $parentHwnd = [IntPtr]$callWin.Current.NativeWindowHandle
-  $children = [AtlasCallWin32]::GetChildHwnds($parentHwnd)
-  foreach ($ch in $children) {
-    $cls = [AtlasCallWin32]::GetWinClass($ch)
-    if ($wantDebug) { $childInfo += $cls }
-    if ($cls -match "Chrome_RenderWidgetHostHWND|Chrome_WidgetWin|Intermediate D3D|WebView") {
-      try {
-        $cel = [System.Windows.Automation.AutomationElement]::FromHandle($ch)
-        if ($cel) { [void]$scanRoots.Add($cel) }
-      } catch { }
-    }
-  }
-} catch { }
 
-# Also check other ms-teams.exe windows (e.g. main Teams window showing the active meeting chat!)
+# Only scan sibling Teams Chat window if $callWin itself doesn't expose the chat composer
+$hasLocalComposer = $null -ne (Find-ChatComposer $callWin)
 $otherWinNames = @()
-foreach ($ow in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
-  $owpid = 0; $own = ""
-  try { $owpid = $ow.Current.ProcessId; $own = [string]$ow.Current.Name } catch { }
-  if ($teamsPids -contains $owpid) {
-    if ($wantDebug) { $otherWinNames += $own }
-    if ($ow.Current.NativeWindowHandle -ne $callWin.Current.NativeWindowHandle -and $own -match "Chat|Microsoft Teams") {
-      Wake-Win $ow $false
-      [void]$scanRoots.Add($ow)
+if (-not $hasLocalComposer) {
+  foreach ($ow in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
+    $owpid = 0; $own = ""
+    try { $owpid = $ow.Current.ProcessId; $own = [string]$ow.Current.Name } catch { }
+    if ($teamsPids -contains $owpid) {
+      if ($wantDebug) { $otherWinNames += $own }
+      if ($ow.Current.NativeWindowHandle -ne $callWin.Current.NativeWindowHandle -and $own -match "Chat|Microsoft Teams") {
+        Wake-Win $ow $false
+        [void]$scanRoots.Add($ow)
+        break
+      }
     }
   }
 }
 
+$fastCond = New-Object System.Windows.Automation.OrCondition(
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)),
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)),
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Group)),
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Custom))
+)
+
 $totalScanned = 0
 foreach ($sr in $scanRoots) {
-  $allEls = $sr.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $allEls = $sr.FindAll([System.Windows.Automation.TreeScope]::Descendants, $fastCond)
   $totalScanned += $allEls.Count
   foreach ($t in $allEls) {
     $tn = ""; $ta = ""; $tc = ""; $ct = ""
@@ -1737,22 +1760,10 @@ foreach ($sr in $scanRoots) {
       $tc = [string]$t.Current.ClassName
     } catch { continue }
 
-    # Skip toolbar buttons / sidebar navigation / chrome containers unless they are explicit captions or message bodies
-    if ($ct -eq "ControlType.Button" -and $ta -notmatch "caption|message-body|chat-pane-message") { continue }
-    if ($ct -eq "ControlType.TreeItem" -or $ct -eq "ControlType.MenuItem" -or $ct -eq "ControlType.TabItem" -or $ct -eq "ControlType.Hyperlink") { continue }
-    if ($ct -eq "ControlType.Image" -or $ct -eq "ControlType.ScrollBar" -or $ct -eq "ControlType.Thumb") { continue }
     if ($ta -match "chat-list-item|rail-|nav-|sidebar|search-box") { continue }
-
-    # If Name is empty on a message/caption/document node, try TextPattern
-    if (-not $tn -and ($ta -match "caption|message|chat|content-" -or $ct -eq "ControlType.Document")) {
-      try {
-        $tp = $t.GetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern)
-        if ($tp) { $tn = [string]$tp.DocumentRange.GetText(1500) }
-      } catch { }
-    }
     if (-not $tn) { continue }
     $tn = ($tn -replace '\s+', ' ').Trim()
-    if ($wantDebug -and $debugNodes.Count -lt 45 -and $tn.Length -ge 6) {
+    if ($wantDebug -and $debugNodes.Count -lt 35 -and $tn.Length -ge 6) {
       [void]$debugNodes.Add("$ct|$ta|$tc|$($tn.Substring(0, [Math]::Min(100, $tn.Length)))")
     }
     if ($tn.Length -lt 8 -or $tn -match $uiChromeRe -or $tn -match $ignoreBannerRe) { continue }
@@ -1764,20 +1775,10 @@ foreach ($sr in $scanRoots) {
     } elseif ($tn -match "^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$" -and $tc -match "fui-Primitive") {
       [void]$chats.Add($tn)
     } elseif ($tn -match "(?i)\b(deepak|piping|r6|5884|5333|alky|flange|valve|stress|emulsion|reactor|model|review|points|update|discuss|action item|todo|assigned to)\b|\?") {
-      # Broad WebView2 fallback: New Teams v2 often renders chat bubble text in Group/Text/Custom nodes
       if ($tn.Length -le 500 -and ($tn -split '\s+').Count -ge 2) {
         [void]$chats.Add($tn)
       }
     }
-  }
-}
-
-$btnSummary = @()
-if ($wantDebug) {
-  foreach ($db in $callBtns) {
-    $dbn = ""; $dba = ""
-    try { $dbn = [string]$db.Current.Name; $dba = [string]$db.Current.AutomationId } catch { }
-    if ($dbn -or $dba) { $btnSummary += ($dba + "=" + $dbn) }
   }
 }
 
@@ -1786,10 +1787,9 @@ $obj = [pscustomobject]@{
   captions = @($captions | Select-Object -Unique)
   chats = @($chats | Select-Object -Unique)
   totalScanned = $totalScanned
-  childHwnds = @($childInfo | Select-Object -Unique)
+  hasLocalComposer = $hasLocalComposer
   teamsWins = @($otherWinNames)
   debugNodes = @($debugNodes)
-  debugBtns = @($btnSummary | Select-Object -First 20)
 }
 $obj | ConvertTo-Json -Depth 3 -Compress
 `;
@@ -1819,8 +1819,9 @@ $obj | ConvertTo-Json -Depth 3 -Compress
     let errOut = "";
     const timer = setTimeout(() => {
       try { child.kill(); } catch {}
+      console.warn(`[TeamsJoiner] Native action "${action}" timed out after 25s.`);
       resolve(null);
-    }, 15000);
+    }, 25000);
     child.on("error", (err) => {
       clearTimeout(timer);
       console.warn(`[TeamsJoiner] Native action "${action}" spawn error:`, err?.message || err);
@@ -1845,6 +1846,21 @@ $obj | ConvertTo-Json -Depth 3 -Compress
 async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   console.log("[TeamsJoiner] Starting continuous live in-call monitoring (Voice + Text Smart Auto) in ms-teams.exe...");
   const policy = await loadWorkspaceMeetingPolicy(workspaceId);
+  // Auto-detect VB-Audio Virtual Cable ("CABLE Input") if installed and audioOutputDevice was left blank
+  let resolvedAudioDevice = String(policy.audioOutputDevice || "").trim();
+  if (!resolvedAudioDevice) {
+    try {
+      const devs = await listAudioOutputDevices();
+      const vb = devs.find((d) => /cable input/i.test(d.name));
+      if (vb) {
+        resolvedAudioDevice = "CABLE Input";
+        console.log(`[TeamsJoiner] Auto-detected VB-Audio Virtual Cable output device: "${vb.name}" -> routing cloned voice into Teams virtual mic.`);
+      }
+    } catch {}
+  }
+  console.log(
+    `[TeamsJoiner] Active Policy: mode=${policy.defaultMode || "smart_auto"} | voiceProvider=${policy.voiceProvider || "windows_neural_tts"} | voiceName=${policy.voiceName || "(default)"} | audioOutputDevice=${resolvedAudioDevice || "(Default Speakers)"}`,
+  );
   const cooldownMs = Math.max(5, Number(policy.cooldownSeconds || 15)) * 1000;
   const silenceWaitMs = Math.max(0.5, Number(policy.silencePauseSeconds || 2)) * 1000;
   const inactivityMins = policy.inactivityTimeoutMinutes === 0 ? 0 : Math.max(1, Number(policy.inactivityTimeoutMinutes ?? 10));
@@ -1884,7 +1900,11 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         console.log(`[TeamsJoiner] Poll #1 Captured Chats preview: ${JSON.stringify((snap.chats || []).slice(-6))}`);
       }
     }
-    if (!snap || !snap.inCall) {
+    if (!snap) {
+      // Transient UIA timeout or hiccup — do NOT falsely assume the call ended!
+      continue;
+    }
+    if (!snap.inCall) {
       missedInCallPolls++;
       if (missedInCallPolls >= 3) {
         console.log("[TeamsJoiner] Native Teams call ended (Leave button no longer detected).");
@@ -1954,9 +1974,22 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
       const replyNorm = evalRes.replyText.replace(/\s+/g, " ").trim().toLowerCase();
       seenUtterances.add(replyNorm);
       botSentPrefixes.add(replyNorm.slice(0, 48));
+      // Register every paragraph/line of multi-line bot replies so UIA never re-reads later paragraphs of our own message!
+      for (const line of String(evalRes.replyText || "").split(/\r?\n+/)) {
+        const cleanLine = line.replace(/\s+/g, " ").trim().toLowerCase();
+        if (cleanLine.length >= 16) {
+          seenUtterances.add(cleanLine);
+          botSentPrefixes.add(cleanLine.slice(0, 42));
+        }
+      }
       console.log(
         `[TeamsJoiner] Smart Decision: ${evalRes.actionDecision?.toUpperCase()} | Reason: ${evalRes.decisionReason || ""}`,
       );
+
+      const effectiveVoiceCfg = {
+        ...(evalRes.voiceConfig || policy),
+        audioOutputDevice: (evalRes.voiceConfig?.audioOutputDevice || "").trim() || resolvedAudioDevice,
+      };
 
       if (evalRes.actionDecision === "speak") {
         await new Promise((r) => setTimeout(r, silenceWaitMs));
@@ -1965,7 +1998,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         try {
           const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
           const spoken = rawSpoken.length <= 420 ? rawSpoken : (rawSpoken.slice(0, 420).replace(/[^.!?]*$/, "").trim() || rawSpoken.slice(0, 420));
-          const sp = await speakText(spoken, evalRes.voiceConfig || policy);
+          const sp = await speakText(spoken, effectiveVoiceCfg);
           console.log(`[TeamsJoiner] Voice playback result: ${JSON.stringify(sp)}`);
         } catch (spErr) {
           console.warn(`[TeamsJoiner] Voice playback error (non-fatal): ${spErr?.message || spErr}`);
@@ -1981,7 +2014,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         try {
           const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
           const spoken = rawSpoken.length <= 420 ? rawSpoken : (rawSpoken.slice(0, 420).replace(/[^.!?]*$/, "").trim() || rawSpoken.slice(0, 420));
-          const sp = await speakText(spoken, evalRes.voiceConfig || policy);
+          const sp = await speakText(spoken, effectiveVoiceCfg);
           console.log(`[TeamsJoiner] Voice playback result: ${JSON.stringify(sp)}`);
         } catch (spErr) {
           console.warn(`[TeamsJoiner] Voice playback error (non-fatal): ${spErr?.message || spErr}`);
