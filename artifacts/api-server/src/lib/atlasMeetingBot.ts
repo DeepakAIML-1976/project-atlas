@@ -535,25 +535,33 @@ export async function processLiveTranscriptChunk(
         spokenText = stripForSpeech(proposedReply);
         decisionReason = `Autonomous voice + chat reply (${Math.round(confidence * 100)}% confidence, Both mode: speaks aloud and posts in chat).`;
       } else {
-        // Smart Auto: Bot decides Voice vs Text using user guidelines!
-        const shouldUseChat =
-          (sourceChannel === "chat" && policy.alwaysTypeForChatQuestions) ||
-          (roomActive && policy.preferChatWhenRoomActive) ||
-          wordCount > policy.maxVoiceWords ||
-          isDetailedTechnicalFormat(proposedReply);
+        // Smart Auto: Bot decides Voice vs Chat vs Both using user guidelines!
+        const isVoicePrompt = sourceChannel === "voice";
+        const isChatOnlyByOrigin = sourceChannel === "chat" && policy.alwaysTypeForChatQuestions;
+        const isRoomBusy = roomActive && policy.preferChatWhenRoomActive;
+        const isLongOrTechnical = wordCount > policy.maxVoiceWords || isDetailedTechnicalFormat(proposedReply);
 
-        if (shouldUseChat) {
+        if (isChatOnlyByOrigin || isRoomBusy) {
+          actionDecision = "chat";
+          replyText = proposedReply;
+          spokenText = null;
+          decisionReason = isChatOnlyByOrigin
+            ? "Smart Auto chose Chat: question originated in meeting chat."
+            : "Smart Auto chose Chat: room is actively speaking (avoided interrupting).";
+        } else if (isVoicePrompt && isLongOrTechnical) {
+          // For verbal voice questions with detailed technical specs: speak concise 2-sentence summary aloud AND post full details in chat!
+          actionDecision = "both";
+          replyText = proposedReply;
+          spokenText = stripForSpeech(proposedReply);
+          decisionReason = `Smart Auto chose Voice + Chat: verbal question answered concisely aloud (${Math.round(confidence * 100)}% confidence) with full technical details posted in chat.`;
+        } else if (isLongOrTechnical) {
           actionDecision = "chat";
           replyText = proposedReply;
           spokenText = null;
           decisionReason =
-            sourceChannel === "chat" && policy.alwaysTypeForChatQuestions
-              ? "Smart Auto chose Chat: question originated in meeting chat."
-              : roomActive && policy.preferChatWhenRoomActive
-                ? "Smart Auto chose Chat: room is actively speaking (avoided interrupting)."
-                : wordCount > policy.maxVoiceWords
-                  ? `Smart Auto chose Chat: detailed reply (${wordCount} words > ${policy.maxVoiceWords}-word voice cap).`
-                  : "Smart Auto chose Chat: reply contains technical specs/lists best read in chat.";
+            wordCount > policy.maxVoiceWords
+              ? `Smart Auto chose Chat: detailed reply (${wordCount} words > ${policy.maxVoiceWords}-word voice cap).`
+              : "Smart Auto chose Chat: reply contains technical specs/lists best read in chat.";
         } else {
           actionDecision = "speak";
           replyText = stripForSpeech(proposedReply);

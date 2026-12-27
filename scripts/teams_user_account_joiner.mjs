@@ -1135,6 +1135,33 @@ async function joinViaAuthenticatedTeamsWeb({
 
     // Monitor live captions & call status until meeting ends (up to 3 hours, or auto-leave after inactivity timeout)
     const seenCaptions = new Set();
+    const webSeenStems = [];
+    const webPendingCaptions = new Map();
+    const normWebStem = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+    const isWebDuplicate = (raw) => {
+      const st = normWebStem(raw);
+      if (!st || st.length < 8) return true;
+      if (seenCaptions.has(st)) return true;
+      for (const prev of webSeenStems) {
+        if (prev === st || (prev.length >= 16 && st.includes(prev)) || (st.length >= 16 && prev.includes(st))) return true;
+      }
+      return false;
+    };
+    const markWebSeen = (raw) => {
+      const st = normWebStem(raw);
+      if (!st || st.length < 6) return;
+      seenCaptions.add(st);
+      if (!webSeenStems.includes(st)) {
+        webSeenStems.push(st);
+        if (webSeenStems.length > 400) webSeenStems.shift();
+      }
+    };
+    let webBaselineSeeded = false;
     const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
     const policy = await loadWorkspaceMeetingPolicy(workspaceId);
     let resolvedWebAudioDevice = String(policy.audioOutputDevice || "").trim();
@@ -1240,6 +1267,8 @@ async function joinViaAuthenticatedTeamsWeb({
         break;
       }
 
+      const allWebCaps = [];
+      const allWebChats = [];
       for (const { frame } of getAllFrames(context)) {
         try {
           const captionItems = await frame
@@ -1250,18 +1279,61 @@ async function joinViaAuthenticatedTeamsWeb({
             .locator('[data-tid="chat-pane-message"], [data-tid="message-body"]')
             .allTextContents()
             .catch(() => []);
-          const combinedItems = [
-            ...captionItems.map((raw) => ({ raw, sourceChannel: "voice" })),
-            ...chatItems.map((raw) => ({ raw, sourceChannel: "chat" })),
-          ];
-          for (const { raw, sourceChannel } of combinedItems) {
+          allWebCaps.push(...captionItems);
+          allWebChats.push(...chatItems);
+        } catch {}
+      }
+
+      if (!webBaselineSeeded) {
+        webBaselineSeeded = true;
+        for (const c of allWebChats) markWebSeen(c);
+        for (const c of allWebCaps) markWebSeen(c);
+        console.log(`[TeamsJoiner] Teams Web baseline seeded (${allWebChats.length} pre-join chats, ${allWebCaps.length} captions ignored). Monitoring for NEW voice & chat questions...`);
+        continue;
+      }
+
+      // Debounce live web captions until they stabilize for 1 poll (~3s) or end with sentence punctuation
+      const readyWebVoice = [];
+      const seenCapKeys = new Set();
+      for (const rawCap of allWebCaps) {
+        const capText = (rawCap || "").replace(/\s+/g, " ").trim();
+        if (capText.length < 10 || isWebDuplicate(capText)) continue;
+        const k = normWebStem(capText).slice(0, 18);
+        seenCapKeys.add(k);
+        const prev = webPendingCaptions.get(k);
+        if (!prev) {
+          if (/[.?!]$/.test(capText) && capText.length >= 16) {
+            readyWebVoice.push({ raw: capText, sourceChannel: "voice" });
+          } else {
+            webPendingCaptions.set(k, capText);
+          }
+        } else if (capText.length > prev.length) {
+          webPendingCaptions.set(k, capText);
+        } else {
+          webPendingCaptions.delete(k);
+          readyWebVoice.push({ raw: prev, sourceChannel: "voice" });
+        }
+      }
+      for (const [k, v] of webPendingCaptions.entries()) {
+        if (!seenCapKeys.has(k)) {
+          webPendingCaptions.delete(k);
+          if (!isWebDuplicate(v)) readyWebVoice.push({ raw: v, sourceChannel: "voice" });
+        }
+      }
+
+      const combinedItems = [
+        ...readyWebVoice,
+        ...allWebChats.map((raw) => ({ raw, sourceChannel: "chat" })),
+      ];
+      for (const { raw, sourceChannel } of combinedItems) {
+        try {
             const text = (raw || "").replace(/\s+/g, " ").trim();
-            if (text.length < 10 || seenCaptions.has(text)) continue;
+            if (text.length < 10 || isWebDuplicate(text)) continue;
             if (text.toLowerCase().includes("atlas ai assistant is active") || text.toLowerCase().includes("deepak's ai representative")) {
-              seenCaptions.add(text);
+              markWebSeen(text);
               continue;
             }
-            seenCaptions.add(text);
+            markWebSeen(text);
             const roomActive = Date.now() - lastCaptionActivityMs < silenceWaitMs;
             lastCaptionActivityMs = Date.now();
             lastRoomActivityMs = Date.now();
@@ -1281,6 +1353,10 @@ async function joinViaAuthenticatedTeamsWeb({
                 continue;
               }
               lastAutoReplyMs = Date.now();
+              markWebSeen(evalRes.replyText);
+              for (const ln of String(evalRes.replyText || "").split(/\r?\n+/)) {
+                if (ln.trim().length >= 16) markWebSeen(ln);
+              }
               console.log(
                 `[TeamsJoiner] Decision: ${evalRes.actionDecision?.toUpperCase()} (${evalRes.decisionReason || ""})`,
               );
@@ -1330,7 +1406,6 @@ async function joinViaAuthenticatedTeamsWeb({
                 await recordCaptionTrigger(workspaceId, meetingId, "Meeting Speaker", text);
               }
             }
-          }
         } catch {}
       }
     }
@@ -1658,6 +1733,44 @@ if ($action -eq "ensure_chat_open") {
   exit 0
 }
 
+if ($action -eq "select_mic" -and $payload) {
+  Wake-Win $callWin $true
+  Start-Sleep -Milliseconds 250
+  $audioOptBtn = $null
+  foreach ($b in $callBtns) {
+    $bn = ""; $ba = ""
+    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+    if ($ba -eq "audio-button-configure" -or $bn -match "Open audio options|Audio settings|More audio") {
+      $audioOptBtn = $b
+      break
+    }
+  }
+  if (-not $audioOptBtn) {
+    Write-Output '{"switched":false,"reason":"no_audio_options_btn"}'
+    exit 0
+  }
+  Click-El $audioOptBtn $true | Out-Null
+  Start-Sleep -Milliseconds 900
+  $allOpt = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+  $picked = $false
+  $pickedName = ""
+  foreach ($el in $allOpt) {
+    $en = ""; $ct = ""
+    try { $en = [string]$el.Current.Name; $ct = [string]$el.Current.ControlType.ProgrammaticName } catch { continue }
+    if ($en -and $en -match [regex]::Escape($payload) -and $ct -match "MenuItem|RadioButton|ListItem|Button|CheckBox") {
+      Click-El $el $true | Out-Null
+      $picked = $true
+      $pickedName = $en
+      Start-Sleep -Milliseconds 350
+      break
+    }
+  }
+  [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+  Start-Sleep -Milliseconds 150
+  Write-Output ('{"switched":' + $picked.ToString().ToLower() + ',"selected":"' + ($pickedName -replace '"','') + '"}')
+  exit 0
+}
+
 if ($action -eq "send_chat" -and $payload) {
   Wake-Win $callWin $true
   Start-Sleep -Milliseconds 350
@@ -1733,10 +1846,49 @@ $chats = New-Object System.Collections.ArrayList
 $debugNodes = New-Object System.Collections.ArrayList
 $wantDebug = $env:ATLAS_POLL_DEBUG -eq "1"
 
-$uiChromeRe = '^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Live captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Deepak Paranjape|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps)$'
-$ignoreBannerRe = 'Microsoft Teams|Kentech Group|@kentplc|Replying to external|You''re muted|Your mic is muted|Press Ctrl|Ctrl\+|Alt\+|Shift\+|Atlas AI assistant is active|Deepak''s AI Representative|noted that question for Deepak|Elapsed time \d|External unfamiliar|Context menu is available|Has control of production tools|video tile|camera is off|mic is off|is muted|^Chat\s+|\(You\)$|Unread message|Message preview|Chat list'
+$uiChromeRe = '^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Live captions|Closed captions|Captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Deepak Paranjape|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps|English.*)$'
+$ignoreBannerRe = 'Microsoft Teams|Kentech Group|@kentplc|Replying to external|You''re muted|Your mic is muted|Press Ctrl|Ctrl\+|Alt\+|Shift\+|Atlas AI assistant is active|Deepak''s AI Representative|noted that question for Deepak|Elapsed time \d|External unfamiliar|Context menu is available|Has control of production tools|video tile|camera is off|mic is off|is muted|^Chat\s+|\(You\)$|Unread message|Message preview|Chat list|^Meeting started|^Meeting ended|were invited to the meeting|was invited to the meeting|joined the meeting|left the meeting|Recording has|Transcription has|Live captions are turned on|Spoken language'
 
-# Scan ONLY $callWin once with a fast targeted ControlType filter (never duplicate-scanning 4 child HWNDs which caused 15s timeouts when captions + chat were both open!)
+# 1. Dedicated New Teams v2 Live Captions container scan (captures ALL spoken lines even when inner <span/div> has empty AutomationId!)
+$captionRuntimeIds = New-Object 'System.Collections.Generic.HashSet[string]'
+$textCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
+$capContainerCond = New-Object System.Windows.Automation.OrCondition(
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Group)),
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::List)),
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)),
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Pane))
+)
+try {
+  $containers = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $capContainerCond)
+  foreach ($c in $containers) {
+    $ca = ""; $cn = ""; $cc = ""
+    try { $ca = [string]$c.Current.AutomationId; $cn = [string]$c.Current.Name; $cc = [string]$c.Current.ClassName } catch { continue }
+    if ($ca -match "closed-caption|caption|transcript" -or $cn -match "^(Live captions|Closed captions|Captions)$" -or $cc -match "caption") {
+      $cTexts = $c.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
+      $curSpeaker = ""
+      foreach ($ctEl in $cTexts) {
+        $ctn = ""; $cta = ""
+        try {
+          $ctn = ([string]$ctEl.Current.Name -replace '\s+', ' ').Trim()
+          $cta = [string]$ctEl.Current.AutomationId
+          $rid = ($ctEl.GetRuntimeId() -join ".")
+          if ($rid) { [void]$captionRuntimeIds.Add($rid) }
+        } catch { continue }
+        if (-not $ctn -or $ctn -match $uiChromeRe -or $ctn -match $ignoreBannerRe) { continue }
+        if ($cta -match "author|speaker" -or ($ctn.Length -le 36 -and $ctn -match "^[A-Z][a-zA-Z .'-]+$" -and ($ctn -split '\s+').Count -le 4)) {
+          $curSpeaker = $ctn
+          continue
+        }
+        if ($ctn.Length -ge 6) {
+          $lineOut = if ($curSpeaker) { ($curSpeaker + ": " + $ctn) } else { $ctn }
+          [void]$captions.Add($lineOut)
+        }
+      }
+    }
+  }
+} catch { }
+
+# 2. Scan ONLY $callWin once with a fast targeted ControlType filter (never duplicate-scanning 4 child HWNDs!)
 $scanRoots = New-Object System.Collections.ArrayList
 [void]$scanRoots.Add($callWin)
 
@@ -1770,14 +1922,16 @@ foreach ($sr in $scanRoots) {
   $allEls = $sr.FindAll([System.Windows.Automation.TreeScope]::Descendants, $fastCond)
   $totalScanned += $allEls.Count
   foreach ($t in $allEls) {
-    $tn = ""; $ta = ""; $tc = ""; $ct = ""
+    $tn = ""; $ta = ""; $tc = ""; $ct = ""; $rid = ""
     try {
       $ct = [string]$t.Current.ControlType.ProgrammaticName
       $tn = [string]$t.Current.Name
       $ta = [string]$t.Current.AutomationId
       $tc = [string]$t.Current.ClassName
+      $rid = ($t.GetRuntimeId() -join ".")
     } catch { continue }
 
+    if ($rid -and $captionRuntimeIds.Contains($rid)) { continue }
     if ($ta -match "chat-list-item|rail-|nav-|sidebar|search-box") { continue }
     if (-not $tn) { continue }
     $tn = ($tn -replace '\s+', ' ').Trim()
@@ -1786,13 +1940,15 @@ foreach ($sr in $scanRoots) {
     }
     if ($tn.Length -lt 8 -or $tn -match $uiChromeRe -or $tn -match $ignoreBannerRe) { continue }
 
+    # Drop Teams duplicate chat-bubble wrappers ("Yash Patil <msg> Today at 16:43.") and truncated previews ("... by Yash Patil")!
+    if ($ct -ne "ControlType.Text" -and $tn -match "(?i)\b(Today|Yesterday)\s+at\s+\d{1,2}:\d{2}\.?$") { continue }
+    if ($tn -match "\.\.\.(\s+by\s+[A-Za-z].*)?$") { continue }
+
     if ($ta -match "caption|closed-caption|transcript" -or $tc -match "caption") {
       [void]$captions.Add($tn)
     } elseif ($ta -match "message-body|chat-pane-message|content-\d|chat-message" -or $tc -match "message-body|chat-message") {
       [void]$chats.Add($tn)
-    } elseif ($tn -match "^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$" -and $tc -match "fui-Primitive") {
-      [void]$chats.Add($tn)
-    } elseif ($tn -match "(?i)\b(deepak|piping|r6|5884|5333|alky|flange|valve|stress|emulsion|reactor|model|review|points|update|discuss|action item|todo|assigned to)\b|\?") {
+    } elseif ($ct -eq "ControlType.Text" -and $tn -match "(?i)\b(deepak|piping|r6|5884|5333|alky|flange|valve|stress|emulsion|reactor|model|review|points|update|discuss|action item|todo|assigned to|hastelloy|nozzle|pump)\b|\?") {
       if ($tn.Length -le 500 -and ($tn -split '\s+').Count -ge 2) {
         [void]$chats.Add($tn)
       }
@@ -1886,27 +2042,62 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   const inactivityTimeoutMs = envOverrideSecs > 0 ? envOverrideSecs * 1000 : inactivityMins * 60 * 1000;
 
   const seenUtterances = new Set();
+  const seenStems = []; // Normalized alphanumeric stems for strict fuzzy/substring deduplication
+  const pendingCaptions = new Map(); // key -> { speaker, text, stablePolls }
   const botSentPrefixes = new Set([
     DISCLOSURE_MESSAGE.toLowerCase().slice(0, 48),
     "i've noted that question for deepak",
     "atlas ai assistant is active",
     "deepak's ai representative",
   ]);
+  const normalizeStem = (str) =>
+    String(str || "")
+      .toLowerCase()
+      .replace(/\s+by\s+[a-z .'-]{2,40}$/i, "")
+      .replace(/\b(today|yesterday)\s+at\s+\d{1,2}:\d{2}\.?$/i, "")
+      .replace(/[^a-z0-9\s]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+
+  const isAlreadySeenOrDuplicate = (rawText) => {
+    const stem = normalizeStem(rawText);
+    if (!stem || stem.length < 8) return true;
+    if (seenUtterances.has(stem)) return true;
+    for (const prev of seenStems) {
+      if (prev === stem) return true;
+      if (prev.length >= 16 && stem.includes(prev)) return true;
+      if (stem.length >= 16 && prev.includes(stem)) return true;
+      if (prev.length >= 24 && stem.length >= 24 && prev.slice(0, 24) === stem.slice(0, 24)) return true;
+    }
+    return false;
+  };
+
+  const markSeen = (rawText) => {
+    const stem = normalizeStem(rawText);
+    if (!stem || stem.length < 6) return;
+    seenUtterances.add(stem);
+    if (!seenStems.includes(stem)) {
+      seenStems.push(stem);
+      if (seenStems.length > 400) seenStems.shift();
+    }
+  };
+
   let lastAutoReplyMs = 0;
   let lastActivityMs = 0;
   let lastRoomActivityMs = Date.now();
   let autoLeftDueToInactivity = false;
+  let switchedTeamsMicToCable = false;
   let missedInCallPolls = 0;
   let everConfirmedInCall = false;
   let inCallSetupDone = false;
-  let loggedFirstLivePoll = false;
+  let baselineSeeded = false;
   let pollCount = 0;
   const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
 
   while (Date.now() < maxEndMs) {
     await new Promise((r) => setTimeout(r, 3000));
     pollCount++;
-    const snap = await runNativeTeamsAction("poll", "", { debug: !loggedFirstLivePoll });
+    const snap = await runNativeTeamsAction("poll", "", { debug: !baselineSeeded });
     if (!snap) {
       // Transient UIA timeout or hiccup — do NOT falsely assume the call ended!
       continue;
@@ -1924,10 +2115,15 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
     missedInCallPolls = 0;
     everConfirmedInCall = true;
 
-    // Wait until Teams has ACTUALLY entered the meeting room (inCall=true) before opening Chat & enabling Live Captions!
+    // Wait until Teams has ACTUALLY entered the meeting room (inCall=true) before opening Chat, enabling Live Captions, and selecting CABLE Output mic!
     if (!inCallSetupDone) {
       inCallSetupDone = true;
-      console.log("[TeamsJoiner] Confirmed LIVE inside Teams Desktop call! Ensuring Chat pane + Live Captions...");
+      console.log("[TeamsJoiner] Confirmed LIVE inside Teams Desktop call! Ensuring Chat pane, Live Captions & Virtual Mic...");
+      if (/cable input/i.test(resolvedAudioDevice)) {
+        const micRes = await runNativeTeamsAction("select_mic", "CABLE Output");
+        console.log(`[TeamsJoiner] Teams mic auto-select (CABLE Output): ${JSON.stringify(micRes)}`);
+        if (micRes?.switched) switchedTeamsMicToCable = true;
+      }
       const chatOpenRes = await runNativeTeamsAction("ensure_chat_open");
       console.log(`[TeamsJoiner] Chat pane ensure result: ${JSON.stringify(chatOpenRes)}`);
       let capRes = await runNativeTeamsAction("enable_captions");
@@ -1939,34 +2135,78 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
       continue;
     }
 
-    if (!loggedFirstLivePoll) {
-      loggedFirstLivePoll = true;
+    // CRITICAL: On the very first live poll, seed ALL historical pre-join chat messages as already-seen
+    // so the bot NEVER replies to old questions/messages from earlier meetings!
+    if (!baselineSeeded) {
+      baselineSeeded = true;
+      for (const oldChat of snap.chats || []) {
+        markSeen(oldChat);
+      }
+      for (const oldCap of snap.captions || []) {
+        markSeen(oldCap);
+      }
       console.log(
-        `[TeamsJoiner] Live Poll #1 snapshot: inCall=${snap.inCall} scanned=${snap.totalScanned || 0} hasLocalComposer=${snap.hasLocalComposer} captions=${(snap.captions || []).length} chats=${(snap.chats || []).length}`,
+        `[TeamsJoiner] Live Poll #1 baseline seeded (ignored ${(snap.chats || []).length} historical pre-join chat item(s) & ${(snap.captions || []).length} caption(s); scanned=${snap.totalScanned || 0}, hasLocalComposer=${snap.hasLocalComposer}). Now vigilantly monitoring for NEW voice & chat questions...`,
       );
-      if ((snap.chats || []).length > 0) {
-        console.log(`[TeamsJoiner] Live Poll #1 Captured Chats preview: ${JSON.stringify((snap.chats || []).slice(-6))}`);
+      continue;
+    }
+
+    // Buffer live voice captions until they stop growing for 1 poll cycle (~3s) or end with sentence punctuation
+    const readyVoiceItems = [];
+    const seenCapKeysThisPoll = new Set();
+    for (const rawCap of snap.captions || []) {
+      let capSpeaker = "Meeting Speaker";
+      let capText = String(rawCap || "").replace(/\s+/g, " ").trim();
+      const colonIdx = capText.indexOf(":");
+      if (colonIdx > 1 && colonIdx < 36 && /^[A-Za-z][A-Za-z .'-]+$/.test(capText.slice(0, colonIdx))) {
+        capSpeaker = capText.slice(0, colonIdx).trim();
+        capText = capText.slice(colonIdx + 1).trim();
+      }
+      if (capText.length < 8 || isAlreadySeenOrDuplicate(capText)) continue;
+      const capKey = `${capSpeaker.toLowerCase()}:::${normalizeStem(capText).slice(0, 18)}`;
+      seenCapKeysThisPoll.add(capKey);
+      const prev = pendingCaptions.get(capKey);
+      if (!prev) {
+        if (/[.?!]$/.test(capText) && capText.length >= 16) {
+          readyVoiceItems.push({ speakerName: capSpeaker, text: capText, sourceChannel: "voice" });
+        } else {
+          pendingCaptions.set(capKey, { speakerName: capSpeaker, text: capText, stablePolls: 0 });
+        }
+      } else if (capText.length > prev.text.length) {
+        // Still actively speaking — keep accumulating!
+        pendingCaptions.set(capKey, { speakerName: capSpeaker, text: capText, stablePolls: 0 });
+      } else {
+        // Text stopped growing -> ready to evaluate!
+        pendingCaptions.delete(capKey);
+        readyVoiceItems.push({ speakerName: capSpeaker, text: prev.text, sourceChannel: "voice" });
+      }
+    }
+    // Flush any pending caption that scrolled out of Teams's caption box
+    for (const [k, v] of pendingCaptions.entries()) {
+      if (!seenCapKeysThisPoll.has(k)) {
+        pendingCaptions.delete(k);
+        if (!isAlreadySeenOrDuplicate(v.text)) {
+          readyVoiceItems.push({ speakerName: v.speakerName, text: v.text, sourceChannel: "voice" });
+        }
       }
     }
 
-    // Prioritize the newest messages (reverse chat list) so we always answer the latest prompt first!
     const incoming = [
-      ...(snap.captions || []).map((text) => ({ text, sourceChannel: "voice" })),
-      ...(snap.chats || []).slice().reverse().map((text) => ({ text, sourceChannel: "chat" })),
+      ...readyVoiceItems,
+      ...(snap.chats || []).map((text) => ({ speakerName: null, text, sourceChannel: "chat" })),
     ];
 
+    let callEndedMidLoop = false;
     for (const item of incoming) {
       let clean = String(item.text || "").replace(/\s+/g, " ").trim();
-      if (clean.length < 8 || seenUtterances.has(clean.toLowerCase())) continue;
-      seenUtterances.add(clean.toLowerCase());
-
-      let speakerName = "Meeting Participant";
+      let speakerName = item.speakerName || "Meeting Participant";
       const byMatch = clean.match(/^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$/);
       if (byMatch) {
         clean = byMatch[1].trim();
         speakerName = byMatch[2].trim();
       }
-      seenUtterances.add(clean.toLowerCase());
+      if (clean.length < 8 || isAlreadySeenOrDuplicate(clean)) continue;
+      markSeen(clean);
 
       // Never reply to the bot's OWN previously sent messages / disclosure notes (while still allowing Deepak's second/external account to test!)
       const cleanLower = clean.toLowerCase();
@@ -1981,7 +2221,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         continue;
       }
 
-      console.log(`[TeamsJoiner] Captured [${item.sourceChannel}] (${speakerName}): "${clean.slice(0, 140)}"`);
+      console.log(`[TeamsJoiner] Captured NEW [${item.sourceChannel}] (${speakerName}): "${clean.slice(0, 140)}"`);
 
       const roomActive = Date.now() - lastActivityMs < silenceWaitMs;
       lastActivityMs = Date.now();
@@ -2007,13 +2247,13 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
       }
       lastAutoReplyMs = Date.now();
       const replyNorm = evalRes.replyText.replace(/\s+/g, " ").trim().toLowerCase();
-      seenUtterances.add(replyNorm);
+      markSeen(replyNorm);
       botSentPrefixes.add(replyNorm.slice(0, 48));
       // Register every paragraph/line of multi-line bot replies so UIA never re-reads later paragraphs of our own message!
       for (const line of String(evalRes.replyText || "").split(/\r?\n+/)) {
         const cleanLine = line.replace(/\s+/g, " ").trim().toLowerCase();
         if (cleanLine.length >= 16) {
-          seenUtterances.add(cleanLine);
+          markSeen(cleanLine);
           botSentPrefixes.add(cleanLine.slice(0, 42));
         }
       }
@@ -2030,6 +2270,10 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         await new Promise((r) => setTimeout(r, silenceWaitMs));
         const unmuteRes = await runNativeTeamsAction("unmute");
         console.log(`[TeamsJoiner] Teams mic unmute result: ${JSON.stringify(unmuteRes)}`);
+        if (unmuteRes && unmuteRes.inCall === false) {
+          callEndedMidLoop = true;
+          break;
+        }
         await new Promise((r) => setTimeout(r, 350));
         try {
           const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
@@ -2045,9 +2289,17 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
       } else if (evalRes.actionDecision === "both") {
         const sent = await runNativeTeamsAction("send_chat", evalRes.replyText);
         console.log(`[TeamsJoiner] Chat send result: ${JSON.stringify(sent)}`);
+        if (sent && sent.inCall === false) {
+          callEndedMidLoop = true;
+          break;
+        }
         await new Promise((r) => setTimeout(r, silenceWaitMs));
         const unmuteRes = await runNativeTeamsAction("unmute");
         console.log(`[TeamsJoiner] Teams mic unmute result: ${JSON.stringify(unmuteRes)}`);
+        if (unmuteRes && unmuteRes.inCall === false) {
+          callEndedMidLoop = true;
+          break;
+        }
         await new Promise((r) => setTimeout(r, 350));
         try {
           const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
@@ -2063,13 +2315,25 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
       } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
         const sent = await runNativeTeamsAction("send_chat", evalRes.replyText);
         console.log(`[TeamsJoiner] Chat send result: ${JSON.stringify(sent)}`);
+        if (sent && sent.inCall === false) {
+          callEndedMidLoop = true;
+          break;
+        }
       }
+    }
+    if (callEndedMidLoop) {
+      console.log("[TeamsJoiner] Native Teams call ended mid-reply — stopping monitor cleanly.");
+      break;
     }
 
     // Check inactivity auto-leave threshold after scanning incoming utterances
     if (inactivityTimeoutMs > 0 && Date.now() - lastRoomActivityMs >= inactivityTimeoutMs) {
       const label = envOverrideSecs > 0 ? `${envOverrideSecs} second(s)` : `${inactivityMins} minute(s)`;
       console.log(`[TeamsJoiner] No meeting activity for ${label} — auto-leaving native Teams call cleanly.`);
+      if (switchedTeamsMicToCable) {
+        const restoreRes = await runNativeTeamsAction("select_mic", "Digital Microphone");
+        console.log(`[TeamsJoiner] Restored normal Teams microphone before leaving: ${JSON.stringify(restoreRes)}`);
+      }
       await runNativeTeamsAction(
         "send_chat",
         `No meeting activity detected for ${label} — Deepak's AI Representative is leaving the call.`,
