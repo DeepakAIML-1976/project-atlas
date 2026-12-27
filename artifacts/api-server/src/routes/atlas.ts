@@ -2275,7 +2275,8 @@ router.post("/atlas/knowledge-units/seed-top100", async (req, res): Promise<void
  */
 async function prunePastLiveMeetings(workspaceId: string): Promise<number> {
   const now = new Date();
-  const armedGraceCutoff = new Date(now.getTime() - 10 * 60 * 1000);
+  const inProgressGraceCutoff = new Date(now.getTime() - 30 * 60 * 1000);
+  const armedGraceCutoff = new Date(now.getTime() - 45 * 60 * 1000);
   const staleCallCutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
 
   const deleted = await db
@@ -2284,16 +2285,16 @@ async function prunePastLiveMeetings(workspaceId: string): Promise<number> {
       and(
         eq(atlasLiveMeetingsTable.workspaceId, workspaceId),
         or(
-          // Non-in_call and not currently armed within 10-minute join grace window
+          // Non-in_call and not currently armed/joining beyond 30-minute in-progress window
           and(
             sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
-            sql`(${atlasLiveMeetingsTable.alarmStatus} IS NULL OR ${atlasLiveMeetingsTable.alarmStatus} <> 'armed')`,
-            sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${now}`,
+            sql`COALESCE(${atlasLiveMeetingsTable.alarmStatus}, 'none') NOT IN ('armed', 'triggered', 'joining', 'joined', 'failed')`,
+            sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${inProgressGraceCutoff}`,
           ),
-          // Armed scheduled meetings that missed start by more than 10 minutes
+          // Armed/triggered scheduled meetings that missed start by more than 45 minutes
           and(
             sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
-            sql`${atlasLiveMeetingsTable.alarmStatus} = 'armed'`,
+            sql`COALESCE(${atlasLiveMeetingsTable.alarmStatus}, 'none') IN ('armed', 'triggered', 'joining', 'joined', 'failed')`,
             sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${armedGraceCutoff}`,
           ),
           // Stale in_call sessions older than 3 hours
@@ -2335,9 +2336,10 @@ router.get("/atlas/live-meetings", async (req, res): Promise<void> => {
       .where(eq(atlasLiveMeetingsTable.workspaceId, context.workspaceId))
       .orderBy(asc(atlasLiveMeetingsTable.scheduledAt), desc(atlasLiveMeetingsTable.createdAt));
 
-    // Only display upcoming meetings for the next 7 days (plus any active in-call session within 3h)
+    // Only display upcoming meetings for the next 7 days (plus in-progress meetings within 30m, armed within 45m, and active in-call within 3h)
     const nowMs = Date.now();
-    const armedGraceMs = nowMs - 10 * 60 * 1000;
+    const inProgressGraceMs = nowMs - 30 * 60 * 1000;
+    const armedGraceMs = nowMs - 45 * 60 * 1000;
     const staleCallMs = nowMs - 3 * 60 * 60 * 1000;
     const maxWindowMs = nowMs + 7 * 24 * 60 * 60 * 1000;
 
@@ -2349,8 +2351,10 @@ router.get("/atlas/live-meetings", async (req, res): Promise<void> => {
       if (!m.scheduledAt) return false;
       const t = new Date(m.scheduledAt).getTime();
       if (Number.isNaN(t) || t > maxWindowMs) return false;
-      if (m.alarmStatus === "armed") return t >= armedGraceMs;
-      return t >= nowMs;
+      if (["armed", "triggered", "joining", "joined", "failed"].includes(String(m.alarmStatus || ""))) {
+        return t >= armedGraceMs;
+      }
+      return t >= inProgressGraceMs;
     });
 
     res.json(GetLiveMeetingsResponse.parse({ liveMeetings }));

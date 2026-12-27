@@ -35,7 +35,7 @@ async function localAlarmMonitorCycle(port: number) {
       DELETE FROM "atlas_live_meetings"
       WHERE "workspace_id" = ${DEFAULT_WORKSPACE_ID}
         AND (
-          ("bot_status" <> 'in_call' AND COALESCE("alarm_status", 'none') NOT IN ('armed', 'triggered', 'joining', 'joined', 'failed') AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now())
+          ("bot_status" <> 'in_call' AND COALESCE("alarm_status", 'none') NOT IN ('armed', 'triggered', 'joining', 'joined', 'failed') AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now() - interval '30 minutes')
           OR ("bot_status" <> 'in_call' AND COALESCE("alarm_status", 'none') IN ('armed', 'triggered', 'joining', 'joined', 'failed') AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now() - interval '45 minutes')
           OR ("bot_status" = 'in_call' AND COALESCE("joined_at", "scheduled_at") < now() - interval '3 hours')
         )

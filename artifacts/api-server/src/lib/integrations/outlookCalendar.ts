@@ -33,6 +33,7 @@ $targetAccount = [string]$env:ATLAS_CAL_ACCOUNT
 
 $ol = New-Object -ComObject Outlook.Application
 $ns = $ol.GetNamespace("MAPI")
+try { $ns.SendAndReceive($false) } catch { }
 
 $folder = $null
 if ($targetAccount) {
@@ -179,8 +180,9 @@ export async function syncOutlookCalendar(
     logger.info({ count: meetings.length, workspaceId }, "Scanned Outlook calendar items");
 
     // Automatically prune past meetings whose date and time have already passed
-    // Preserve armed/triggered/joining/joined/failed rows for 45 minutes so active auto-joins are never deleted mid-launch
+    // Keep meetings in a 30-minute in-progress grace window (and 45 min for armed/joining/joined/failed rows)
     const now = new Date();
+    const inProgressGraceCutoff = new Date(now.getTime() - 30 * 60 * 1000);
     const activeAlarmGraceCutoff = new Date(now.getTime() - 45 * 60 * 1000);
     const staleCallCutoff = new Date(now.getTime() - 3 * 60 * 60 * 1000);
     await db
@@ -192,7 +194,7 @@ export async function syncOutlookCalendar(
             and(
               sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
               sql`COALESCE(${atlasLiveMeetingsTable.alarmStatus}, 'none') NOT IN ('armed', 'triggered', 'joining', 'joined', 'failed')`,
-              sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${now}`,
+              sql`${atlasLiveMeetingsTable.scheduledAt} IS NOT NULL AND ${atlasLiveMeetingsTable.scheduledAt} < ${inProgressGraceCutoff}`,
             ),
             and(
               sql`${atlasLiveMeetingsTable.botStatus} <> 'in_call'`,
@@ -231,7 +233,9 @@ export async function syncOutlookCalendar(
 
     for (const m of meetings) {
       const scheduledDate = m.start ? new Date(m.start) : new Date();
-      if (scheduledDate.getTime() < nowMs || scheduledDate.getTime() > maxWindowMs) {
+      const endDate = m.end ? new Date(m.end) : new Date(scheduledDate.getTime() + 30 * 60 * 1000);
+      // Include upcoming meetings AND currently in-progress meetings whose end time hasn't passed yet
+      if (endDate.getTime() < nowMs || scheduledDate.getTime() > maxWindowMs) {
         continue;
       }
       const key = `${m.subject.trim().toLowerCase()}:::${scheduledDate.toISOString()}`;
