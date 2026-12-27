@@ -1560,21 +1560,39 @@ if ($action -eq "leave") {
 
 if ($action -eq "unmute" -or $action -eq "mute") {
   Wake-Win $callWin $true
+  Start-Sleep -Milliseconds 200
   foreach ($b in $callBtns) {
     $bn = ""; $ba = ""
     try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
     if ($action -eq "unmute" -and (($ba -eq "microphone-button" -and $bn -match "^Unmute") -or $bn -match "^Unmute")) {
       Click-El $b $true | Out-Null
-      Write-Output '{"ok":true,"action":"unmute"}'
+      Start-Sleep -Milliseconds 300
+      $afterName = ""
+      try { $afterName = [string]$b.Current.Name } catch { }
+      if ($afterName -match "^Unmute") {
+        # Fallback: Teams universal hotkey Ctrl+Shift+M
+        [System.Windows.Forms.SendKeys]::SendWait("^+m")
+        Start-Sleep -Milliseconds 300
+        try { $afterName = [string]$b.Current.Name } catch { }
+      }
+      Write-Output ('{"ok":true,"action":"unmute","after":"' + ($afterName -replace '"','') + '"}')
       exit 0
     }
     if ($action -eq "mute" -and (($ba -eq "microphone-button" -and $bn -match "^Mute") -or $bn -match "^Mute")) {
       Click-El $b $true | Out-Null
-      Write-Output '{"ok":true,"action":"mute"}'
+      Start-Sleep -Milliseconds 300
+      $afterName = ""
+      try { $afterName = [string]$b.Current.Name } catch { }
+      if ($afterName -match "^Mute") {
+        [System.Windows.Forms.SendKeys]::SendWait("^+m")
+        Start-Sleep -Milliseconds 300
+        try { $afterName = [string]$b.Current.Name } catch { }
+      }
+      Write-Output ('{"ok":true,"action":"mute","after":"' + ($afterName -replace '"','') + '"}')
       exit 0
     }
   }
-  Write-Output '{"ok":false}'
+  Write-Output '{"ok":false,"reason":"already_in_target_state_or_missing_btn"}'
   exit 0
 }
 
@@ -1867,12 +1885,6 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   const envOverrideSecs = Number(process.env.ATLAS_INACTIVITY_TIMEOUT_SECONDS || 0);
   const inactivityTimeoutMs = envOverrideSecs > 0 ? envOverrideSecs * 1000 : inactivityMins * 60 * 1000;
 
-  // Ensure Meeting Chat pane is open (without closing if already open) & try enabling Live Captions
-  const chatOpenRes = await runNativeTeamsAction("ensure_chat_open");
-  console.log(`[TeamsJoiner] Chat pane ensure result: ${JSON.stringify(chatOpenRes)}`);
-  const capRes = await runNativeTeamsAction("enable_captions");
-  console.log(`[TeamsJoiner] Live captions enable result: ${JSON.stringify(capRes)}`);
-
   const seenUtterances = new Set();
   const botSentPrefixes = new Set([
     DISCLOSURE_MESSAGE.toLowerCase().slice(0, 48),
@@ -1885,34 +1897,57 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   let lastRoomActivityMs = Date.now();
   let autoLeftDueToInactivity = false;
   let missedInCallPolls = 0;
+  let everConfirmedInCall = false;
+  let inCallSetupDone = false;
+  let loggedFirstLivePoll = false;
   let pollCount = 0;
   const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
 
   while (Date.now() < maxEndMs) {
     await new Promise((r) => setTimeout(r, 3000));
     pollCount++;
-    const snap = await runNativeTeamsAction("poll", "", { debug: pollCount === 1 });
-    if (pollCount === 1 && snap) {
-      console.log(
-        `[TeamsJoiner] Poll #1 snapshot: inCall=${snap.inCall} scanned=${snap.totalScanned || 0} captions=${(snap.captions || []).length} chats=${(snap.chats || []).length}`,
-      );
-      if ((snap.chats || []).length > 0) {
-        console.log(`[TeamsJoiner] Poll #1 Captured Chats preview: ${JSON.stringify((snap.chats || []).slice(-6))}`);
-      }
-    }
+    const snap = await runNativeTeamsAction("poll", "", { debug: !loggedFirstLivePoll });
     if (!snap) {
       // Transient UIA timeout or hiccup — do NOT falsely assume the call ended!
       continue;
     }
     if (!snap.inCall) {
       missedInCallPolls++;
-      if (missedInCallPolls >= 3) {
+      // Allow up to 10 polls (30s) while Teams transitions from Pre-Join -> Meeting Room before exiting!
+      const exitThreshold = everConfirmedInCall ? 3 : 10;
+      if (missedInCallPolls >= exitThreshold) {
         console.log("[TeamsJoiner] Native Teams call ended (Leave button no longer detected).");
         break;
       }
       continue;
     }
     missedInCallPolls = 0;
+    everConfirmedInCall = true;
+
+    // Wait until Teams has ACTUALLY entered the meeting room (inCall=true) before opening Chat & enabling Live Captions!
+    if (!inCallSetupDone) {
+      inCallSetupDone = true;
+      console.log("[TeamsJoiner] Confirmed LIVE inside Teams Desktop call! Ensuring Chat pane + Live Captions...");
+      const chatOpenRes = await runNativeTeamsAction("ensure_chat_open");
+      console.log(`[TeamsJoiner] Chat pane ensure result: ${JSON.stringify(chatOpenRes)}`);
+      let capRes = await runNativeTeamsAction("enable_captions");
+      if (!capRes?.captionsEnabled) {
+        await new Promise((r) => setTimeout(r, 1500));
+        capRes = await runNativeTeamsAction("enable_captions");
+      }
+      console.log(`[TeamsJoiner] Live captions enable result: ${JSON.stringify(capRes)}`);
+      continue;
+    }
+
+    if (!loggedFirstLivePoll) {
+      loggedFirstLivePoll = true;
+      console.log(
+        `[TeamsJoiner] Live Poll #1 snapshot: inCall=${snap.inCall} scanned=${snap.totalScanned || 0} hasLocalComposer=${snap.hasLocalComposer} captions=${(snap.captions || []).length} chats=${(snap.chats || []).length}`,
+      );
+      if ((snap.chats || []).length > 0) {
+        console.log(`[TeamsJoiner] Live Poll #1 Captured Chats preview: ${JSON.stringify((snap.chats || []).slice(-6))}`);
+      }
+    }
 
     // Prioritize the newest messages (reverse chat list) so we always answer the latest prompt first!
     const incoming = [
@@ -1993,7 +2028,8 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
 
       if (evalRes.actionDecision === "speak") {
         await new Promise((r) => setTimeout(r, silenceWaitMs));
-        await runNativeTeamsAction("unmute");
+        const unmuteRes = await runNativeTeamsAction("unmute");
+        console.log(`[TeamsJoiner] Teams mic unmute result: ${JSON.stringify(unmuteRes)}`);
         await new Promise((r) => setTimeout(r, 350));
         try {
           const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
@@ -2004,12 +2040,14 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
           console.warn(`[TeamsJoiner] Voice playback error (non-fatal): ${spErr?.message || spErr}`);
         }
         await new Promise((r) => setTimeout(r, 250));
-        await runNativeTeamsAction("mute");
+        const muteRes = await runNativeTeamsAction("mute");
+        console.log(`[TeamsJoiner] Teams mic mute result: ${JSON.stringify(muteRes)}`);
       } else if (evalRes.actionDecision === "both") {
         const sent = await runNativeTeamsAction("send_chat", evalRes.replyText);
         console.log(`[TeamsJoiner] Chat send result: ${JSON.stringify(sent)}`);
         await new Promise((r) => setTimeout(r, silenceWaitMs));
-        await runNativeTeamsAction("unmute");
+        const unmuteRes = await runNativeTeamsAction("unmute");
+        console.log(`[TeamsJoiner] Teams mic unmute result: ${JSON.stringify(unmuteRes)}`);
         await new Promise((r) => setTimeout(r, 350));
         try {
           const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
@@ -2020,7 +2058,8 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
           console.warn(`[TeamsJoiner] Voice playback error (non-fatal): ${spErr?.message || spErr}`);
         }
         await new Promise((r) => setTimeout(r, 250));
-        await runNativeTeamsAction("mute");
+        const muteRes = await runNativeTeamsAction("mute");
+        console.log(`[TeamsJoiner] Teams mic mute result: ${JSON.stringify(muteRes)}`);
       } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
         const sent = await runNativeTeamsAction("send_chat", evalRes.replyText);
         console.log(`[TeamsJoiner] Chat send result: ${JSON.stringify(sent)}`);

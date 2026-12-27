@@ -222,6 +222,16 @@ public class AtlasWavPlayer {
     uint res = waveOutOpen(out hwo, devId, ref fmt, IntPtr.Zero, IntPtr.Zero, 0);
     if (res != 0) throw new Exception("waveOutOpen failed with code " + res);
 
+    // When routing to a virtual cable (e.g. VB-Cable "CABLE Input"), also mirror playback simultaneously
+    // to Default Audio Output (laptop Speakers) so the local user can hear their cloned voice live!
+    IntPtr hwoMon = IntPtr.Zero;
+    bool hasMonitor = false;
+    if (devId != 0xFFFFFFFF && chosenName.IndexOf("CABLE", StringComparison.OrdinalIgnoreCase) >= 0) {
+      if (waveOutOpen(out hwoMon, 0xFFFFFFFF, ref fmt, IntPtr.Zero, IntPtr.Zero, 0) == 0) {
+        hasMonitor = true;
+      }
+    }
+
     GCHandle dataHandle = GCHandle.Alloc(pcm, GCHandleType.Pinned);
     try {
       WAVEHDR hdr = new WAVEHDR();
@@ -230,6 +240,14 @@ public class AtlasWavPlayer {
 
       waveOutPrepareHeader(hwo, ref hdr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
       waveOutWrite(hwo, ref hdr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+
+      WAVEHDR monHdr = new WAVEHDR();
+      if (hasMonitor) {
+        monHdr.lpData = dataHandle.AddrOfPinnedObject();
+        monHdr.dwBufferLength = (uint)pcm.Length;
+        waveOutPrepareHeader(hwoMon, ref monHdr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+        waveOutWrite(hwoMon, ref monHdr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+      }
 
       // Wait until WHDR_DONE (0x01)
       int maxWaitMs = (int)Math.Ceiling((double)pcm.Length / Math.Max(1, fmt.nAvgBytesPerSec) * 1000.0) + 4000;
@@ -240,12 +258,21 @@ public class AtlasWavPlayer {
       }
 
       waveOutUnprepareHeader(hwo, ref hdr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+      if (hasMonitor) {
+        int monWait = 0;
+        while ((monHdr.dwFlags & 0x00000001) == 0 && monWait < 2000) {
+          Thread.Sleep(50);
+          monWait += 50;
+        }
+        waveOutUnprepareHeader(hwoMon, ref monHdr, (uint)Marshal.SizeOf(typeof(WAVEHDR)));
+      }
     } finally {
       dataHandle.Free();
       waveOutClose(hwo);
+      if (hasMonitor && hwoMon != IntPtr.Zero) waveOutClose(hwoMon);
     }
 
-    return chosenName;
+    return hasMonitor ? (chosenName + " + Local Speakers") : chosenName;
   }
 }
 "@
