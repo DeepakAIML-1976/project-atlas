@@ -1475,6 +1475,7 @@ public class AtlasCallWin32 {
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
@@ -1554,8 +1555,16 @@ $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Window
 
 $callWin = $null
 $callBtns = $null
+$popoutCandidate = $null
+$seenTeamsWins = @()
 foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
   if ($teamsPids -notcontains $w.Current.ProcessId) { continue }
+  $wn = ""
+  try { $wn = [string]$w.Current.Name } catch { }
+  if ($wn) { $seenTeamsWins += $wn }
+  if ($wn -match "Microsoft Teams" -and $wn -notmatch "^(Chat|Activity|Calendar|Calls|Teams|Files|Meet|Meeting join|Settings)\s*\|") {
+    $popoutCandidate = $w
+  }
   Wake-Win $w ($action -ne "poll")
   $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
   foreach ($b in $btns) {
@@ -1570,8 +1579,31 @@ foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $w
   if ($callWin) { break }
 }
 
+# Fallback: if Teams call window was minimized or occluded behind another app, Chromium hides toolbar buttons until woken!
+# Never declare the call ended while the pop-out meeting window is still open!
+if (-not $callWin -and $popoutCandidate) {
+  try {
+    $ph = [IntPtr]$popoutCandidate.Current.NativeWindowHandle
+    if ($ph -ne [IntPtr]::Zero -and [AtlasCallWin32]::IsIconic($ph)) {
+      # SW_SHOWNOACTIVATE (4): un-minimizes Teams cleanly without stealing Deepak's keyboard/mouse focus
+      [AtlasCallWin32]::ShowWindow($ph, 4) | Out-Null
+      Start-Sleep -Milliseconds 350
+    }
+  } catch { }
+  Wake-Win $popoutCandidate ($action -ne "poll")
+  Start-Sleep -Milliseconds 300
+  $callWin = $popoutCandidate
+  $callBtns = $popoutCandidate.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+}
+
 if (-not $callWin) {
-  Write-Output '{"inCall":false,"captions":[],"chats":[]}'
+  $noObj = [pscustomobject]@{
+    inCall = $false
+    captions = @()
+    chats = @()
+    seenWins = @($seenTeamsWins)
+  }
+  $noObj | ConvertTo-Json -Depth 2 -Compress
   exit 0
 }
 
@@ -2104,16 +2136,22 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
     }
     if (!snap.inCall) {
       missedInCallPolls++;
-      // Allow up to 10 polls (30s) while Teams transitions from Pre-Join -> Meeting Room before exiting!
-      const exitThreshold = everConfirmedInCall ? 3 : 10;
+      // Allow up to 8 consecutive polls (24s) of confirmed window-gone before exiting (10 polls = 30s during initial connect)
+      const exitThreshold = everConfirmedInCall ? 8 : 10;
+      if (missedInCallPolls === 1 || missedInCallPolls === exitThreshold) {
+        console.log(`[TeamsJoiner] Poll missed inCall (${missedInCallPolls}/${exitThreshold}) | seenWins=${JSON.stringify(snap.seenWins || [])}`);
+      }
       if (missedInCallPolls >= exitThreshold) {
-        console.log("[TeamsJoiner] Native Teams call ended (Leave button no longer detected).");
+        console.log("[TeamsJoiner] Native Teams call ended (meeting window & Leave button no longer present).");
         break;
       }
       continue;
     }
     missedInCallPolls = 0;
     everConfirmedInCall = true;
+    if (baselineSeeded && pollCount % 10 === 0) {
+      console.log(`[TeamsJoiner] Heartbeat (poll #${pollCount}): inCall=true scanned=${snap.totalScanned || 0} captions=${(snap.captions || []).length} chats=${(snap.chats || []).length}`);
+    }
 
     // Wait until Teams has ACTUALLY entered the meeting room (inCall=true) before opening Chat, enabling Live Captions, and selecting CABLE Output mic!
     if (!inCallSetupDone) {
@@ -2391,6 +2429,7 @@ using System.Runtime.InteropServices;
 public class AtlasWin32 {
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
