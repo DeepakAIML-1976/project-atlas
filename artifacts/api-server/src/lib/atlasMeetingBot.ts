@@ -320,8 +320,8 @@ export async function processLiveTranscriptChunk(
   const cleanText = (text || "").trim();
   const lowerText = cleanText.toLowerCase();
 
-  // Load workspace Meeting Interaction Guidelines + meeting override + delegation rules
-  const [prefRows, meetingRows, delegationRules] = await Promise.all([
+  // Load workspace Meeting Interaction Guidelines + meeting override + delegation rules + recent bot replies in this call
+  const [prefRows, meetingRows, delegationRules, recentTriggers] = await Promise.all([
     db
       .select()
       .from(atlasTwinPreferencesTable)
@@ -341,6 +341,10 @@ export async function processLiveTranscriptChunk(
       .select()
       .from(atlasDelegationRulesTable)
       .where(eq(atlasDelegationRulesTable.workspaceId, workspaceId)),
+    db
+      .select({ twinProposedResponse: atlasMeetingTriggersTable.twinProposedResponse })
+      .from(atlasMeetingTriggersTable)
+      .where(eq(atlasMeetingTriggersTable.liveMeetingId, liveMeetingId)),
   ]);
 
   const policy = normalizeMeetingPolicy(prefRows[0]?.meetingInteractionPolicy);
@@ -364,14 +368,38 @@ export async function processLiveTranscriptChunk(
     inactivityTimeoutMinutes: policy.inactivityTimeoutMinutes,
   };
 
-  // Ignore self-messages / our own disclosure or deferral lines so the bot never triggers on itself
-  const speakerLower = (speakerName || "").toLowerCase();
+  // Ignore self-messages / disclosure / deferral lines AND Live Captions transcriptions of the bot's OWN spoken voice!
+  const extractSigWords = (s: string): string[] =>
+    (s || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !["that", "this", "with", "from", "have", "will", "your", "what", "about", "deepak"].includes(w));
+
+  const incomingWords = extractSigWords(cleanText);
+  const isOwnSpokenReplyEcho =
+    incomingWords.length >= 4 &&
+    recentTriggers.some((rt) => {
+      const replyWords = new Set(extractSigWords(rt.twinProposedResponse || ""));
+      if (replyWords.size < 4) return false;
+      let hits = 0;
+      for (const w of incomingWords) {
+        if (replyWords.has(w)) hits++;
+      }
+      return hits / incomingWords.length >= 0.42;
+    });
+
   if (
+    isOwnSpokenReplyEcho ||
     lowerText.includes("atlas ai assistant is active") ||
+    lowerText.includes("deepak's ai representative") ||
+    lowerText.includes("here's the verified status on") ||
+    lowerText.includes("here's the verified position on") ||
+    lowerText.includes("status and basis from the verified record") ||
     lowerText === policy.deferralMessage.toLowerCase()
   ) {
     return {
-      processed: true,
+      processed: false,
       triggerDetected: false,
       actionDecision: "silent",
       autonomousDelivered: false,
@@ -379,10 +407,23 @@ export async function processLiveTranscriptChunk(
     };
   }
 
-  // Evaluate configured trigger points
-  const matchedWakePhrase = policy.wakePhrases.find((kw) =>
-    kw && lowerText.includes(kw.toLowerCase()),
-  );
+  // Evaluate configured trigger points:
+  // - Direct person/role wake phrases ("Deepak", "Mr. Deepak", "Piping SME") ALWAYS trigger when addressed.
+  // - Topic-only wake phrases ("Project 5884", "Alky Reactor") ONLY trigger when the utterance is an actual question/prompt,
+  //   so general statements in the room (or trailing STT fragments) are logged silently as meeting notes without interrupting!
+  const isQuestionOrPrompt =
+    cleanText.includes("?") ||
+    /\b(what|when|where|why|how|which|who|can you|could you|would you|do you|any\s+update|any\s+points|status\s+of|tell\s+us|let\s+us\s+know|please\s+share|please\s+confirm|need\s+attention|thoughts\s+on|opinion\s+on)\b/i.test(
+      cleanText,
+    );
+
+  const matchedWakePhrase = policy.wakePhrases.find((kw) => {
+    if (!kw) return false;
+    const kwLower = kw.toLowerCase().trim();
+    if (!lowerText.includes(kwLower)) return false;
+    const isPersonOrRoleWake = kwLower.includes("deepak") || kwLower.includes("sme");
+    return isPersonOrRoleWake || isQuestionOrPrompt;
+  });
   const isDirectChatTrigger =
     sourceChannel === "chat" &&
     policy.respondToDirectChat &&

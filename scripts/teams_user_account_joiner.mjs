@@ -1136,10 +1136,29 @@ async function joinViaAuthenticatedTeamsWeb({
     // Monitor live captions & call status until meeting ends (up to 3 hours, or auto-leave after inactivity timeout)
     const seenCaptions = new Set();
     const webSeenStems = [];
+    const webBotReplyWordSets = [];
     const webPendingCaptions = new Map();
+    const extractWebSigWords = (s) =>
+      String(s || "")
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, " ")
+        .split(/\s+/)
+        .filter((w) => w.length >= 4 && !["that", "this", "with", "from", "have", "will", "your", "what", "about", "deepak"].includes(w));
+    const isWebBotEcho = (raw) => {
+      const words = extractWebSigWords(raw);
+      if (words.length < 4) return false;
+      return webBotReplyWordSets.some((set) => {
+        let hits = 0;
+        for (const w of words) if (set.has(w)) hits++;
+        return hits / words.length >= 0.42;
+      });
+    };
     const normWebStem = (s) =>
       String(s || "")
         .toLowerCase()
+        .replace(/^message\s+from\s+[a-z .'-]{2,40}[:.]\s*/i, "")
+        .replace(/\s+by\s+[a-z .'-]{2,40}$/i, "")
+        .replace(/\b(today|yesterday)\s+at\s+\d{1,2}:\d{2}\.?$/i, "")
         .replace(/[^a-z0-9\s]/g, " ")
         .replace(/\s+/g, " ")
         .trim();
@@ -1148,7 +1167,12 @@ async function joinViaAuthenticatedTeamsWeb({
       if (!st || st.length < 8) return true;
       if (seenCaptions.has(st)) return true;
       for (const prev of webSeenStems) {
-        if (prev === st || (prev.length >= 16 && st.includes(prev)) || (st.length >= 16 && prev.includes(st))) return true;
+        if (prev === st) return true;
+        const shorter = prev.length <= st.length ? prev : st;
+        const longer = prev.length <= st.length ? st : prev;
+        if (shorter.length >= 16 && longer.includes(shorter) && shorter.length >= longer.length * 0.82) {
+          return true;
+        }
       }
       return false;
     };
@@ -1328,7 +1352,7 @@ async function joinViaAuthenticatedTeamsWeb({
       for (const { raw, sourceChannel } of combinedItems) {
         try {
             const text = (raw || "").replace(/\s+/g, " ").trim();
-            if (text.length < 10 || isWebDuplicate(text)) continue;
+            if (text.length < 10 || isWebDuplicate(text) || isWebBotEcho(text)) continue;
             if (text.toLowerCase().includes("atlas ai assistant is active") || text.toLowerCase().includes("deepak's ai representative")) {
               markWebSeen(text);
               continue;
@@ -1348,12 +1372,13 @@ async function joinViaAuthenticatedTeamsWeb({
             });
 
             if (evalRes?.triggerDetected && evalRes.replyText) {
-              if (Date.now() - lastAutoReplyMs < cooldownMs) {
+              if (Date.now() - lastAutoReplyMs < Math.min(cooldownMs, 6000)) {
                 console.log("[TeamsJoiner] Cooldown active — skipped duplicate autonomous reply.");
                 continue;
               }
-              lastAutoReplyMs = Date.now();
               markWebSeen(evalRes.replyText);
+              const replyWords = new Set(extractWebSigWords(`${evalRes.replyText} ${evalRes.spokenText || ""}`));
+              if (replyWords.size >= 4) webBotReplyWordSets.push(replyWords);
               for (const ln of String(evalRes.replyText || "").split(/\r?\n+/)) {
                 if (ln.trim().length >= 16) markWebSeen(ln);
               }
@@ -1380,6 +1405,7 @@ async function joinViaAuthenticatedTeamsWeb({
                 }
                 await activePage.waitForTimeout(250);
                 await toggleWebMute(true);
+                lastAutoReplyMs = Date.now();
               } else if (evalRes.actionDecision === "both") {
                 await sendWebChatMessage(evalRes.replyText);
                 await activePage.waitForTimeout(silenceWaitMs);
@@ -1393,8 +1419,10 @@ async function joinViaAuthenticatedTeamsWeb({
                 }
                 await activePage.waitForTimeout(250);
                 await toggleWebMute(true);
+                lastAutoReplyMs = Date.now();
               } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
                 await sendWebChatMessage(evalRes.replyText);
+                lastAutoReplyMs = Date.now();
               }
             } else if (!evalRes) {
               const lower = text.toLowerCase();
@@ -1878,8 +1906,9 @@ $chats = New-Object System.Collections.ArrayList
 $debugNodes = New-Object System.Collections.ArrayList
 $wantDebug = $env:ATLAS_POLL_DEBUG -eq "1"
 
+$captionChromeRe = '^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Live captions|Closed captions|Captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps|English.*|Captions will be shown in.*)$'
 $uiChromeRe = '^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Live captions|Closed captions|Captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Deepak Paranjape|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps|English.*)$'
-$ignoreBannerRe = 'Microsoft Teams|Kentech Group|@kentplc|Replying to external|You''re muted|Your mic is muted|Press Ctrl|Ctrl\+|Alt\+|Shift\+|Atlas AI assistant is active|Deepak''s AI Representative|noted that question for Deepak|Elapsed time \d|External unfamiliar|Context menu is available|Has control of production tools|video tile|camera is off|mic is off|is muted|^Chat\s+|\(You\)$|Unread message|Message preview|Chat list|^Meeting started|^Meeting ended|were invited to the meeting|was invited to the meeting|joined the meeting|left the meeting|Recording has|Transcription has|Live captions are turned on|Spoken language'
+$ignoreBannerRe = 'Microsoft Teams|Kentech Group|@kentplc|Replying to external|You''re muted|Your mic is muted|Press Ctrl|Ctrl\+|Alt\+|Shift\+|Atlas AI assistant is active|Deepak''s AI Representative|noted that question for Deepak|Elapsed time \d|External unfamiliar|Context menu is available|Has control of production tools|video tile|camera is off|mic is off|is muted|^Chat\s+|\(You\)$|Unread message|Message preview|Chat list|^Meeting started|^Meeting ended|were invited to the meeting|was invited to the meeting|joined the meeting|left the meeting|Recording has|Transcription has|Live captions are turned on|Spoken language|^Captions will be shown'
 
 # 1. Dedicated New Teams v2 Live Captions container scan (captures ALL spoken lines even when inner <span/div> has empty AutomationId!)
 $captionRuntimeIds = New-Object 'System.Collections.Generic.HashSet[string]'
@@ -1906,8 +1935,9 @@ try {
           $rid = ($ctEl.GetRuntimeId() -join ".")
           if ($rid) { [void]$captionRuntimeIds.Add($rid) }
         } catch { continue }
-        if (-not $ctn -or $ctn -match $uiChromeRe -or $ctn -match $ignoreBannerRe) { continue }
-        if ($cta -match "author|speaker" -or ($ctn.Length -le 36 -and $ctn -match "^[A-Z][a-zA-Z .'-]+$" -and ($ctn -split '\s+').Count -le 4)) {
+        if (-not $ctn -or $ctn -match $captionChromeRe -or $ctn -match $ignoreBannerRe) { continue }
+        # STRICT speaker-header check: ONLY explicit author/speaker AutomationId OR 1-3 Title-Case words with NO punctuation (never swallow 3-4 word spoken questions!)
+        if ($cta -match "author|speaker" -or ($ctn -notmatch "[.?!,:]" -and $ctn -cmatch "^[A-Z][a-z.'-]+(\s+[A-Z][a-z.'-]+){0,2}$")) {
           $curSpeaker = $ctn
           continue
         }
@@ -1978,9 +2008,9 @@ foreach ($sr in $scanRoots) {
 
     if ($ta -match "caption|closed-caption|transcript" -or $tc -match "caption") {
       [void]$captions.Add($tn)
-    } elseif ($ta -match "message-body|chat-pane-message|content-\d|chat-message" -or $tc -match "message-body|chat-message") {
+    } elseif ($ta -match "message-body|chat-pane-message|content-\d|chat-message|toast" -or $tc -match "message-body|chat-message" -or $tn -match "^Message from\s+") {
       [void]$chats.Add($tn)
-    } elseif ($ct -eq "ControlType.Text" -and $tn -match "(?i)\b(deepak|piping|r6|5884|5333|alky|flange|valve|stress|emulsion|reactor|model|review|points|update|discuss|action item|todo|assigned to|hastelloy|nozzle|pump)\b|\?") {
+    } elseif (($ct -eq "ControlType.Text" -or $ct -eq "ControlType.Group") -and $tn -match "(?i)\b(deepak|sme|piping|r6|r9|r10|5884|5333|alky|flange|valve|stress|emulsion|emulson|reactor|model|review|points|update|updates|status|discuss|action item|todo|assigned to|hastelloy|hastealloy|nozzle|pump|psv|line|pipe|gasket|isometric|spec)\b|\?") {
       if ($tn.Length -le 500 -and ($tn -split '\s+').Count -ge 2) {
         [void]$chats.Add($tn)
       }
@@ -2074,7 +2104,8 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   const inactivityTimeoutMs = envOverrideSecs > 0 ? envOverrideSecs * 1000 : inactivityMins * 60 * 1000;
 
   const seenUtterances = new Set();
-  const seenStems = []; // Normalized alphanumeric stems for strict fuzzy/substring deduplication
+  const seenStems = []; // Normalized alphanumeric stems for deduplication
+  const recentBotReplyWordSets = []; // Word sets of every spoken/typed bot reply to block Teams Live Captions self-echo!
   const pendingCaptions = new Map(); // key -> { speaker, text, stablePolls }
   const botSentPrefixes = new Set([
     DISCLOSURE_MESSAGE.toLowerCase().slice(0, 48),
@@ -2082,9 +2113,29 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
     "atlas ai assistant is active",
     "deepak's ai representative",
   ]);
+  const extractSigWords = (str) =>
+    String(str || "")
+      .toLowerCase()
+      .replace(/[^a-z0-9\s]/g, " ")
+      .split(/\s+/)
+      .filter((w) => w.length >= 4 && !["that", "this", "with", "from", "have", "will", "your", "what", "about", "deepak"].includes(w));
+
+  const isBotSpeechEcho = (rawText) => {
+    const words = extractSigWords(rawText);
+    if (words.length < 4) return false;
+    return recentBotReplyWordSets.some((replySet) => {
+      let hits = 0;
+      for (const w of words) {
+        if (replySet.has(w)) hits++;
+      }
+      return hits / words.length >= 0.42;
+    });
+  };
+
   const normalizeStem = (str) =>
     String(str || "")
       .toLowerCase()
+      .replace(/^message\s+from\s+[a-z .'-]{2,40}[:.]\s*/i, "")
       .replace(/\s+by\s+[a-z .'-]{2,40}$/i, "")
       .replace(/\b(today|yesterday)\s+at\s+\d{1,2}:\d{2}\.?$/i, "")
       .replace(/[^a-z0-9\s]/g, " ")
@@ -2097,9 +2148,13 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
     if (seenUtterances.has(stem)) return true;
     for (const prev of seenStems) {
       if (prev === stem) return true;
-      if (prev.length >= 16 && stem.includes(prev)) return true;
-      if (stem.length >= 16 && prev.includes(stem)) return true;
-      if (prev.length >= 24 && stem.length >= 24 && prev.slice(0, 24) === stem.slice(0, 24)) return true;
+      // Only treat as UIA wrapper duplicate when the shorter string covers >= 82% of the longer string!
+      // NEVER block a 2nd/3rd question from the same person ("Message from Mangesh...") or starting with "Deepak sir what is the..."!
+      const shorter = prev.length <= stem.length ? prev : stem;
+      const longer = prev.length <= stem.length ? stem : prev;
+      if (shorter.length >= 16 && longer.includes(shorter) && shorter.length >= longer.length * 0.82) {
+        return true;
+      }
     }
     return false;
   };
@@ -2115,6 +2170,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
   };
 
   let lastAutoReplyMs = 0;
+  let botJustSpokeUntilMs = 0;
   let lastActivityMs = 0;
   let lastRoomActivityMs = Date.now();
   let autoLeftDueToInactivity = false;
@@ -2200,7 +2256,15 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         capSpeaker = capText.slice(0, colonIdx).trim();
         capText = capText.slice(colonIdx + 1).trim();
       }
-      if (capText.length < 8 || isAlreadySeenOrDuplicate(capText)) continue;
+      if (capText.length < 8 || isAlreadySeenOrDuplicate(capText) || isBotSpeechEcho(capText)) {
+        markSeen(capText);
+        continue;
+      }
+      // If Teams Live Captions attributes this caption to Deepak's own Teams account right after the bot spoke over CABLE Output, ignore as self-echo!
+      if (Date.now() < botJustSpokeUntilMs && capSpeaker.toLowerCase().includes("deepak")) {
+        markSeen(capText);
+        continue;
+      }
       const capKey = `${capSpeaker.toLowerCase()}:::${normalizeStem(capText).slice(0, 18)}`;
       seenCapKeysThisPoll.add(capKey);
       const prev = pendingCaptions.get(capKey);
@@ -2238,12 +2302,22 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
     for (const item of incoming) {
       let clean = String(item.text || "").replace(/\s+/g, " ").trim();
       let speakerName = item.speakerName || "Meeting Participant";
+      const msgFromMatch = clean.match(/^Message\s+from\s+([A-Za-z][A-Za-z .'-]{1,40})[:.]\s+(.+)$/i);
+      if (msgFromMatch) {
+        speakerName = msgFromMatch[1].trim();
+        clean = msgFromMatch[2].trim();
+      }
       const byMatch = clean.match(/^(.+?)\s+by\s+([A-Za-z][A-Za-z .'-]{1,40})$/);
       if (byMatch) {
         clean = byMatch[1].trim();
         speakerName = byMatch[2].trim();
       }
       if (clean.length < 8 || isAlreadySeenOrDuplicate(clean)) continue;
+      if (item.sourceChannel === "voice" && isBotSpeechEcho(clean)) {
+        console.log(`[TeamsJoiner] Filtered bot's own Live Caption echo: "${clean.slice(0, 90)}"`);
+        markSeen(clean);
+        continue;
+      }
       markSeen(clean);
 
       // Never reply to the bot's OWN previously sent messages / disclosure notes (while still allowing Deepak's second/external account to test!)
@@ -2279,14 +2353,19 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
       );
 
       if (!evalRes || !evalRes.triggerDetected || !evalRes.replyText) continue;
-      if (Date.now() - lastAutoReplyMs < cooldownMs) {
-        console.log("[TeamsJoiner] Cooldown active — skipped duplicate autonomous reply.");
+      const postReplyGuardMs = Math.min(cooldownMs, 5000);
+      if (Date.now() - lastAutoReplyMs < postReplyGuardMs) {
+        console.log("[TeamsJoiner] Post-reply guard active — skipped simultaneous duplicate.");
         continue;
       }
-      lastAutoReplyMs = Date.now();
       const replyNorm = evalRes.replyText.replace(/\s+/g, " ").trim().toLowerCase();
       markSeen(replyNorm);
       botSentPrefixes.add(replyNorm.slice(0, 48));
+      const replyWordSet = new Set(extractSigWords(`${evalRes.replyText} ${evalRes.spokenText || ""}`));
+      if (replyWordSet.size >= 4) {
+        recentBotReplyWordSets.push(replyWordSet);
+        if (recentBotReplyWordSets.length > 30) recentBotReplyWordSets.shift();
+      }
       // Register every paragraph/line of multi-line bot replies so UIA never re-reads later paragraphs of our own message!
       for (const line of String(evalRes.replyText || "").split(/\r?\n+/)) {
         const cleanLine = line.replace(/\s+/g, " ").trim().toLowerCase();
@@ -2302,6 +2381,19 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
       const effectiveVoiceCfg = {
         ...(evalRes.voiceConfig || policy),
         audioOutputDevice: (evalRes.voiceConfig?.audioOutputDevice || "").trim() || resolvedAudioDevice,
+      };
+
+      const drainOwnSpeechCaptions = async () => {
+        botJustSpokeUntilMs = Date.now() + 14000;
+        await new Promise((r) => setTimeout(r, 1800));
+        const drainSnap = await runNativeTeamsAction("poll");
+        if (drainSnap && Array.isArray(drainSnap.captions)) {
+          for (const dc of drainSnap.captions) {
+            const cleanedDc = String(dc || "").replace(/^[^:]{1,36}:\s*/, "").trim();
+            if (cleanedDc) markSeen(cleanedDc);
+          }
+          pendingCaptions.clear();
+        }
       };
 
       if (evalRes.actionDecision === "speak") {
@@ -2324,6 +2416,8 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         await new Promise((r) => setTimeout(r, 250));
         const muteRes = await runNativeTeamsAction("mute");
         console.log(`[TeamsJoiner] Teams mic mute result: ${JSON.stringify(muteRes)}`);
+        await drainOwnSpeechCaptions();
+        lastAutoReplyMs = Date.now();
       } else if (evalRes.actionDecision === "both") {
         const sent = await runNativeTeamsAction("send_chat", evalRes.replyText);
         console.log(`[TeamsJoiner] Chat send result: ${JSON.stringify(sent)}`);
@@ -2350,6 +2444,8 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
         await new Promise((r) => setTimeout(r, 250));
         const muteRes = await runNativeTeamsAction("mute");
         console.log(`[TeamsJoiner] Teams mic mute result: ${JSON.stringify(muteRes)}`);
+        await drainOwnSpeechCaptions();
+        lastAutoReplyMs = Date.now();
       } else if (evalRes.actionDecision === "chat" || evalRes.actionDecision === "defer") {
         const sent = await runNativeTeamsAction("send_chat", evalRes.replyText);
         console.log(`[TeamsJoiner] Chat send result: ${JSON.stringify(sent)}`);
@@ -2357,6 +2453,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId }) {
           callEndedMidLoop = true;
           break;
         }
+        lastAutoReplyMs = Date.now();
       }
     }
     if (callEndedMidLoop) {
