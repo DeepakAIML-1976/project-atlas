@@ -15,6 +15,17 @@ const DEFAULT_OWNER_EMAIL = "deepak.paranjape@kentplc.com";
 let daemonStarted = false;
 let alarmCheckBusy = false;
 let outlookSyncBusy = false;
+const activeJoinerPids = new Map<string, number>();
+
+function isProcessAlive(pid?: number): boolean {
+  if (!pid || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function resolveJoinerScriptPath(): string | null {
   const candidates = [
@@ -113,8 +124,65 @@ async function localAlarmMonitorCycle(port: number) {
           LIVE_MEETING_ID: m.id,
         },
       });
+      if (child.pid) {
+        activeJoinerPids.set(m.id, child.pid);
+      }
       child.unref();
-      logger.info({ meetingId: m.id, title: m.meetingTitle }, "Local Workstation alarm triggered Teams joiner");
+      logger.info({ meetingId: m.id, title: m.meetingTitle, pid: child.pid }, "Local Workstation alarm triggered Teams joiner");
+    }
+
+    // Self-healing ongoing-call monitor: if a meeting is currently "in_call" (e.g. after workstation app restart or a transient child exit)
+    // and has no live joiner process attached, automatically attach --attach-live to the active Teams window!
+    if (joinerScript) {
+      const inCallMeetings = await db
+        .select()
+        .from(atlasLiveMeetingsTable)
+        .where(
+          and(
+            eq(atlasLiveMeetingsTable.workspaceId, DEFAULT_WORKSPACE_ID),
+            eq(atlasLiveMeetingsTable.botStatus, "in_call"),
+          ),
+        );
+
+      for (const activeMtg of inCallMeetings) {
+        const trackedPid = activeJoinerPids.get(activeMtg.id);
+        if (isProcessAlive(trackedPid)) continue;
+
+        const joinedRefMs = activeMtg.joinedAt
+          ? new Date(activeMtg.joinedAt).getTime()
+          : activeMtg.scheduledAt
+            ? new Date(activeMtg.scheduledAt).getTime()
+            : nowMs;
+        if (nowMs - joinedRefMs > 3 * 60 * 60 * 1000) continue;
+
+        const joinLogPath = path.join(os.tmpdir(), "atlas_teams_joiner.log");
+        const logFd = fs.openSync(joinLogPath, "a");
+        const attachChild = spawn(process.execPath, [joinerScript, "--attach-live"], {
+          detached: true,
+          stdio: ["ignore", logFd, logFd],
+          env: {
+            ...process.env,
+            ELECTRON_RUN_AS_NODE: "1",
+            ATLAS_API_BASE_URL: `http://127.0.0.1:${port}`,
+            ATLAS_LOCAL_API_ONLY: "true",
+            OWNER_EMAIL:
+              activeMtg.botDisplayName && activeMtg.botDisplayName.includes("@")
+                ? activeMtg.botDisplayName
+                : DEFAULT_OWNER_EMAIL,
+            POST_DISCLOSURE: String(activeMtg.postDisclosure !== false),
+            WORKSPACE_ID: DEFAULT_WORKSPACE_ID,
+            LIVE_MEETING_ID: activeMtg.id,
+          },
+        });
+        if (attachChild.pid) {
+          activeJoinerPids.set(activeMtg.id, attachChild.pid);
+        }
+        attachChild.unref();
+        logger.info(
+          { meetingId: activeMtg.id, title: activeMtg.meetingTitle, pid: attachChild.pid },
+          "Auto-reattached live Teams monitor to ongoing in_call meeting",
+        );
+      }
     }
   } catch (err: any) {
     logger.warn({ err: err?.message }, "Local workstation alarm cycle notice");

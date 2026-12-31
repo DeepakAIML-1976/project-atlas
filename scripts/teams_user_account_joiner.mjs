@@ -1673,7 +1673,7 @@ async function joinViaAuthenticatedTeamsWeb({
                 audioOutputDevice: (evalRes.voiceConfig?.audioOutputDevice || "").trim() || resolvedWebAudioDevice,
               };
               const rawWebSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
-              const webSpoken = rawWebSpoken.length <= 420 ? rawWebSpoken : (rawWebSpoken.slice(0, 420).replace(/[^.!?]*$/, "").trim() || rawWebSpoken.slice(0, 420));
+              const webSpoken = rawWebSpoken.length <= 700 ? rawWebSpoken : (rawWebSpoken.slice(0, 700).replace(/[^.!?]*$/, "").trim() || rawWebSpoken.slice(0, 700));
 
               if (evalRes.actionDecision === "speak") {
                 await activePage.waitForTimeout(silenceWaitMs);
@@ -1809,9 +1809,30 @@ $ErrorActionPreference = "SilentlyContinue"
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 Add-Type -AssemblyName System.Windows.Forms
-Add-Type @"
+$uiaRefs = @(
+  [System.Windows.Automation.AutomationElement].Assembly.Location,
+  [System.Windows.Automation.ControlType].Assembly.Location
+)
+Add-Type -ReferencedAssemblies $uiaRefs -TypeDefinition @"
 using System;
+using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Windows.Automation;
+
+public class FastPollData {
+  public bool HasHangupButton = false;
+  public bool HasPrejoinButton = false;
+  public bool HasLocalComposer = false;
+  public int ParticipantCount = 0;
+  public bool ParticipantJoinedEvent = false;
+  public int TotalScanned = 0;
+  public List<string> Captions = new List<string>();
+  public List<string> Chats = new List<string>();
+  public List<string> DebugNodes = new List<string>();
+}
+
 public class AtlasCallWin32 {
   public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -1821,30 +1842,179 @@ public class AtlasCallWin32 {
   [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
   [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
   [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
-  [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int GetClassName(IntPtr hWnd, System.Text.StringBuilder lpClassName, int nMaxCount);
+  [DllImport("user32.dll", CharSet=CharSet.Auto)] public static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
   [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
   [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
-  public static System.Collections.Generic.List<IntPtr> GetChildHwnds(IntPtr parent) {
-    var list = new System.Collections.Generic.List<IntPtr>();
-    EnumChildWindows(parent, (child, lp) => {
-      list.Add(child);
-      return true;
-    }, IntPtr.Zero);
-    return list;
-  }
-  public static string GetWinClass(IntPtr h) {
-    var sb = new System.Text.StringBuilder(128);
-    GetClassName(h, sb, sb.Capacity);
-    return sb.ToString();
-  }
+
+  private static readonly Regex WsRe = new Regex(@"\s+", RegexOptions.Compiled);
+  private static readonly Regex DigitsRe = new Regex(@"(\d+)", RegexOptions.Compiled);
+  private static readonly Regex PureDigitsRe = new Regex(@"^\d+$", RegexOptions.Compiled);
+  private static readonly Regex SpeakerTitleRe = new Regex(@"^[A-Z][a-z.'-]+(\s+[A-Z][a-z.'-]+){0,2}$", RegexOptions.Compiled);
+  private static readonly Regex PunctRe = new Regex(@"[.?!,:]", RegexOptions.Compiled);
+  private static readonly Regex ChromeRe = new Regex(@"^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Hide live captions|Closed captions overflow menu|Live captions|Closed captions|Captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Deepak Paranjape|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps|English.*|Captions will be shown in.*)$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+  private static readonly Regex IgnoreBannerRe = new Regex(@"Microsoft Teams|Kentech Group|@kentplc|Replying to external|You're muted|Your mic is muted|Press Ctrl|Ctrl\+|Alt\+|Shift\+|Atlas AI assistant is active|Deepak's AI Representative|attending on Deepak's behalf|noted that question for Deepak|Elapsed time \d|External unfamiliar|Context menu is available|Has control of production tools|video tile|camera is off|mic is off|is muted|\bis typing\.{0,3}\b|\bare typing\.{0,3}\b|,\s*(Organis[ez]er|Presenter|Attendee|Guest)[\s,]|,\s*(Muted|Unmuted)$|Closed captions overflow|Hide live captions|^Chat\s+|\(You\)$|Unread message|Message preview|Chat list|^Meeting started|^Meeting ended|were invited to the meeting|was invited to the meeting|joined the meeting|left the meeting|Recording has|Transcription has|Live captions are turned on|Spoken language|^Captions will be shown|-\s*Outlook$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+  private static readonly Regex BubbleWrapperTailRe = new Regex(@"\b(Today|Yesterday)\s+at\s+\d{1,2}:\d{2}\.?$", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+  private static readonly Regex TruncPreviewRe = new Regex(@"\.\.\.(\s+by\s+[A-Za-z].*)?$", RegexOptions.Compiled);
+  private static readonly Regex DomainChatFallbackRe = new Regex(@"\b(deepak|sme|piping|r6|r9|r10|5884|5333|alky|flange|valve|stress|emulsion|emulson|reactor|model|review|points|script|list|listed|update|updates|status|discuss|action item|todo|assigned to|hastelloy|hastealloy|nozzle|pump|psv|line|pipe|gasket|isometric|spec)\b|\?", RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
   public static void WakeAllChildren(IntPtr parent) {
     UIntPtr res;
-    SendMessageTimeout(parent, 0x003D, UIntPtr.Zero, (IntPtr)(-4), 2, 400, out res);
+    SendMessageTimeout(parent, 0x003D, UIntPtr.Zero, (IntPtr)(-4), 2, 250, out res);
     EnumChildWindows(parent, (child, lp) => {
       UIntPtr r2;
-      SendMessageTimeout(child, 0x003D, UIntPtr.Zero, (IntPtr)(-4), 2, 200, out r2);
+      SendMessageTimeout(child, 0x003D, UIntPtr.Zero, (IntPtr)(-4), 2, 120, out r2);
       return true;
     }, IntPtr.Zero);
+  }
+
+  public static FastPollData FastPollTree(AutomationElement win, bool wantDebug) {
+    var data = new FastPollData();
+    if (win == null) return data;
+    var cr = new CacheRequest();
+    cr.AutomationElementMode = AutomationElementMode.None;
+    cr.TreeFilter = Automation.ControlViewCondition;
+    cr.TreeScope = TreeScope.Subtree;
+    cr.Add(AutomationElement.NameProperty);
+    cr.Add(AutomationElement.AutomationIdProperty);
+    cr.Add(AutomationElement.ClassNameProperty);
+    cr.Add(AutomationElement.ControlTypeProperty);
+
+    AutomationElement cachedRoot = null;
+    try {
+      cachedRoot = win.GetUpdatedCache(cr);
+    } catch {
+      return data;
+    }
+    string curSpeaker = "";
+    WalkNode(cachedRoot, false, false, wantDebug, data, ref curSpeaker, 0);
+    return data;
+  }
+
+  private static void WalkNode(
+    AutomationElement node,
+    bool inCaptionBox,
+    bool inRosterBtn,
+    bool wantDebug,
+    FastPollData data,
+    ref string curSpeaker,
+    int depth
+  ) {
+    if (node == null || depth > 42) return;
+    data.TotalScanned++;
+
+    string rawName = "";
+    string aid = "";
+    string cls = "";
+    string ctProg = "";
+    ControlType ct = null;
+    try {
+      rawName = node.Cached.Name ?? "";
+      aid = node.Cached.AutomationId ?? "";
+      cls = node.Cached.ClassName ?? "";
+      ct = node.Cached.ControlType;
+      if (ct != null) ctProg = ct.ProgrammaticName ?? "";
+    } catch {
+      return;
+    }
+
+    // Prune left-rail chat lists / navigation sidebars completely!
+    if (aid.Length > 0 && Regex.IsMatch(aid, @"^(chat-list-item|rail-|nav-|sidebar|search-box)", RegexOptions.IgnoreCase)) {
+      return;
+    }
+
+    string name = WsRe.Replace(rawName, " ").Trim();
+
+    if (ct == ControlType.Button) {
+      if (aid == "hangup-button" || Regex.IsMatch(name, @"^Leave(\s|$|\()", RegexOptions.IgnoreCase)) {
+        data.HasHangupButton = true;
+      }
+      if (aid == "prejoin-join-button" || Regex.IsMatch(name, @"^(Join now|Join meeting)$", RegexOptions.IgnoreCase)) {
+        data.HasPrejoinButton = true;
+      }
+      if (aid == "roster-button" || Regex.IsMatch(name, @"^(People|Participants|Show participants|Roster)(\s|$|\(|\d)", RegexOptions.IgnoreCase)) {
+        inRosterBtn = true;
+        Match m = DigitsRe.Match(name);
+        if (m.Success) {
+          int n;
+          if (int.TryParse(m.Groups[1].Value, out n) && n > data.ParticipantCount && n < 500) {
+            data.ParticipantCount = n;
+          }
+        }
+      }
+    }
+
+    if (inRosterBtn && ct == ControlType.Text && PureDigitsRe.IsMatch(name)) {
+      int n2;
+      if (int.TryParse(name, out n2) && n2 > data.ParticipantCount && n2 < 500) {
+        data.ParticipantCount = n2;
+      }
+    }
+
+    if ((ct == ControlType.Edit || ct == ControlType.Document) &&
+        (Regex.IsMatch(name, @"Type a message|message|chat", RegexOptions.IgnoreCase) ||
+         Regex.IsMatch(aid, @"^new-message-|ckeditor", RegexOptions.IgnoreCase) ||
+         Regex.IsMatch(cls, @"ck-editor|ckeditor", RegexOptions.IgnoreCase))) {
+      data.HasLocalComposer = true;
+    }
+
+    if (!inCaptionBox) {
+      if (Regex.IsMatch(aid, @"closed-caption|caption|transcript", RegexOptions.IgnoreCase) ||
+          Regex.IsMatch(name, @"^(Live captions|Closed captions|Captions)$", RegexOptions.IgnoreCase) ||
+          Regex.IsMatch(cls, @"caption", RegexOptions.IgnoreCase)) {
+        inCaptionBox = true;
+        curSpeaker = "";
+      }
+    }
+
+    if (name.Length > 0) {
+      if (Regex.IsMatch(name, @"\bjoined the meeting\b", RegexOptions.IgnoreCase)) {
+        data.ParticipantJoinedEvent = true;
+      }
+      if (data.ParticipantCount < 2 && aid.Length > 0 && Regex.IsMatch(aid, @"^(video-tile|participant-tile|calling-participant)", RegexOptions.IgnoreCase)) {
+        data.ParticipantCount++;
+      }
+      if (wantDebug && data.DebugNodes.Count < 30 && name.Length >= 6) {
+        string sub = name.Length > 100 ? name.Substring(0, 100) : name;
+        data.DebugNodes.Add(ctProg + "|" + aid + "|" + cls + "|" + sub);
+      }
+
+      if (inCaptionBox) {
+        if (ct == ControlType.Text && !ChromeRe.IsMatch(name) && !IgnoreBannerRe.IsMatch(name)) {
+          if (Regex.IsMatch(aid, @"author|speaker", RegexOptions.IgnoreCase) ||
+              (!PunctRe.IsMatch(name) && SpeakerTitleRe.IsMatch(name))) {
+            curSpeaker = name;
+          } else if (name.Length >= 6) {
+            string lineOut = curSpeaker.Length > 0 ? (curSpeaker + ": " + name) : name;
+            if (!data.Captions.Contains(lineOut)) data.Captions.Add(lineOut);
+          }
+        }
+      } else if (name.Length >= 8 && !ChromeRe.IsMatch(name) && !IgnoreBannerRe.IsMatch(name) && !TruncPreviewRe.IsMatch(name)) {
+        if (!(ct != ControlType.Text && BubbleWrapperTailRe.IsMatch(name))) {
+          if (Regex.IsMatch(aid, @"message-body|chat-pane-message|content-\d|chat-message|toast", RegexOptions.IgnoreCase) ||
+              Regex.IsMatch(cls, @"message-body|chat-message", RegexOptions.IgnoreCase) ||
+              name.StartsWith("Message from ", StringComparison.OrdinalIgnoreCase)) {
+            if (!data.Chats.Contains(name)) data.Chats.Add(name);
+          } else if ((ct == ControlType.Text || ct == ControlType.Group) && name.Length <= 500 && DomainChatFallbackRe.IsMatch(name)) {
+            if (name.IndexOf(' ') > 0 && !data.Chats.Contains(name)) {
+              data.Chats.Add(name);
+            }
+          }
+        }
+      }
+    }
+
+    AutomationElementCollection kids = null;
+    try {
+      kids = node.CachedChildren;
+    } catch {
+      kids = null;
+    }
+    if (kids != null) {
+      int cnt = kids.Count;
+      for (int i = 0; i < cnt; i++) {
+        WalkNode(kids[i], inCaptionBox, inRosterBtn, wantDebug, data, ref curSpeaker, depth + 1);
+      }
+    }
   }
 }
 "@
@@ -1893,6 +2063,98 @@ $root = [System.Windows.Automation.AutomationElement]::RootElement
 $teamsPids = @(Get-Process -Name "ms-teams", "Teams" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
 $winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)
 $btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+
+# Ultra-fast single-pass C# CacheRequest poll (< 250ms even with thousands of chat nodes — never times out!)
+if ($action -eq "poll") {
+  $wantDebug = $env:ATLAS_POLL_DEBUG -eq "1"
+  $pollWin = $null
+  $pollData = $null
+  $fallbackWin = $null
+  $seenPollWins = @()
+
+  foreach ($w in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
+    if ($teamsPids -notcontains $w.Current.ProcessId) { continue }
+    $wn = ""
+    try { $wn = [string]$w.Current.Name } catch { }
+    if ($wn) { $seenPollWins += $wn }
+    if ($wn -match "Microsoft Teams" -and $wn -notmatch "^(Chat|Activity|Calendar|Calls|Teams|Files|Meet|Meeting join|Settings)\s*\|") {
+      $fallbackWin = $w
+    }
+    Wake-Win $w $false
+    $d = [AtlasCallWin32]::FastPollTree($w, $wantDebug)
+    if ($d.HasHangupButton) {
+      $pollWin = $w
+      $pollData = $d
+      break
+    }
+  }
+
+  if (-not $pollWin -and $fallbackWin) {
+    try {
+      $ph = [IntPtr]$fallbackWin.Current.NativeWindowHandle
+      if ($ph -ne [IntPtr]::Zero -and [AtlasCallWin32]::IsIconic($ph)) {
+        [AtlasCallWin32]::ShowWindow($ph, 4) | Out-Null
+        Start-Sleep -Milliseconds 250
+      }
+    } catch { }
+    Wake-Win $fallbackWin $false
+    $d2 = [AtlasCallWin32]::FastPollTree($fallbackWin, $wantDebug)
+    if (-not $d2.HasPrejoinButton) {
+      $pollWin = $fallbackWin
+      $pollData = $d2
+    }
+  }
+
+  if (-not $pollWin -or -not $pollData) {
+    $noPollObj = [pscustomobject]@{
+      inCall = $false
+      captions = @()
+      chats = @()
+      seenWins = @($seenPollWins)
+    }
+    $noPollObj | ConvertTo-Json -Depth 2 -Compress
+    exit 0
+  }
+
+  # If the pop-out call window doesn't have the chat composer open, also fast-poll the sibling Teams Chat window in <100ms
+  $otherWinNames = @()
+  if (-not $pollData.HasLocalComposer) {
+    foreach ($ow in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
+      $owpid = 0; $own = ""
+      try { $owpid = $ow.Current.ProcessId; $own = [string]$ow.Current.Name } catch { }
+      if ($teamsPids -contains $owpid -and $ow.Current.NativeWindowHandle -ne $pollWin.Current.NativeWindowHandle -and $own -match "Chat|Microsoft Teams") {
+        $otherWinNames += $own
+        Wake-Win $ow $false
+        $sibData = [AtlasCallWin32]::FastPollTree($ow, $false)
+        foreach ($sc in $sibData.Chats) {
+          if (-not $pollData.Chats.Contains($sc)) { [void]$pollData.Chats.Add($sc) }
+        }
+        $pollData.TotalScanned += $sibData.TotalScanned
+        break
+      }
+    }
+  }
+
+  # Keep only the latest 30 chat lines so payload stays compact even in multi-hour meetings
+  $chatArr = @($pollData.Chats)
+  if ($chatArr.Count -gt 30) {
+    $chatArr = $chatArr[($chatArr.Count - 30)..($chatArr.Count - 1)]
+  }
+
+  $fastObj = [pscustomobject]@{
+    inCall = $true
+    participantCount = $pollData.ParticipantCount
+    participantJoinedEvent = $pollData.ParticipantJoinedEvent
+    captions = @($pollData.Captions)
+    chats = @($chatArr)
+    totalScanned = $pollData.TotalScanned
+    hasLocalComposer = $pollData.HasLocalComposer
+    teamsWins = @($otherWinNames)
+    debugNodes = @($pollData.DebugNodes)
+  }
+  $fastObj | ConvertTo-Json -Depth 3 -Compress
+  exit 0
+}
 
 $callWin = $null
 $callBtns = $null
@@ -2212,170 +2474,6 @@ if ($action -eq "send_chat" -and $payload) {
   Write-Output '{"sent":false,"reason":"no_edit_box"}'
   exit 0
 }
-
-# Default action: poll live captions, incoming meeting chat messages, AND participant count (New Teams Desktop v2 WebView2 compatible!)
-$captions = New-Object System.Collections.ArrayList
-$chats = New-Object System.Collections.ArrayList
-$debugNodes = New-Object System.Collections.ArrayList
-$wantDebug = $env:ATLAS_POLL_DEBUG -eq "1"
-$participantCount = 0
-$participantJoinedEvent = $false
-
-# Detect active participant count from Teams toolbar People / Roster badge ("People 2", child badge Text "2", etc.)
-$badgeTextCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
-foreach ($b in $callBtns) {
-  $bn = ""; $ba = ""
-  try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { continue }
-  if ($ba -eq "roster-button" -or $bn -match "^(People|Participants|Show participants|Roster)(\s|$|\(|\d)") {
-    if ($bn -match "(\d+)") {
-      $n = [int]$Matches[1]
-      if ($n -gt $participantCount -and $n -lt 500) { $participantCount = $n }
-    }
-    try {
-      $bKids = $b.FindAll([System.Windows.Automation.TreeScope]::Descendants, $badgeTextCond)
-      foreach ($bk in $bKids) {
-        $bkn = ""
-        try { $bkn = ([string]$bk.Current.Name).Trim() } catch { }
-        if ($bkn -match "^(\d+)$") {
-          $n2 = [int]$Matches[1]
-          if ($n2 -gt $participantCount -and $n2 -lt 500) { $participantCount = $n2 }
-        }
-      }
-    } catch { }
-    break
-  }
-}
-
-$captionChromeRe = '^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Live captions|Closed captions|Captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps|English.*|Captions will be shown in.*)$'
-$uiChromeRe = '^(Chat|People|Raise|React|View|More|Camera|Mic|Share|Leave|Send|Close|Minimize|Maximize|Meeting chat|Last read|Type a message|Replying to external participants\.?|Turn on live captions|Show live captions|Live captions|Closed captions|Captions|Mute|Unmute|External|Guest|\d{1,2}:\d{2}(:\d{2})?(\s*(AM|PM))?|\d+|DP|Today|Yesterday|Deepak Paranjape|Elapsed time.*|Pinned|Recent|Unread|Draft|New chat|Search|Activity|Calendar|Calls|Files|Apps|English.*)$'
-$ignoreBannerRe = 'Microsoft Teams|Kentech Group|@kentplc|Replying to external|You''re muted|Your mic is muted|Press Ctrl|Ctrl\+|Alt\+|Shift\+|Atlas AI assistant is active|Deepak''s AI Representative|noted that question for Deepak|Elapsed time \d|External unfamiliar|Context menu is available|Has control of production tools|video tile|camera is off|mic is off|is muted|^Chat\s+|\(You\)$|Unread message|Message preview|Chat list|^Meeting started|^Meeting ended|were invited to the meeting|was invited to the meeting|joined the meeting|left the meeting|Recording has|Transcription has|Live captions are turned on|Spoken language|^Captions will be shown'
-
-# 1. Dedicated New Teams v2 Live Captions container scan (captures ALL spoken lines even when inner <span/div> has empty AutomationId!)
-$captionRuntimeIds = New-Object 'System.Collections.Generic.HashSet[string]'
-$textCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)
-$capContainerCond = New-Object System.Windows.Automation.OrCondition(
-  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Group)),
-  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::List)),
-  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)),
-  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Pane))
-)
-try {
-  $containers = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $capContainerCond)
-  foreach ($c in $containers) {
-    $ca = ""; $cn = ""; $cc = ""
-    try { $ca = [string]$c.Current.AutomationId; $cn = [string]$c.Current.Name; $cc = [string]$c.Current.ClassName } catch { continue }
-    if ($ca -match "closed-caption|caption|transcript" -or $cn -match "^(Live captions|Closed captions|Captions)$" -or $cc -match "caption") {
-      $cTexts = $c.FindAll([System.Windows.Automation.TreeScope]::Descendants, $textCond)
-      $curSpeaker = ""
-      foreach ($ctEl in $cTexts) {
-        $ctn = ""; $cta = ""
-        try {
-          $ctn = ([string]$ctEl.Current.Name -replace '\s+', ' ').Trim()
-          $cta = [string]$ctEl.Current.AutomationId
-          $rid = ($ctEl.GetRuntimeId() -join ".")
-          if ($rid) { [void]$captionRuntimeIds.Add($rid) }
-        } catch { continue }
-        if (-not $ctn -or $ctn -match $captionChromeRe -or $ctn -match $ignoreBannerRe) { continue }
-        # STRICT speaker-header check: ONLY explicit author/speaker AutomationId OR 1-3 Title-Case words with NO punctuation (never swallow 3-4 word spoken questions!)
-        if ($cta -match "author|speaker" -or ($ctn -notmatch "[.?!,:]" -and $ctn -cmatch "^[A-Z][a-z.'-]+(\s+[A-Z][a-z.'-]+){0,2}$")) {
-          $curSpeaker = $ctn
-          continue
-        }
-        if ($ctn.Length -ge 6) {
-          $lineOut = if ($curSpeaker) { ($curSpeaker + ": " + $ctn) } else { $ctn }
-          [void]$captions.Add($lineOut)
-        }
-      }
-    }
-  }
-} catch { }
-
-# 2. Scan ONLY $callWin once with a fast targeted ControlType filter (never duplicate-scanning 4 child HWNDs!)
-$scanRoots = New-Object System.Collections.ArrayList
-[void]$scanRoots.Add($callWin)
-
-# Only scan sibling Teams Chat window if $callWin itself doesn't expose the chat composer
-$hasLocalComposer = $null -ne (Find-ChatComposer $callWin)
-$otherWinNames = @()
-if (-not $hasLocalComposer) {
-  foreach ($ow in $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)) {
-    $owpid = 0; $own = ""
-    try { $owpid = $ow.Current.ProcessId; $own = [string]$ow.Current.Name } catch { }
-    if ($teamsPids -contains $owpid) {
-      if ($wantDebug) { $otherWinNames += $own }
-      if ($ow.Current.NativeWindowHandle -ne $callWin.Current.NativeWindowHandle -and $own -match "Chat|Microsoft Teams") {
-        Wake-Win $ow $false
-        [void]$scanRoots.Add($ow)
-        break
-      }
-    }
-  }
-}
-
-$fastCond = New-Object System.Windows.Automation.OrCondition(
-  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Text)),
-  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::ListItem)),
-  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Group)),
-  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Custom))
-)
-
-$totalScanned = 0
-foreach ($sr in $scanRoots) {
-  $allEls = $sr.FindAll([System.Windows.Automation.TreeScope]::Descendants, $fastCond)
-  $totalScanned += $allEls.Count
-  foreach ($t in $allEls) {
-    $tn = ""; $ta = ""; $tc = ""; $ct = ""; $rid = ""
-    try {
-      $ct = [string]$t.Current.ControlType.ProgrammaticName
-      $tn = [string]$t.Current.Name
-      $ta = [string]$t.Current.AutomationId
-      $tc = [string]$t.Current.ClassName
-      $rid = ($t.GetRuntimeId() -join ".")
-    } catch { continue }
-
-    if ($rid -and $captionRuntimeIds.Contains($rid)) { continue }
-    if ($ta -match "chat-list-item|rail-|nav-|sidebar|search-box") { continue }
-    if (-not $tn) { continue }
-    $tn = ($tn -replace '\s+', ' ').Trim()
-    if ($tn -match "(?i)\bjoined the meeting\b") {
-      $participantJoinedEvent = $true
-    }
-    if ($participantCount -lt 2 -and $ta -match "^(video-tile|participant-tile|calling-participant)") {
-      $participantCount++
-    }
-    if ($wantDebug -and $debugNodes.Count -lt 35 -and $tn.Length -ge 6) {
-      [void]$debugNodes.Add("$ct|$ta|$tc|$($tn.Substring(0, [Math]::Min(100, $tn.Length)))")
-    }
-    if ($tn.Length -lt 8 -or $tn -match $uiChromeRe -or $tn -match $ignoreBannerRe) { continue }
-
-    # Drop Teams duplicate chat-bubble wrappers ("Yash Patil <msg> Today at 16:43.") and truncated previews ("... by Yash Patil")!
-    if ($ct -ne "ControlType.Text" -and $tn -match "(?i)\b(Today|Yesterday)\s+at\s+\d{1,2}:\d{2}\.?$") { continue }
-    if ($tn -match "\.\.\.(\s+by\s+[A-Za-z].*)?$") { continue }
-
-    if ($ta -match "caption|closed-caption|transcript" -or $tc -match "caption") {
-      [void]$captions.Add($tn)
-    } elseif ($ta -match "message-body|chat-pane-message|content-\d|chat-message|toast" -or $tc -match "message-body|chat-message" -or $tn -match "^Message from\s+") {
-      [void]$chats.Add($tn)
-    } elseif (($ct -eq "ControlType.Text" -or $ct -eq "ControlType.Group") -and $tn -match "(?i)\b(deepak|sme|piping|r6|r9|r10|5884|5333|alky|flange|valve|stress|emulsion|emulson|reactor|model|review|points|update|updates|status|discuss|action item|todo|assigned to|hastelloy|hastealloy|nozzle|pump|psv|line|pipe|gasket|isometric|spec)\b|\?") {
-      if ($tn.Length -le 500 -and ($tn -split '\s+').Count -ge 2) {
-        [void]$chats.Add($tn)
-      }
-    }
-  }
-}
-
-$obj = [pscustomobject]@{
-  inCall = $true
-  participantCount = $participantCount
-  participantJoinedEvent = $participantJoinedEvent
-  captions = @($captions | Select-Object -Unique)
-  chats = @($chats | Select-Object -Unique)
-  totalScanned = $totalScanned
-  hasLocalComposer = $hasLocalComposer
-  teamsWins = @($otherWinNames)
-  debugNodes = @($debugNodes)
-}
-$obj | ConvertTo-Json -Depth 3 -Compress
 `;
   return new Promise((resolve) => {
     const psFile = path.join(os.tmpdir(), `atlas_native_teams_action_${process.pid}.ps1`);
@@ -2778,19 +2876,35 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
         speakerName = byMatch[2].trim();
       }
       if (clean.length < 8) continue;
+      // Reject live typing indicators ("Deepak Paranjape is typing"), stage roster tiles ("Deepak Paranjape, Organiser, Muted"), and caption menus
+      if (
+        /\b(is typing\.{0,3}|are typing\.{0,3}|closed captions overflow|hide live captions|show live captions)\b/i.test(clean) ||
+        /,\s*(organis[ez]er|presenter|attendee|guest|external)[\s,]*(muted|unmuted)?$/i.test(clean) ||
+        /,\s*(muted|unmuted)$/i.test(clean) ||
+        /^calendar\s*-\s*.*-\s*outlook$/i.test(clean)
+      ) {
+        markSeen(clean);
+        continue;
+      }
       if (item.sourceChannel === "voice" && isBotSpeechEcho(clean)) {
         console.log(`[TeamsJoiner] Filtered bot's own Live Caption echo: "${clean.slice(0, 90)}"`);
         markSeen(clean);
         continue;
       }
 
-      // Never reply to the bot's OWN previously sent messages / disclosure notes (while still allowing Deepak's second/external account to test!)
+      // Never reply to the bot's OWN previously sent messages / disclosure notes
+      // Never use pfx.includes(shortQuestion), and never block human prompts directly addressing "Deepak..."!
       const cleanLower = clean.toLowerCase();
+      const isHumanAddressingDeepak =
+        /^\s*(hi\s+|hello\s+|hey\s+|dear\s+)?(mr\.?\s+)?deepak\b/i.test(clean) &&
+        !cleanLower.includes("deepak's ai representative");
       let isOwnBotEcho = false;
-      for (const pfx of botSentPrefixes) {
-        if (pfx && (cleanLower.includes(pfx) || pfx.includes(cleanLower.slice(0, 40)))) {
-          isOwnBotEcho = true;
-          break;
+      if (!isHumanAddressingDeepak) {
+        for (const pfx of botSentPrefixes) {
+          if (pfx && pfx.length >= 18 && cleanLower.includes(pfx)) {
+            isOwnBotEcho = true;
+            break;
+          }
         }
       }
       if (isOwnBotEcho) {
@@ -2932,7 +3046,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
         await new Promise((r) => setTimeout(r, 350));
         try {
           const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
-          const spoken = rawSpoken.length <= 420 ? rawSpoken : (rawSpoken.slice(0, 420).replace(/[^.!?]*$/, "").trim() || rawSpoken.slice(0, 420));
+          const spoken = rawSpoken.length <= 700 ? rawSpoken : (rawSpoken.slice(0, 700).replace(/[^.!?]*$/, "").trim() || rawSpoken.slice(0, 700));
           const sp = await speakText(spoken, effectiveVoiceCfg);
           console.log(`[TeamsJoiner] Voice playback result: ${JSON.stringify(sp)}`);
           replyDeliveredOk = Boolean(sp?.ok !== false);
@@ -2962,7 +3076,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
         await new Promise((r) => setTimeout(r, 350));
         try {
           const rawSpoken = String(evalRes.spokenText || evalRes.replyText || "").replace(/\s+/g, " ").trim();
-          const spoken = rawSpoken.length <= 420 ? rawSpoken : (rawSpoken.slice(0, 420).replace(/[^.!?]*$/, "").trim() || rawSpoken.slice(0, 420));
+          const spoken = rawSpoken.length <= 700 ? rawSpoken : (rawSpoken.slice(0, 700).replace(/[^.!?]*$/, "").trim() || rawSpoken.slice(0, 700));
           const sp = await speakText(spoken, effectiveVoiceCfg);
           console.log(`[TeamsJoiner] Voice playback result: ${JSON.stringify(sp)}`);
           if (sp?.ok !== false) replyDeliveredOk = true;

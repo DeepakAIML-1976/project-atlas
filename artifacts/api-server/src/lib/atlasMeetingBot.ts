@@ -129,8 +129,33 @@ export function normalizeTalkingPoints(raw: unknown): MeetingTalkingPoint[] {
     .slice(0, 50);
 }
 
+export function parseScriptNotesIntoTalkingPoints(scriptNotes?: string | null): MeetingTalkingPoint[] {
+  const raw = String(scriptNotes || "").trim();
+  if (!raw) return [];
+  const lines = raw
+    .split(/\r?\n+/)
+    .map((l) => l.replace(/^\s*(?:point\s*\d+[:.)-]|\d+[.)]|[-*•])\s*/i, "").trim())
+    .filter((l) => l.length >= 4);
+  if (lines.length >= 2) {
+    return lines.slice(0, 50).map((text, idx) => ({
+      id: `script_pt_${idx + 1}`,
+      text,
+      status: "pending" as const,
+      coveredAt: null,
+    }));
+  }
+  return [
+    {
+      id: "script_pt_1",
+      text: raw.slice(0, 600),
+      status: "pending" as const,
+      coveredAt: null,
+    },
+  ];
+}
+
 const GENERAL_UPDATE_PROMPT_RE =
-  /\b(update|updates|points|talking points|agenda|status|over to you|go ahead|your turn|anything to add|what do you have|share your|walk us through|piping update|next point|anything else|floor is yours|from piping|your input|any comments|feedback from)\b/i;
+  /\b(update|updates|points|talking\s+points|script|list|listed|items|agenda|brief|notes|status|over\s+to\s+you|go\s+ahead|go\s+through|walk\s+us\s+through|walk\s+through|cover\s+your|present\s+your|read\s+out|share\s+your|your\s+turn|anything\s+to\s+add|what\s+do\s+you\s+have|piping\s+update|next\s+point|remaining\s+points|all\s+points|anything\s+else|floor\s+is\s+yours|from\s+piping|your\s+input|any\s+comments|feedback\s+from|points\s+to\s+discuss|what\s+would\s+you\s+like\s+to\s+discuss)\b/i;
 
 function selectRelevantTalkingPoints(
   utterance: string,
@@ -149,15 +174,19 @@ function selectRelevantTalkingPoints(
     .filter((x) => x.sharedCount >= 2 || (x.sharedCount >= 1 && x.ratio >= 0.25))
     .sort((a, b) => b.sharedCount - a.sharedCount || b.ratio - a.ratio);
 
-  const isGeneralUpdate = GENERAL_UPDATE_PROMPT_RE.test(utterance);
+  const isExplicitAllPointsPrompt =
+    /\b(talking\s+points|your\s+points|all\s+points|points\s+listed|your\s+script|your\s+list|go\s+through|walk\s+(?:us\s+)?through|read\s+out|remaining\s+points|over\s+to\s+you|floor\s+is\s+yours)\b/i.test(
+      utterance,
+    );
+  const isGeneralUpdate = isExplicitAllPointsPrompt || GENERAL_UPDATE_PROMPT_RE.test(utterance);
 
-  if (scored.length > 0 && !isGeneralUpdate) {
-    return { matchedPoints: scored.slice(0, 3).map((s) => s.pt), isGeneralUpdate: false };
+  if (scored.length > 0 && !isExplicitAllPointsPrompt) {
+    return { matchedPoints: scored.slice(0, 5).map((s) => s.pt), isGeneralUpdate: false };
   }
 
   if (isGeneralUpdate) {
-    // Deliver up to 3 pending points in order when asked for updates/points
-    return { matchedPoints: pendingPoints.slice(0, 3), isGeneralUpdate: true };
+    // Deliver ALL pending points (up to 10 at once, so a 5-point script is delivered completely!)
+    return { matchedPoints: pendingPoints.slice(0, 10), isGeneralUpdate: true };
   }
 
   return { matchedPoints: [], isGeneralUpdate: false };
@@ -191,17 +220,17 @@ async function generateScriptedTalkingPointsReply(params: {
     try {
       const res = await llm.client.chat.completions.create({
         model: llm.model,
-        max_tokens: 450,
+        max_tokens: 600,
         messages: [
           {
             role: "system",
             content: `You are Deepak's AI Representative speaking or typing on his behalf in the meeting "${meetingTitle}".
 Deepak prepared explicit talking points below for you to deliver ONLY when prompted.
 Rules:
-- Deliver the SELECTED PENDING TALKING POINTS clearly, accurately, and concisely in a natural executive tone.
+- Deliver EVERY SINGLE ONE of the SELECTED PENDING TALKING POINTS (${selectedPoints.length} point(s) total) clearly, accurately, and concisely in a natural executive tone. Never skip or omit any of the ${selectedPoints.length} selected points!
+- Format them cleanly as numbered points (1., 2., ...) when there are multiple points, keeping each point to 1 crisp sentence so the whole response stays under 130 words.
 - Do NOT invent commitments, prices, or dates that are not in Deepak's prepared points.
 - Do NOT repeat points listed under ALREADY COVERED.
-- Keep it crisp (1-3 short sentences when speaking) so it sounds natural in a live call.
 ${customInstructions ? `Additional user guidelines: ${customInstructions}` : ""}`,
           },
           {
@@ -233,11 +262,11 @@ ${customInstructions ? `Additional user guidelines: ${customInstructions}` : ""}
     return `On Deepak's behalf: ${selectedPoints[0].text}`;
   }
   const intro = isGeneralUpdate
-    ? "Here are Deepak's key points for this meeting:"
+    ? `Here are Deepak's ${selectedPoints.length} key talking points for this meeting:`
     : "Regarding that, Deepak specifically noted:";
-  const joined = selectedPoints.map((p, idx) => `${idx + 1}) ${p.text}`).join(" ");
-  const tail = remainingAfterCount > 0 ? ` (${remainingAfterCount} more prepared point${remainingAfterCount > 1 ? "s" : ""} ready if needed.)` : "";
-  return `${intro} ${joined}${tail}`;
+  const joined = selectedPoints.map((p, idx) => `${idx + 1}. ${p.text}`).join("\n");
+  const tail = remainingAfterCount > 0 ? `\n(${remainingAfterCount} more prepared point${remainingAfterCount > 1 ? "s" : ""} ready if needed.)` : "";
+  return `${intro}\n${joined}${tail}`;
 }
 
 export type BotActionDecision = "speak" | "chat" | "both" | "defer" | "silent";
@@ -414,18 +443,26 @@ const DOMAIN_FALLBACK_KEYWORDS = [
   "5333",
 ];
 
-function stripForSpeech(text: string): string {
+function stripForSpeech(text: string, maxChars: number = 460): string {
   const cleaned = text
     .replace(/\*\*/g, "")
     .replace(/[`#*_]/g, "")
     .replace(/https?:\/\/\S+/gi, "")
     .replace(/\s+/g, " ")
     .trim();
-  if (cleaned.length <= 420) return cleaned;
-  // Keep live meeting speech crisp (2-3 natural sentences, ~15-25s) so it sounds executive and never monologues
-  const slice = cleaned.slice(0, 420);
+  if (cleaned.length <= maxChars) return cleaned;
+  // Keep live meeting speech crisp so it sounds executive and never monologues
+  const slice = cleaned.slice(0, maxChars);
   const lastPeriod = Math.max(slice.lastIndexOf(". "), slice.lastIndexOf("? "), slice.lastIndexOf("! "));
   return (lastPeriod >= 140 ? slice.slice(0, lastPeriod + 1) : slice.replace(/\s+\S*$/, "") + ".").trim();
+}
+
+function compactForMeetingChat(text: string, maxChars: number = 850): string {
+  const cleaned = String(text || "").trim();
+  if (cleaned.length <= maxChars) return cleaned;
+  const slice = cleaned.slice(0, maxChars);
+  const lastBreak = Math.max(slice.lastIndexOf("\n"), slice.lastIndexOf(". "));
+  return (lastBreak >= 240 ? slice.slice(0, lastBreak + 1) : slice.replace(/\s+\S*$/, "") + "…").trim();
 }
 
 function isDetailedTechnicalFormat(text: string): boolean {
@@ -524,7 +561,17 @@ export async function processLiveTranscriptChunk(
       return hits / incomingWords.length >= echoThreshold;
     });
 
+  // Reject Teams UI chrome, live typing indicators ("Deepak Paranjape is typing"), and stage roster tiles ("Deepak Paranjape, Organiser, Muted")
+  const isTeamsUiStatusArtifact =
+    /\b(is typing\.{0,3}|are typing\.{0,3}|closed captions overflow|hide live captions|show live captions|turn on live captions)\b/i.test(
+      cleanText,
+    ) ||
+    /,\s*(organis[ez]er|presenter|attendee|guest|external)[\s,]*(muted|unmuted)?$/i.test(cleanText) ||
+    /,\s*(muted|unmuted)$/i.test(cleanText) ||
+    /^calendar\s*-\s*.*-\s*outlook$/i.test(cleanText);
+
   if (
+    isTeamsUiStatusArtifact ||
     isOwnSpokenReplyEcho ||
     lowerText.includes("atlas ai assistant is active") ||
     lowerText.includes("deepak's ai representative") ||
@@ -581,7 +628,11 @@ export async function processLiveTranscriptChunk(
   let decisionReason = "No wake-up trigger detected.";
   let autonomousDelivered = false;
   let coveredPointIds: string[] = [];
-  const allTalkingPoints = normalizeTalkingPoints(meeting?.meetingTalkingPoints);
+  let allTalkingPoints = normalizeTalkingPoints(meeting?.meetingTalkingPoints);
+  if (allTalkingPoints.length === 0 && meeting?.meetingScriptNotes) {
+    // Fallback: if the user entered their 5 script points inside the "Overall Meeting Brief / Script" box instead of individual checklist items, parse them automatically!
+    allTalkingPoints = parseScriptNotesIntoTalkingPoints(meeting.meetingScriptNotes);
+  }
   const pendingTalkingPoints = allTalkingPoints.filter((p) => p.status === "pending");
   const coveredTalkingPoints = allTalkingPoints.filter((p) => p.status === "covered");
   let remainingPointsCount = pendingTalkingPoints.length;
@@ -649,7 +700,7 @@ export async function processLiveTranscriptChunk(
         chatId: liveMeetingId,
       });
 
-      proposedReply = (verification.replyText || "").trim();
+      proposedReply = compactForMeetingChat((verification.replyText || "").trim(), 850);
       needsClarification = verification.category === "project_clarification_needed";
       hasGroundedMatch =
         Boolean(verification.matchedContextSummary) &&
@@ -714,7 +765,9 @@ export async function processLiveTranscriptChunk(
     } else {
       // Low-risk & high-confidence -> Autonomous real-time delivery!
       autonomousDelivered = true;
-      const wordCount = stripForSpeech(proposedReply).split(/\s+/).filter(Boolean).length;
+      const speechCharCap = hasScriptMatch ? 700 : 460;
+      const wordCount = stripForSpeech(proposedReply, speechCharCap).split(/\s+/).filter(Boolean).length;
+      const explicitVoiceRequested = /\b(speak|voice|say\s+it|read\s+out|aloud|audio)\b/i.test(cleanText);
 
       if (effectiveMode === "chat_only") {
         actionDecision = "chat";
@@ -723,22 +776,31 @@ export async function processLiveTranscriptChunk(
         decisionReason = `Autonomous chat reply (${Math.round(confidence * 100)}% confidence, Only Type mode).`;
       } else if (effectiveMode === "voice_only") {
         actionDecision = "speak";
-        replyText = stripForSpeech(proposedReply);
+        replyText = stripForSpeech(proposedReply, speechCharCap);
         spokenText = replyText;
         decisionReason = `Autonomous voice reply (${Math.round(confidence * 100)}% confidence, Only Speak mode).`;
       } else if (effectiveMode === "voice_and_chat") {
         actionDecision = "both";
         replyText = proposedReply;
-        spokenText = stripForSpeech(proposedReply);
+        spokenText = stripForSpeech(proposedReply, speechCharCap);
         decisionReason = `Autonomous voice + chat reply (${Math.round(confidence * 100)}% confidence, Both mode: speaks aloud and posts in chat).`;
       } else {
         // Smart Auto: Bot decides Voice vs Chat vs Both using user guidelines!
         const isVoicePrompt = sourceChannel === "voice";
-        const isChatOnlyByOrigin = sourceChannel === "chat" && policy.alwaysTypeForChatQuestions;
+        const isChatOnlyByOrigin =
+          sourceChannel === "chat" && policy.alwaysTypeForChatQuestions && !explicitVoiceRequested && !hasScriptMatch;
         const isRoomBusy = roomActive && policy.preferChatWhenRoomActive;
         const isLongOrTechnical = wordCount > policy.maxVoiceWords || isDetailedTechnicalFormat(proposedReply);
 
-        if (isChatOnlyByOrigin || isRoomBusy) {
+        if (hasScriptMatch || explicitVoiceRequested) {
+          // When explicitly asked for Deepak's prepared talking points / script (or asked to speak), speak them aloud AND post the clean numbered checklist in chat!
+          actionDecision = isRoomBusy ? "chat" : "both";
+          replyText = proposedReply;
+          spokenText = isRoomBusy ? null : stripForSpeech(proposedReply, speechCharCap);
+          decisionReason = isRoomBusy
+            ? "Smart Auto posted prepared talking points in Chat (room actively speaking)."
+            : "Smart Auto chose Voice + Chat: presenting Deepak's prepared talking points aloud and posting numbered points in chat.";
+        } else if (isChatOnlyByOrigin || isRoomBusy) {
           actionDecision = "chat";
           replyText = proposedReply;
           spokenText = null;
@@ -749,7 +811,7 @@ export async function processLiveTranscriptChunk(
           // For verbal voice questions with detailed technical specs: speak concise 2-sentence summary aloud AND post full details in chat!
           actionDecision = "both";
           replyText = proposedReply;
-          spokenText = stripForSpeech(proposedReply);
+          spokenText = stripForSpeech(proposedReply, speechCharCap);
           decisionReason = `Smart Auto chose Voice + Chat: verbal question answered concisely aloud (${Math.round(confidence * 100)}% confidence) with full technical details posted in chat.`;
         } else if (isLongOrTechnical) {
           actionDecision = "chat";
@@ -761,7 +823,7 @@ export async function processLiveTranscriptChunk(
               : "Smart Auto chose Chat: reply contains technical specs/lists best read in chat.";
         } else {
           actionDecision = "speak";
-          replyText = stripForSpeech(proposedReply);
+          replyText = stripForSpeech(proposedReply, speechCharCap);
           spokenText = replyText;
           decisionReason = `Smart Auto chose Voice: concise (${wordCount} words), low-risk, high-confidence (${Math.round(confidence * 100)}%) direct answer.`;
         }

@@ -35,12 +35,38 @@ export function MeetingTalkingPointsModal({
 
   const saveMutation = useMutation({
     mutationFn: async () => {
+      // Auto-include any un-added single input or bulk paste lines when clicking Save so points are never lost!
+      const merged = [...points];
+      const now = Date.now();
+      const singleClean = newPointText.trim();
+      if (singleClean) {
+        merged.push({
+          id: `pt_${now}_${merged.length + 1}`,
+          text: singleClean,
+          status: 'pending',
+          coveredAt: null,
+        });
+      }
+      if (bulkText.trim()) {
+        const bulkLines = bulkText
+          .split(/\r?\n/)
+          .map((l) => l.replace(/^\s*(?:point\s*\d+[:.)-]|\d+[.)]|[-*•])\s*/i, '').trim())
+          .filter((l) => l.length > 0);
+        bulkLines.forEach((text, idx) => {
+          merged.push({
+            id: `pt_${now}_b_${idx + 1}`,
+            text,
+            status: 'pending',
+            coveredAt: null,
+          });
+        });
+      }
       return apiFetch(`/api/atlas/live-meetings/${meetingId}/talking-points`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           meetingScriptNotes: notes.trim() || null,
-          talkingPoints: points,
+          talkingPoints: merged,
         }),
       });
     },
@@ -123,7 +149,12 @@ export function MeetingTalkingPointsModal({
             marginBottom: 14,
           }}
         >
-          <strong>Prompted-Only Delivery:</strong> The AI bot stays quiet until addressed (e.g., <em>"Deepak, any updates?"</em> or a question on these topics), delivers the relevant pending points, and automatically checks them off as <strong>Covered</strong> so they are never repeated.
+          <strong>Prompted-Only Delivery &amp; Trigger Statements:</strong> The AI bot stays quiet until addressed in voice or meeting chat:
+          <ul style={{ margin: '5px 0 0 18px', padding: 0, lineHeight: 1.45 }}>
+            <li><strong>Deliver ALL prepared points:</strong> <em>"Deepak, go through your talking points"</em>, <em>"Deepak, please share your script / updates"</em>, or <em>"Over to you Deepak"</em></li>
+            <li><strong>Deliver topic-specific point(s):</strong> Ask about a topic (e.g., <em>"Deepak, any points on the R6 model review?"</em>)</li>
+          </ul>
+          Delivered points are automatically checked off as <strong>Covered</strong> so they are never repeated.
         </div>
 
         <div className="field">
