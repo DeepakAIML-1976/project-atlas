@@ -1929,6 +1929,7 @@ public class AtlasCallWin32 {
 
     var targetCond = new OrCondition(
       new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text),
+      new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Custom),
       new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Group),
       new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.ListItem),
       new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Edit),
@@ -2103,6 +2104,21 @@ function Click-El($el, $useMouse = $false) {
 
 $script:winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)
 $script:btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+$script:confirmedCallHwnd = [IntPtr]::Zero
+
+function Wake-CallToolbar($win) {
+  try {
+    $rect = $win.Current.BoundingRectangle
+    if (-not $rect.IsEmpty -and $rect.Width -gt 200 -and $rect.Height -gt 150) {
+      $tx = [int]($rect.Left + ($rect.Width / 2))
+      $ty = [int]($rect.Top + 68)
+      [AtlasCallWin32]::SetCursorPos($tx, $ty) | Out-Null
+      Start-Sleep -Milliseconds 120
+      [AtlasCallWin32]::SetCursorPos($tx + 6, $ty) | Out-Null
+      Start-Sleep -Milliseconds 220
+    }
+  } catch { }
+}
 
 function Find-ChatComposer($win) {
   $composerCond = New-Object System.Windows.Automation.OrCondition(
@@ -2171,7 +2187,9 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
   foreach ($mw in $mainShellWins) { [void]$candidateWins.Add($mw) }
 
   $callWin = $null
+  $callWinTitle = ""
   $callBtns = $null
+  $confirmedAliveWin = $null
   $btnCr = New-Object System.Windows.Automation.CacheRequest
   $btnCr.AutomationElementMode = [System.Windows.Automation.AutomationElementMode]::Full
   $btnCr.TreeScope = [System.Windows.Automation.TreeScope]::Element
@@ -2179,6 +2197,12 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
   $btnCr.Add([System.Windows.Automation.AutomationElement]::AutomationIdProperty)
 
   foreach ($w in $candidateWins) {
+    $wh = [IntPtr]::Zero
+    $wn = ""
+    try { $wh = [IntPtr]$w.Current.NativeWindowHandle; $wn = [string]$w.Current.Name } catch { }
+    if ($script:confirmedCallHwnd -ne [IntPtr]::Zero -and $wh -eq $script:confirmedCallHwnd) {
+      $confirmedAliveWin = $w
+    }
     Wake-Win $w ($action -ne "poll")
     $btns = $null
     $scope = $btnCr.Activate()
@@ -2193,7 +2217,9 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
         try { $bn = [string]$b.Cached.Name; $ba = [string]$b.Cached.AutomationId } catch { }
         if ($ba -eq "hangup-button" -or $bn -match "^Leave(\s|$|\()") {
           $callWin = $w
+          $callWinTitle = $wn
           $callBtns = $btns
+          if ($wh -ne [IntPtr]::Zero) { $script:confirmedCallHwnd = $wh }
           break
         }
       }
@@ -2201,21 +2227,27 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
     if ($callWin) { break }
   }
 
-  if (-not $callWin -and $popoutCandidate) {
+  # Only use backgrounded/minimized pop-out window fallback when that exact HWND was previously confirmed to have Leave/hangup-button!
+  if (-not $callWin -and $confirmedAliveWin) {
     try {
-      $ph = [IntPtr]$popoutCandidate.Current.NativeWindowHandle
+      $ph = [IntPtr]$confirmedAliveWin.Current.NativeWindowHandle
       if ($ph -ne [IntPtr]::Zero -and [AtlasCallWin32]::IsIconic($ph)) {
         [AtlasCallWin32]::ShowWindow($ph, 4) | Out-Null
         Start-Sleep -Milliseconds 250
       }
+      $callWinTitle = [string]$confirmedAliveWin.Current.Name
     } catch { }
-    Wake-Win $popoutCandidate ($action -ne "poll")
+    Wake-Win $confirmedAliveWin ($action -ne "poll")
+    if ($action -ne "poll") {
+      Wake-CallToolbar $confirmedAliveWin
+    }
     Start-Sleep -Milliseconds 200
-    $callWin = $popoutCandidate
-    $callBtns = $popoutCandidate.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:btnCond)
+    $callWin = $confirmedAliveWin
+    $callBtns = $confirmedAliveWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:btnCond)
   }
 
   if (-not $callWin) {
+    $script:confirmedCallHwnd = [IntPtr]::Zero
     return [pscustomobject]@{
       inCall = $false
       captions = @()
@@ -2279,6 +2311,17 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
   if ($action -eq "unmute" -or $action -eq "mute") {
     Wake-Win $callWin $true
     Start-Sleep -Milliseconds 150
+    $hasMicBtn = $false
+    foreach ($b in $callBtns) {
+      $bn = ""; $ba = ""
+      try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+      if ($ba -eq "microphone-button" -or $bn -match "^(Mute|Unmute)") { $hasMicBtn = $true; break }
+    }
+    if (-not $hasMicBtn) {
+      # Teams auto-hid its floating call toolbar — wake toolbar with gentle cursor hover and refresh buttons!
+      Wake-CallToolbar $callWin
+      $callBtns = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:btnCond)
+    }
     foreach ($b in $callBtns) {
       $bn = ""; $ba = ""
       try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
@@ -2342,6 +2385,18 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
       if ($ba -eq "audio-button-configure" -or $bn -match "Open audio options|Audio settings|More audio") {
         $audioOptBtn = $b
         break
+      }
+    }
+    if (-not $audioOptBtn) {
+      Wake-CallToolbar $callWin
+      $callBtns = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:btnCond)
+      foreach ($b in $callBtns) {
+        $bn = ""; $ba = ""
+        try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+        if ($ba -eq "audio-button-configure" -or $bn -match "Open audio options|Audio settings|More audio") {
+          $audioOptBtn = $b
+          break
+        }
       }
     }
     if (-not $audioOptBtn) {
@@ -2460,6 +2515,7 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
 
   return [pscustomobject]@{
     inCall = $true
+    callWinTitle = $callWinTitle
     participantCount = $pollData.ParticipantCount
     participantJoinedEvent = $pollData.ParticipantJoinedEvent
     captions = @($pollData.Captions)
@@ -2840,7 +2896,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
         markSeen(oldCap);
       }
       console.log(
-        `[TeamsJoiner] Live Poll #1 baseline seeded (ignored ${(snap.chats || []).length} historical pre-join chat item(s) & ${(snap.captions || []).length} caption(s); preAnswered=${answeredQuestionsLocal.length}; participants=${snap.participantCount || 0}; hasLocalComposer=${snap.hasLocalComposer}). Monitoring for participants & NEW questions...`,
+        `[TeamsJoiner] Live Poll #1 baseline seeded (win="${snap.callWinTitle || ""}"; ignored ${(snap.chats || []).length} historical pre-join chat item(s) & ${(snap.captions || []).length} caption(s); preAnswered=${answeredQuestionsLocal.length}; participants=${snap.participantCount || 0}; hasLocalComposer=${snap.hasLocalComposer}). Monitoring for participants & NEW questions...`,
       );
       continue;
     }
