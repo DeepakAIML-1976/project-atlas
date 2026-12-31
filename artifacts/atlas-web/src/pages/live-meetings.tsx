@@ -33,6 +33,20 @@ interface MeetingMomSummary {
   emailDeliveryError?: string | null;
 }
 
+interface MeetingQuestionRecord {
+  id: string;
+  questionKey: string;
+  speaker: string;
+  questionText: string;
+  channel: 'voice' | 'chat';
+  status: 'unanswered' | 'answered' | 'deferred';
+  askedAt: string;
+  answeredAt?: string | null;
+  deliveryChannel?: 'voice' | 'chat' | 'voice_and_chat' | 'defer' | null;
+  replyPreview?: string | null;
+  triggerId?: string | null;
+}
+
 interface LiveMeeting {
   id: string;
   meetingTitle: string;
@@ -51,6 +65,8 @@ interface LiveMeeting {
   lastAlarmError?: string | null;
   meetingScriptNotes?: string | null;
   meetingTalkingPoints?: MeetingTalkingPoint[] | null;
+  answeredQuestions?: MeetingQuestionRecord[] | null;
+  botIntroducedAt?: string | null;
   transcriptLog?: TranscriptLogEntry[] | null;
   meetingMomSummary?: MeetingMomSummary | null;
   momEmailedAt?: string | null;
@@ -144,6 +160,7 @@ export function LiveMeetings() {
   const [simVoiceStatus, setSimVoiceStatus] = useState<string | null>(null);
   const [lastTranscriptResult, setLastTranscriptResult] = useState<{
     triggerDetected: boolean;
+    alreadyAnswered?: boolean;
     note?: string;
     actionDecision?: string;
     decisionReason?: string;
@@ -176,6 +193,7 @@ export function LiveMeetings() {
       return apiFetch<LiveMeetingDetail>(`/api/atlas/live-meetings/${selectedMeetingId}`);
     },
     enabled: !!selectedMeetingId,
+    refetchInterval: 5000,
   });
 
   const [filterTab, setFilterTab] = useState<'week' | 'scheduled' | 'in_call'>('week');
@@ -394,6 +412,7 @@ export function LiveMeetings() {
       setSimVoiceStatus(null);
       setLastTranscriptResult({
         triggerDetected: data.triggerDetected,
+        alreadyAnswered: Boolean(data.alreadyAnswered),
         note: data.extractedNote,
         actionDecision: data.actionDecision,
         decisionReason: data.decisionReason,
@@ -1052,6 +1071,13 @@ export function LiveMeetings() {
                       </strong>
                     </>
                   )}
+                  {detailQuery.data.meeting.botIntroducedAt && (
+                    <div style={{ marginTop: 6 }}>
+                      <span className="badge green" style={{ fontSize: 11 }}>
+                        ✓ Bot Introduced to Participants ({new Date(detailQuery.data.meeting.botIntroducedAt).toLocaleTimeString()})
+                      </span>
+                    </div>
+                  )}
                   {detailQuery.data.meeting.lastAlarmError && (
                     <div style={{ color: '#991b1b', marginTop: 6, fontSize: 12 }}>
                       ⚠ {detailQuery.data.meeting.lastAlarmError}
@@ -1237,6 +1263,10 @@ export function LiveMeetings() {
                           </Link>
                         )}
                       </div>
+                    </div>
+                  ) : lastTranscriptResult.alreadyAnswered ? (
+                    <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', padding: '10px 14px', borderRadius: 6, fontSize: 12, color: '#1e40af' }}>
+                      ✓ <strong>Skipped (Already Answered):</strong> {lastTranscriptResult.decisionReason || 'This question was already answered earlier in the meeting.'}
                     </div>
                   ) : (
                     <div style={{ background: '#f0fdf4', padding: '10px 14px', borderRadius: 6, fontSize: 12, color: '#166534' }}>
@@ -1483,6 +1513,60 @@ export function LiveMeetings() {
                 );
               })()}
 
+              {/* Live Question Ledger: Answered vs Unanswered */}
+              {(() => {
+                const ledger = Array.isArray(detailQuery.data.meeting.answeredQuestions)
+                  ? detailQuery.data.meeting.answeredQuestions
+                  : [];
+                const answeredCount = ledger.filter((q) => q.status === 'answered').length;
+                const unansweredCount = ledger.filter((q) => q.status === 'unanswered').length;
+                const deferredCount = ledger.filter((q) => q.status === 'deferred').length;
+                if (ledger.length === 0) return null;
+                return (
+                  <div style={{ marginBottom: 20 }}>
+                    <div className="section-heading">
+                      <h2>
+                        Questions Ledger ({answeredCount} Answered
+                        {unansweredCount > 0 ? ` · ${unansweredCount} Unanswered` : ''}
+                        {deferredCount > 0 ? ` · ${deferredCount} Deferred` : ''})
+                      </h2>
+                      <span>SKIP-ANSWERED TRACKING</span>
+                    </div>
+                    <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                      {ledger.map((q) => (
+                        <div
+                          key={q.id}
+                          style={{
+                            background: q.status === 'answered' ? '#f0fdf4' : q.status === 'deferred' ? '#fffbeb' : '#fef2f2',
+                            border: `1px solid ${q.status === 'answered' ? '#bbf7d0' : q.status === 'deferred' ? '#fde68a' : '#fecaca'}`,
+                            borderRadius: 6,
+                            padding: '9px 12px',
+                            fontSize: 12,
+                          }}
+                        >
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 4 }}>
+                            <span style={{ fontWeight: 600, color: '#111827' }}>
+                              {q.speaker} <span style={{ color: '#6b7280', fontWeight: 400 }}>[{q.channel}]</span>
+                            </span>
+                            <span
+                              className={`badge ${q.status === 'answered' ? 'green' : q.status === 'deferred' ? '' : 'red'}`}
+                              style={{ fontSize: 11 }}
+                            >
+                              {q.status === 'answered'
+                                ? `✓ Answered${q.answeredAt ? ` · ${new Date(q.answeredAt).toLocaleTimeString()}` : ''}`
+                                : q.status === 'deferred'
+                                ? '⏳ Deferred to Deepak'
+                                : '● Unanswered (Pending)'}
+                            </span>
+                          </div>
+                          <div style={{ color: '#1f2937' }}>"{q.questionText}"</div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })()}
+
               {/* Recorded Triggers list */}
               <div className="section-heading">
                 <h2>Meeting Trigger &amp; Autonomous Reply Log ({detailQuery.data.triggers.length})</h2>
@@ -1509,7 +1593,13 @@ export function LiveMeetings() {
                               ? '⏳ Deferred'
                               : t.outputMode}
                           </span>
-                          <span className="badge">{t.humanAlertStatus === 'auto_delivered' ? '✓ Auto-Delivered' : t.humanAlertStatus}</span>
+                          <span className={`badge ${t.humanAlertStatus === 'answered' || t.humanAlertStatus === 'auto_delivered' ? 'green' : ''}`}>
+                            {t.humanAlertStatus === 'answered' || t.humanAlertStatus === 'auto_delivered'
+                              ? '✓ Answered'
+                              : t.humanAlertStatus === 'pending_delivery'
+                              ? '⏳ Answering…'
+                              : t.humanAlertStatus}
+                          </span>
                         </div>
                       </div>
 

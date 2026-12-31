@@ -1,4 +1,5 @@
 import { and, desc, eq } from "drizzle-orm";
+import crypto from "node:crypto";
 import {
   atlasActionsTable,
   atlasChangeControlTable,
@@ -8,6 +9,7 @@ import {
   atlasMeetingsTable,
   atlasTwinPreferencesTable,
   db,
+  type MeetingQuestionRecord,
 } from "@workspace/db";
 import {
   normalizeMeetingPolicy,
@@ -240,9 +242,134 @@ ${customInstructions ? `Additional user guidelines: ${customInstructions}` : ""}
 
 export type BotActionDecision = "speak" | "chat" | "both" | "defer" | "silent";
 
+const QUESTION_FILLER_WORDS = new Set([
+  "deepak",
+  "paranjape",
+  "mr",
+  "sir",
+  "ji",
+  "hi",
+  "hello",
+  "hey",
+  "dear",
+  "please",
+  "kindly",
+  "can",
+  "could",
+  "would",
+  "will",
+  "you",
+  "tell",
+  "me",
+  "us",
+  "let",
+  "know",
+  "the",
+  "a",
+  "an",
+  "is",
+  "are",
+  "was",
+  "were",
+  "of",
+  "for",
+  "to",
+  "in",
+  "on",
+  "at",
+  "with",
+  "and",
+  "or",
+  "sme",
+]);
+
+export function buildQuestionSignature(rawText: string): { key: string; tokens: string[] } {
+  const cleaned = String(rawText || "")
+    .replace(/^message\s+from\s+[a-z .'-]{2,45}[:.]\s*/i, "")
+    .replace(/\s+by\s+[a-z .'-]{2,45}$/i, "")
+    .replace(/\b(today|yesterday)\s+at\s+\d{1,2}:\d{2}(\s*(am|pm))?\.?$/i, "")
+    .replace(/^[a-z][a-z .'-]{1,35}:\s+/i, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  const allWords = cleaned.split(" ").filter(Boolean);
+  const coreTokens = allWords.filter((w) => (w.length >= 2 || /\d/.test(w)) && !QUESTION_FILLER_WORDS.has(w));
+  const tokens = coreTokens.length > 0 ? coreTokens : allWords;
+  return {
+    key: tokens.join(" "),
+    tokens,
+  };
+}
+
+export function normalizeQuestionLedger(raw: unknown): MeetingQuestionRecord[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+    .map((item, idx) => {
+      const questionText = String(item.questionText || "").trim();
+      const computed = buildQuestionSignature(questionText);
+      const status: MeetingQuestionRecord["status"] =
+        item.status === "answered"
+          ? "answered"
+          : item.status === "deferred"
+            ? "deferred"
+            : "unanswered";
+      return {
+        id: typeof item.id === "string" && item.id.trim() ? item.id.trim() : `q_${idx + 1}`,
+        questionKey:
+          typeof item.questionKey === "string" && item.questionKey.trim()
+            ? item.questionKey.trim()
+            : computed.key,
+        speaker: typeof item.speaker === "string" && item.speaker.trim() ? item.speaker.trim() : "Meeting Participant",
+        questionText,
+        channel: item.channel === "chat" ? ("chat" as const) : ("voice" as const),
+        status,
+        askedAt: typeof item.askedAt === "string" ? item.askedAt : new Date().toISOString(),
+        answeredAt: typeof item.answeredAt === "string" ? item.answeredAt : null,
+        deliveryChannel:
+          item.deliveryChannel === "voice" ||
+          item.deliveryChannel === "chat" ||
+          item.deliveryChannel === "voice_and_chat" ||
+          item.deliveryChannel === "defer"
+            ? item.deliveryChannel
+            : null,
+        replyPreview: typeof item.replyPreview === "string" ? item.replyPreview : null,
+        triggerId: typeof item.triggerId === "string" ? item.triggerId : null,
+      };
+    })
+    .filter((q) => q.questionText.length > 0);
+}
+
+export function findMatchingQuestionInLedger(
+  sig: { key: string; tokens: string[] },
+  ledger: MeetingQuestionRecord[],
+  allowedStatuses?: Array<MeetingQuestionRecord["status"]>,
+): MeetingQuestionRecord | undefined {
+  if (!sig.key) return undefined;
+  const sigSet = new Set(sig.tokens);
+  for (const rec of ledger) {
+    if (allowedStatuses && !allowedStatuses.includes(rec.status)) continue;
+    if (rec.questionKey === sig.key) return rec;
+    const recTokens = rec.questionKey ? rec.questionKey.split(" ").filter(Boolean) : buildQuestionSignature(rec.questionText).tokens;
+    if (recTokens.length === 0 || sig.tokens.length === 0) continue;
+    let shared = 0;
+    for (const t of recTokens) {
+      if (sigSet.has(t)) shared++;
+    }
+    const maxLen = Math.max(sig.tokens.length, recTokens.length);
+    if (maxLen >= 3 && shared / maxLen >= 0.8) {
+      return rec;
+    }
+  }
+  return undefined;
+}
+
 export interface ProcessTranscriptOptions {
   sourceChannel?: "voice" | "chat";
   roomActive?: boolean;
+  deferMarkAnswered?: boolean;
 }
 
 export interface ProcessTranscriptResult {
@@ -255,6 +382,9 @@ export interface ProcessTranscriptResult {
   riskLevel?: "low" | "medium" | "high";
   decisionReason?: string;
   autonomousDelivered: boolean;
+  alreadyAnswered?: boolean;
+  questionId?: string;
+  questionKey?: string;
   coveredPointIds?: string[];
   remainingPointsCount?: number;
   voiceConfig?: {
@@ -377,8 +507,13 @@ export async function processLiveTranscriptChunk(
       .filter((w) => w.length >= 4 && !["that", "this", "with", "from", "have", "will", "your", "what", "about", "deepak"].includes(w));
 
   const incomingWords = extractSigWords(cleanText);
+  const startsWithDirectDeepakAddress = /^\s*(hi\s+|hello\s+|hey\s+|dear\s+)?(mr\.?\s+)?deepak\b/i.test(cleanText);
+  const echoThreshold = cleanText.includes("?") ? 0.72 : 0.55;
+  const minEchoWords = cleanText.includes("?") ? 6 : 4;
   const isOwnSpokenReplyEcho =
-    incomingWords.length >= 4 &&
+    sourceChannel === "voice" &&
+    !startsWithDirectDeepakAddress &&
+    incomingWords.length >= minEchoWords &&
     recentTriggers.some((rt) => {
       const replyWords = new Set(extractSigWords(rt.twinProposedResponse || ""));
       if (replyWords.size < 4) return false;
@@ -386,13 +521,14 @@ export async function processLiveTranscriptChunk(
       for (const w of incomingWords) {
         if (replyWords.has(w)) hits++;
       }
-      return hits / incomingWords.length >= 0.42;
+      return hits / incomingWords.length >= echoThreshold;
     });
 
   if (
     isOwnSpokenReplyEcho ||
     lowerText.includes("atlas ai assistant is active") ||
     lowerText.includes("deepak's ai representative") ||
+    lowerText.includes("attending on deepak's behalf") ||
     lowerText.includes("here's the verified status on") ||
     lowerText.includes("here's the verified position on") ||
     lowerText.includes("status and basis from the verified record") ||
@@ -449,8 +585,28 @@ export async function processLiveTranscriptChunk(
   const pendingTalkingPoints = allTalkingPoints.filter((p) => p.status === "pending");
   const coveredTalkingPoints = allTalkingPoints.filter((p) => p.status === "covered");
   let remainingPointsCount = pendingTalkingPoints.length;
+  const questionLedger = normalizeQuestionLedger(meeting?.answeredQuestions);
+  let questionId: string | undefined;
+  let questionKey: string | undefined;
 
   if (triggerDetected) {
+    const qSig = buildQuestionSignature(cleanText);
+    questionKey = qSig.key;
+    const alreadyHandled = findMatchingQuestionInLedger(qSig, questionLedger, ["answered", "deferred"]);
+    if (alreadyHandled) {
+      return {
+        processed: false,
+        triggerDetected: false,
+        actionDecision: "silent",
+        autonomousDelivered: false,
+        alreadyAnswered: true,
+        questionId: alreadyHandled.id,
+        questionKey: alreadyHandled.questionKey,
+        decisionReason: `Skipped: question was already ${alreadyHandled.status} at ${alreadyHandled.answeredAt || alreadyHandled.askedAt}.`,
+        voiceConfig,
+      };
+    }
+
     // Check if Deepak prepared meeting talking points relevant to this prompt (strictly prompted/addressed only!)
     const { matchedPoints, isGeneralUpdate } = selectRelevantTalkingPoints(cleanText, pendingTalkingPoints);
     const hasScriptMatch = matchedPoints.length > 0;
@@ -640,6 +796,13 @@ export async function processLiveTranscriptChunk(
           ? "voice_and_chat"
           : actionDecision;
 
+    const deferMark = Boolean(options.deferMarkAnswered);
+    const initialAlertStatus = autonomousDelivered
+      ? deferMark
+        ? "pending_delivery"
+        : "answered"
+      : "notified";
+
     const [alert] = await db
       .insert(atlasMeetingTriggersTable)
       .values({
@@ -650,11 +813,58 @@ export async function processLiveTranscriptChunk(
         questionAsked: cleanText,
         twinProposedResponse: proposedReply,
         outputMode: storedOutputMode,
-        humanAlertStatus: autonomousDelivered ? "auto_delivered" : "notified",
+        humanAlertStatus: initialAlertStatus,
       })
       .returning();
 
     triggeredAlert = alert;
+
+    // Persist question into meeting's answered_questions ledger (starts "unanswered" when deferMarkAnswered=true until voice/chat delivery finishes!)
+    if (meeting && questionKey) {
+      const nowIso = new Date().toISOString();
+      const qSig = buildQuestionSignature(cleanText);
+      const existingUnanswered = findMatchingQuestionInLedger(qSig, questionLedger, ["unanswered"]);
+      questionId = existingUnanswered?.id || `q_${crypto.randomUUID().slice(0, 8)}`;
+      const targetStatus: MeetingQuestionRecord["status"] = deferMark
+        ? "unanswered"
+        : autonomousDelivered
+          ? "answered"
+          : actionDecision === "defer"
+            ? "deferred"
+            : "unanswered";
+      const deliveryChan: MeetingQuestionRecord["deliveryChannel"] =
+        !deferMark && (autonomousDelivered || actionDecision === "defer")
+          ? (storedOutputMode as MeetingQuestionRecord["deliveryChannel"])
+          : null;
+
+      const nextRecord: MeetingQuestionRecord = {
+        id: questionId,
+        questionKey,
+        speaker: speakerName || "Meeting Participant",
+        questionText: cleanText,
+        channel: sourceChannel,
+        status: targetStatus,
+        askedAt: existingUnanswered?.askedAt || nowIso,
+        answeredAt: targetStatus === "answered" ? nowIso : null,
+        deliveryChannel: deliveryChan,
+        replyPreview: (replyText || proposedReply || "").slice(0, 280) || null,
+        triggerId: alert?.id || null,
+      };
+
+      const updatedLedger = existingUnanswered
+        ? questionLedger.map((q) => (q.id === existingUnanswered.id ? nextRecord : q))
+        : [...questionLedger, nextRecord];
+
+      try {
+        await db
+          .update(atlasLiveMeetingsTable)
+          .set({ answeredQuestions: updatedLedger })
+          .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)));
+        (meeting as any).answeredQuestions = updatedLedger;
+      } catch {
+        // Non-fatal
+      }
+    }
   }
 
   // 1. Always append this utterance into the rolling live transcript log for MOM & Preliminary Analysis
@@ -733,11 +943,182 @@ export async function processLiveTranscriptChunk(
     riskLevel,
     decisionReason,
     autonomousDelivered,
+    questionId,
+    questionKey,
     coveredPointIds,
     remainingPointsCount,
     voiceConfig,
     triggeredAlert,
     extractedNote,
+  };
+}
+
+export async function markMeetingQuestionAnswered(
+  workspaceId: string,
+  liveMeetingId: string,
+  params: {
+    questionId?: string;
+    questionKey?: string;
+    questionText?: string;
+    triggerId?: string;
+    deliveryChannel?: "voice" | "chat" | "voice_and_chat" | "defer";
+    status?: "answered" | "deferred";
+    replyPreview?: string;
+  },
+): Promise<{ ok: boolean; record?: MeetingQuestionRecord }> {
+  const [meeting] = await db
+    .select()
+    .from(atlasLiveMeetingsTable)
+    .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)))
+    .limit(1);
+  if (!meeting) return { ok: false };
+
+  const ledger = normalizeQuestionLedger(meeting.answeredQuestions);
+  const nowIso = new Date().toISOString();
+  const finalStatus: MeetingQuestionRecord["status"] = params.status === "deferred" ? "deferred" : "answered";
+  const sig = params.questionText
+    ? buildQuestionSignature(params.questionText)
+    : params.questionKey
+      ? { key: params.questionKey, tokens: params.questionKey.split(" ").filter(Boolean) }
+      : { key: "", tokens: [] };
+
+  let matched: MeetingQuestionRecord | undefined =
+    (params.questionId ? ledger.find((q) => q.id === params.questionId) : undefined) ||
+    (params.triggerId ? ledger.find((q) => q.triggerId === params.triggerId) : undefined) ||
+    (sig.key ? findMatchingQuestionInLedger(sig, ledger) : undefined);
+
+  let updatedLedger: MeetingQuestionRecord[];
+  let savedRecord: MeetingQuestionRecord;
+
+  if (matched) {
+    savedRecord = {
+      ...matched,
+      status: finalStatus,
+      answeredAt: nowIso,
+      deliveryChannel: params.deliveryChannel || matched.deliveryChannel || "voice",
+      replyPreview: params.replyPreview ? params.replyPreview.slice(0, 280) : matched.replyPreview,
+      triggerId: params.triggerId || matched.triggerId || null,
+    };
+    updatedLedger = ledger.map((q) => (q.id === matched!.id ? savedRecord : q));
+  } else {
+    savedRecord = {
+      id: params.questionId || `q_${crypto.randomUUID().slice(0, 8)}`,
+      questionKey: sig.key || String(params.questionText || "question").toLowerCase(),
+      speaker: "Meeting Participant",
+      questionText: params.questionText || params.questionKey || "Meeting question",
+      channel: params.deliveryChannel === "chat" ? "chat" : "voice",
+      status: finalStatus,
+      askedAt: nowIso,
+      answeredAt: nowIso,
+      deliveryChannel: params.deliveryChannel || "voice",
+      replyPreview: params.replyPreview ? params.replyPreview.slice(0, 280) : null,
+      triggerId: params.triggerId || null,
+    };
+    updatedLedger = [...ledger, savedRecord];
+  }
+
+  await db
+    .update(atlasLiveMeetingsTable)
+    .set({ answeredQuestions: updatedLedger })
+    .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)));
+
+  const targetTriggerId = params.triggerId || savedRecord.triggerId;
+  if (targetTriggerId) {
+    await db
+      .update(atlasMeetingTriggersTable)
+      .set({ humanAlertStatus: finalStatus === "deferred" ? "notified" : "answered" })
+      .where(eq(atlasMeetingTriggersTable.id, targetTriggerId))
+      .catch(() => {});
+  }
+
+  return { ok: true, record: savedRecord };
+}
+
+export async function markMeetingBotIntroduced(
+  workspaceId: string,
+  liveMeetingId: string,
+  params: {
+    introText: string;
+    deliveryChannel: "voice" | "chat" | "voice_and_chat";
+  },
+): Promise<{ ok: boolean; botIntroducedAt: string }> {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const [meeting] = await db
+    .select()
+    .from(atlasLiveMeetingsTable)
+    .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)))
+    .limit(1);
+
+  if (!meeting) return { ok: false, botIntroducedAt: nowIso };
+  if (meeting.botIntroducedAt) {
+    return { ok: true, botIntroducedAt: meeting.botIntroducedAt.toISOString() };
+  }
+
+  const existingLog: TranscriptLogEntry[] = Array.isArray(meeting.transcriptLog)
+    ? (meeting.transcriptLog as TranscriptLogEntry[])
+    : [];
+  const introEntry: TranscriptLogEntry = {
+    timestamp: nowIso,
+    speaker: "Deepak's AI Representative",
+    text: params.introText,
+    channel: params.deliveryChannel === "chat" ? "chat" : "voice",
+    noteTag: null,
+  };
+
+  await db
+    .update(atlasLiveMeetingsTable)
+    .set({
+      botIntroducedAt: now,
+      transcriptLog: [...existingLog, introEntry].slice(-500),
+    })
+    .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)));
+
+  return { ok: true, botIntroducedAt: nowIso };
+}
+
+export async function getMeetingCompanionSessionState(workspaceId: string, liveMeetingId: string) {
+  const [prefRows, meetingRows] = await Promise.all([
+    db
+      .select()
+      .from(atlasTwinPreferencesTable)
+      .where(eq(atlasTwinPreferencesTable.workspaceId, workspaceId))
+      .limit(1),
+    db
+      .select()
+      .from(atlasLiveMeetingsTable)
+      .where(and(eq(atlasLiveMeetingsTable.id, liveMeetingId), eq(atlasLiveMeetingsTable.workspaceId, workspaceId)))
+      .limit(1),
+  ]);
+
+  const policy = normalizeMeetingPolicy(prefRows[0]?.meetingInteractionPolicy);
+  const meeting = meetingRows[0];
+  const override = meeting?.interactionModeOverride;
+  const effectiveMode: MeetingInteractionMode =
+    override === "listen_only" ||
+    override === "chat_only" ||
+    override === "voice_only" ||
+    override === "voice_and_chat" ||
+    override === "smart_auto"
+      ? override
+      : policy.defaultMode;
+
+  const answeredQuestions = normalizeQuestionLedger(meeting?.answeredQuestions);
+  const introSpokenText =
+    "Hello everyone. This is Deepak's AI Representative attending on Deepak's behalf to capture meeting notes and assist with any questions directed to Deepak.";
+  const introChatText =
+    "Hello everyone — Deepak's AI Representative is attending on Deepak's behalf to capture meeting notes, action items, and assist with any questions directed to Deepak.";
+
+  return {
+    found: Boolean(meeting),
+    meetingTitle: meeting?.meetingTitle || "Live Meeting",
+    effectiveMode,
+    postDisclosure: meeting ? meeting.postDisclosure !== false : true,
+    botIntroducedAt: meeting?.botIntroducedAt ? meeting.botIntroducedAt.toISOString() : null,
+    introSpokenText,
+    introChatText,
+    answeredQuestions,
+    policy,
   };
 }
 

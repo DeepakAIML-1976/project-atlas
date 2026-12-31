@@ -300,6 +300,20 @@ export const atlasMeetingContributionsTable = pgTable(
   (table) => [index("atlas_meeting_contrib_workspace_idx").on(table.workspaceId)],
 );
 
+export interface MeetingQuestionRecord {
+  id: string;
+  questionKey: string;
+  speaker: string;
+  questionText: string;
+  channel: "voice" | "chat";
+  status: "unanswered" | "answered" | "deferred";
+  askedAt: string;
+  answeredAt?: string | null;
+  deliveryChannel?: "voice" | "chat" | "voice_and_chat" | "defer" | null;
+  replyPreview?: string | null;
+  triggerId?: string | null;
+}
+
 export const atlasLiveMeetingsTable = pgTable(
   "atlas_live_meetings",
   {
@@ -326,6 +340,11 @@ export const atlasLiveMeetingsTable = pgTable(
       .$type<Array<{ id: string; text: string; status: "pending" | "covered"; coveredAt?: string | null }>>()
       .notNull()
       .default([]),
+    answeredQuestions: jsonb("answered_questions")
+      .$type<MeetingQuestionRecord[]>()
+      .notNull()
+      .default([]),
+    botIntroducedAt: timestamp("bot_introduced_at", { withTimezone: true }),
     transcriptLog: jsonb("transcript_log")
       .$type<
         Array<{

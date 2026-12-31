@@ -974,7 +974,7 @@ router.post("/atlas/integrations/chat/sync", async (req, res): Promise<void> => 
 // POST workstation companion live utterance evaluation (Smart Speak vs Type decision engine)
 router.post("/atlas/integrations/companion/live-evaluate", async (req, res): Promise<void> => {
   try {
-    const { workspaceId, liveMeetingId, speakerName, text, sourceChannel, roomActive } = req.body || {};
+    const { workspaceId, liveMeetingId, speakerName, text, sourceChannel, roomActive, deferMarkAnswered } = req.body || {};
     if (!workspaceId || !liveMeetingId || !text) {
       res.status(400).json({ error: "workspaceId, liveMeetingId, and text are required." });
       return;
@@ -1006,6 +1006,7 @@ router.post("/atlas/integrations/companion/live-evaluate", async (req, res): Pro
       {
         sourceChannel: sourceChannel === "chat" ? "chat" : "voice",
         roomActive: Boolean(roomActive),
+        deferMarkAnswered: Boolean(deferMarkAnswered),
       },
     );
 
@@ -1013,6 +1014,80 @@ router.post("/atlas/integrations/companion/live-evaluate", async (req, res): Pro
   } catch (err: any) {
     logger.warn({ err: err?.message }, "Companion live-evaluate notice");
     res.status(500).json({ error: err?.message || "Evaluation failed" });
+  }
+});
+
+// GET live meeting companion session state (effective mode, bot introduction status, and answered/unanswered question ledger)
+router.get("/atlas/integrations/companion/meeting-questions", async (req, res): Promise<void> => {
+  try {
+    const workspaceId = String(req.query.workspaceId || "1a39970a-abf0-48c3-8b89-08b669e80bbe");
+    const liveMeetingId = String(req.query.liveMeetingId || "");
+    if (!liveMeetingId) {
+      res.status(400).json({ error: "liveMeetingId is required" });
+      return;
+    }
+    const { getMeetingCompanionSessionState } = await import("../lib/atlasMeetingBot.js");
+    const state = await getMeetingCompanionSessionState(workspaceId, liveMeetingId);
+    res.json(state);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to load meeting question ledger" });
+  }
+});
+
+// POST mark a live meeting question as answered (called immediately after voice/chat delivery completes)
+router.post("/atlas/integrations/companion/mark-question-answered", async (req, res): Promise<void> => {
+  try {
+    const {
+      workspaceId,
+      liveMeetingId,
+      questionId,
+      questionKey,
+      questionText,
+      triggerId,
+      deliveryChannel,
+      status,
+      replyPreview,
+    } = req.body || {};
+    if (!workspaceId || !liveMeetingId) {
+      res.status(400).json({ error: "workspaceId and liveMeetingId are required" });
+      return;
+    }
+    const { markMeetingQuestionAnswered } = await import("../lib/atlasMeetingBot.js");
+    const out = await markMeetingQuestionAnswered(String(workspaceId), String(liveMeetingId), {
+      questionId: questionId ? String(questionId) : undefined,
+      questionKey: questionKey ? String(questionKey) : undefined,
+      questionText: questionText ? String(questionText) : undefined,
+      triggerId: triggerId ? String(triggerId) : undefined,
+      deliveryChannel,
+      status: status === "deferred" ? "deferred" : "answered",
+      replyPreview: replyPreview ? String(replyPreview) : undefined,
+    });
+    res.json(out);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to mark question answered" });
+  }
+});
+
+// POST record that the bot has introduced itself once participants joined the live meeting
+router.post("/atlas/integrations/companion/mark-introduced", async (req, res): Promise<void> => {
+  try {
+    const { workspaceId, liveMeetingId, introText, deliveryChannel } = req.body || {};
+    if (!workspaceId || !liveMeetingId) {
+      res.status(400).json({ error: "workspaceId and liveMeetingId are required" });
+      return;
+    }
+    const { markMeetingBotIntroduced } = await import("../lib/atlasMeetingBot.js");
+    const out = await markMeetingBotIntroduced(String(workspaceId), String(liveMeetingId), {
+      introText: String(
+        introText ||
+          "Hello everyone. This is Deepak's AI Representative attending on Deepak's behalf to capture meeting notes and assist with any questions directed to Deepak.",
+      ),
+      deliveryChannel:
+        deliveryChannel === "chat" || deliveryChannel === "voice_and_chat" ? deliveryChannel : "voice",
+    });
+    res.json(out);
+  } catch (err: any) {
+    res.status(500).json({ error: err?.message || "Failed to mark bot introduced" });
   }
 });
 
