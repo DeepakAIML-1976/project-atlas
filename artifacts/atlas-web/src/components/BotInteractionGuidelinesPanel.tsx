@@ -34,6 +34,7 @@ export interface MeetingInteractionPolicy {
   inactivityTimeoutMinutes: number;
   alwaysTypeForChatQuestions: boolean;
   preferChatWhenRoomActive: boolean;
+  enableScreenShareApproval: boolean;
   restrictedTopics: string[];
   deferralMessage: string;
   voiceProvider: 'windows_neural_tts' | 'edge_neural_tts' | 'openai_tts' | 'elevenlabs_tts' | 'azure_neural_tts';
@@ -75,6 +76,7 @@ const DEFAULT_POLICY: MeetingInteractionPolicy = {
   inactivityTimeoutMinutes: 10,
   alwaysTypeForChatQuestions: true,
   preferChatWhenRoomActive: true,
+  enableScreenShareApproval: true,
   restrictedTopics: [
     'commercial pricing',
     'contractual commitment',
@@ -541,6 +543,9 @@ export function BotInteractionGuidelinesPanel() {
           </span>
           <span className="badge">{draft.wakePhrases.length} Triggers</span>
           <span className="badge">{PROVIDER_LABELS[draft.voiceProvider]}</span>
+          <span className={`badge ${draft.enableScreenShareApproval !== false ? 'green' : ''}`}>
+            {draft.enableScreenShareApproval !== false ? '🖥 Screen-Share Approval Allowed' : '🖥 Screen-Share Approval OFF'}
+          </span>
         </div>
 
         <button
@@ -674,6 +679,35 @@ export function BotInteractionGuidelinesPanel() {
                   }
                 />
                 Also trigger on piping/project domain questions even if your name is not spoken
+              </label>
+
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  fontSize: 12,
+                  cursor: 'pointer',
+                  background: '#eff6ff',
+                  border: '1px solid #bfdbfe',
+                  borderRadius: 6,
+                  padding: '8px 10px',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  style={{ marginTop: 2 }}
+                  checked={draft.enableScreenShareApproval !== false}
+                  onChange={(e) =>
+                    setDraft({ ...draft, enableScreenShareApproval: e.target.checked })
+                  }
+                />
+                <span>
+                  <strong>Use Screen-Sharing Approval in Bot-Attended Meetings</strong>
+                  <span style={{ display: 'block', fontSize: 11, color: '#475569', marginTop: 2 }}>
+                    When active on a Bot-attended meeting, the Bot calls/messages you for approval and replies that it has sought your approval. When deselected, the Bot politely replies that it has no approval to share the screen.
+                  </span>
+                </span>
               </label>
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
@@ -1241,9 +1275,32 @@ export function BotInteractionGuidelinesPanel() {
                   Screen-Share Remote Approval Channels (Phone Call, WhatsApp, SMS &amp; Outlook Mobile)
                 </strong>
               </div>
-              <span style={{ fontSize: 11, background: '#dbeafe', color: '#1e40af', padding: '2px 8px', borderRadius: 99, fontWeight: 600 }}>
-                <Monitor size={11} style={{ verticalAlign: 'text-bottom' }} /> 3-Min Approval Gate • Window/File Only
-              </span>
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 11.5,
+                  fontWeight: 700,
+                  cursor: 'pointer',
+                  background: draft.enableScreenShareApproval !== false ? '#dcfce7' : '#f1f5f9',
+                  color: draft.enableScreenShareApproval !== false ? '#166534' : '#475569',
+                  padding: '3px 10px',
+                  borderRadius: 99,
+                  border: `1px solid ${draft.enableScreenShareApproval !== false ? '#86efac' : '#cbd5e1'}`,
+                }}
+              >
+                <input
+                  type="checkbox"
+                  checked={draft.enableScreenShareApproval !== false}
+                  onChange={(e) =>
+                    setDraft({ ...draft, enableScreenShareApproval: e.target.checked })
+                  }
+                />
+                {draft.enableScreenShareApproval !== false
+                  ? 'Screen-Sharing Approval Enabled (Click Save Bot Guidelines to persist)'
+                  : 'Screen-Sharing Approval Disabled (Bot replies "No approval to share screen")'}
+              </label>
             </div>
 
             <div className="muted tiny" style={{ marginBottom: 10 }}>

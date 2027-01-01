@@ -2520,7 +2520,22 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
     }
 
     if (-not $matchTitle) {
-      return [pscustomobject]@{ shared = $false; reason = "No pre-selected window title configured" }
+      # When Screen-Sharing Approval is active without a pre-typed file path, pick the topmost open safe window (strictly excluding Outlook, Teams, Atlas, and password managers)
+      $safeWinProc = Get-Process | Where-Object {
+        $_.MainWindowHandle -ne 0 -and
+        $_.MainWindowTitle -and
+        ([string]$_.MainWindowTitle).Trim().Length -ge 3 -and
+        $_.ProcessName -notmatch "^(OUTLOOK|ms-teams|Teams|Project Atlas Workstation|TextInputHost|ApplicationFrameHost|SystemSettings|SearchHost|ShellExperienceHost|LockApp)$" -and
+        $_.MainWindowTitle -notmatch "(?i)(outlook|project atlas|microsoft teams|1password|bitwarden|keepass)"
+      } | Select-Object -First 1
+      if ($safeWinProc) {
+        try { [AtlasCallWin32]::ShowWindow([IntPtr]$safeWinProc.MainWindowHandle, 4) | Out-Null } catch { }
+        $matchTitle = ([string]$safeWinProc.MainWindowTitle).Trim()
+      }
+    }
+
+    if (-not $matchTitle) {
+      return [pscustomobject]@{ shared = $false; reason = "No open safe application/document window found to share (Full Desktop & Outlook remain blocked)" }
     }
 
     # Bring Teams call window forward and open the Share Tray

@@ -2386,6 +2386,8 @@ router.post("/atlas/live-meetings", async (req, res): Promise<void> => {
     ? new Date(scheduledAt.getTime() - alarmLeadMinutes * 60 * 1000)
     : new Date();
 
+  const enableScreenShareApproval = Boolean(req.body?.enableScreenShareApproval);
+
   const [created] = await db
     .insert(atlasLiveMeetingsTable)
     .values({
@@ -2405,6 +2407,15 @@ router.post("/atlas/live-meetings", async (req, res): Promise<void> => {
       lastAlarmError: null,
       meetingScriptNotes: parsed.data.meetingScriptNotes ?? null,
       meetingTalkingPoints: normalizeTalkingPoints(parsed.data.meetingTalkingPoints),
+      screenShareConfig: enableScreenShareApproval
+        ? {
+            enabled: true,
+            targetType: "file",
+            filePath: null,
+            windowTitleMatch: null,
+            displayLabel: null,
+          }
+        : null,
     })
     .returning();
 
@@ -2537,8 +2548,15 @@ router.patch("/atlas/live-meetings/:id/talking-points", async (req, res): Promis
 
   if (body.screenShareConfig !== undefined) {
     try {
-      const { normalizeScreenShareConfig } = await import("../lib/screenShareService.js");
-      updateFields.screenShareConfig = normalizeScreenShareConfig(body.screenShareConfig);
+      const { isMeetingAttendedByBot, normalizeScreenShareConfig } = await import("../lib/screenShareService.js");
+      const normalizedCfg = normalizeScreenShareConfig(body.screenShareConfig);
+      if (normalizedCfg?.enabled && !isMeetingAttendedByBot(existing.botStatus)) {
+        res.status(400).json({
+          error: "Screen-sharing approval is only allowed when the meeting is attended by the AI Bot.",
+        });
+        return;
+      }
+      updateFields.screenShareConfig = normalizedCfg;
     } catch (ssErr: any) {
       res.status(400).json({ error: ssErr?.message || "Invalid screen-share configuration." });
       return;
@@ -2609,11 +2627,28 @@ router.patch("/atlas/live-meetings/:id/status", async (req, res): Promise<void> 
     return;
   }
 
+  const isLeavingOrIdle = parsed.data.botStatus === "left" || parsed.data.botStatus === "idle";
+  const [existingForStatus] = isLeavingOrIdle
+    ? await db
+        .select()
+        .from(atlasLiveMeetingsTable)
+        .where(and(eq(atlasLiveMeetingsTable.id, id), eq(atlasLiveMeetingsTable.workspaceId, context.workspaceId)))
+        .limit(1)
+    : [];
+
   const [updated] = await db
     .update(atlasLiveMeetingsTable)
     .set({
       botStatus: parsed.data.botStatus,
       leftAt: parsed.data.botStatus === "left" ? new Date() : null,
+      ...(isLeavingOrIdle && existingForStatus?.screenShareConfig?.enabled
+        ? {
+            screenShareConfig: {
+              ...existingForStatus.screenShareConfig,
+              enabled: false,
+            },
+          }
+        : {}),
     })
     .where(
       and(
@@ -2698,6 +2733,32 @@ router.patch("/atlas/live-meetings/:id/bot-assignment", async (req, res): Promis
     alarmStatus = "armed";
   }
 
+  let nextScreenShareConfig = existing.screenShareConfig ?? null;
+  let nextScreenShareState = existing.screenShareState ?? null;
+
+  if (botStatus === "idle") {
+    // Disabling Bot attendance strictly disables screen-sharing approval for this meeting
+    if (nextScreenShareConfig?.enabled) {
+      nextScreenShareConfig = { ...nextScreenShareConfig, enabled: false };
+    }
+    if (nextScreenShareState && nextScreenShareState.status === "pending_approval") {
+      nextScreenShareState = { ...nextScreenShareState, status: "stopped", respondedVia: "bot_unassigned" };
+    }
+  } else if (typeof req.body?.enableScreenShareApproval === "boolean") {
+    const wantEnabled = Boolean(req.body.enableScreenShareApproval);
+    nextScreenShareConfig = nextScreenShareConfig
+      ? { ...nextScreenShareConfig, enabled: wantEnabled }
+      : wantEnabled
+        ? {
+            enabled: true,
+            targetType: "file",
+            filePath: null,
+            windowTitleMatch: null,
+            displayLabel: null,
+          }
+        : null;
+  }
+
   const [updated] = await db
     .update(atlasLiveMeetingsTable)
     .set({
@@ -2709,6 +2770,8 @@ router.patch("/atlas/live-meetings/:id/bot-assignment", async (req, res): Promis
       joinMode,
       interactionModeOverride,
       postDisclosure,
+      screenShareConfig: nextScreenShareConfig,
+      screenShareState: nextScreenShareState,
       lastAlarmError: null,
     })
     .where(

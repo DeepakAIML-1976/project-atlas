@@ -29,6 +29,7 @@ export interface MeetingInteractionPolicy {
   inactivityTimeoutMinutes: number; // Auto-leave meeting after N minutes of no speech/chat (0 = disabled)
   alwaysTypeForChatQuestions: boolean;
   preferChatWhenRoomActive: boolean;
+  enableScreenShareApproval: boolean; // Global Bot option to allow or disallow screen-sharing approval requests
   restrictedTopics: string[]; // Topics requiring human approval (defer + Executive Inbox)
   deferralMessage: string;
   voiceProvider: VoiceProvider;
@@ -58,6 +59,7 @@ export const DEFAULT_MEETING_INTERACTION_POLICY: MeetingInteractionPolicy = {
   inactivityTimeoutMinutes: 10,
   alwaysTypeForChatQuestions: true,
   preferChatWhenRoomActive: true,
+  enableScreenShareApproval: true,
   restrictedTopics: [
     "commercial pricing",
     "contractual commitment",
@@ -159,6 +161,10 @@ export function normalizeMeetingPolicy(raw: unknown): MeetingInteractionPolicy {
       typeof input.preferChatWhenRoomActive === "boolean"
         ? input.preferChatWhenRoomActive
         : def.preferChatWhenRoomActive,
+    enableScreenShareApproval:
+      typeof input.enableScreenShareApproval === "boolean"
+        ? input.enableScreenShareApproval
+        : def.enableScreenShareApproval,
     restrictedTopics: cleanList(input.restrictedTopics, def.restrictedTopics),
     deferralMessage:
       typeof input.deferralMessage === "string" && input.deferralMessage.trim()

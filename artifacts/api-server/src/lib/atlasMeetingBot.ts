@@ -22,6 +22,7 @@ import { sendOutlookDesktopEmail } from "./integrations/outlookDesktop.js";
 import { sendOutlookEmailViaGraph } from "./integrations/msGraph.js";
 import {
   initiateScreenShareApprovalRequest,
+  isMeetingAttendedByBot,
   recordAuthenticatedScreenShareDecision,
 } from "./screenShareService.js";
 
@@ -439,7 +440,7 @@ export interface ProcessTranscriptResult {
 }
 
 const SCREEN_SHARE_REQUEST_RE =
-  /\b(share\s+(?:your\s+|the\s+|deepak'?s\s+)?screen|screen\s*shar(?:e|ing)|present\s+(?:your\s+|the\s+)?(?:screen|window|drawing|document|file|slides|ppt|presentation|model|pdf|sheet|isometric)|project\s+(?:the\s+|your\s+)?(?:screen|drawing|document|file|slides|model|pdf|isometric)|put\s+(?:it|that|the\s+\w+)\s+on\s+(?:the\s+)?screen|show\s+(?:us\s+|it\s+)?on\s+(?:the\s+)?screen|can\s+we\s+see\s+(?:your\s+|the\s+)?(?:screen|drawing|presentation|slides|model))\b/i;
+  /\b(share\s+(?:a\s+|your\s+|the\s+|deepak'?s\s+)?(?:screen|window|drawing|document|file|slides|ppt|presentation|model|pdf|sheet|isometric)|screen\s*shar(?:e|ing)|present\s+(?:your\s+|the\s+)?(?:screen|window|drawing|document|file|slides|ppt|presentation|model|pdf|sheet|isometric)|project\s+(?:the\s+|your\s+)?(?:screen|drawing|document|file|slides|model|pdf|isometric)|put\s+(?:it|that|the\s+\w+)\s+on\s+(?:the\s+)?screen|show\s+(?:us\s+|it\s+)?on\s+(?:the\s+)?screen|can\s+we\s+see\s+(?:your\s+|the\s+)?(?:screen|drawing|presentation|slides|model))\b/i;
 
 const SELF_SCREEN_SHARE_STATEMENT_RE =
   /\b(i\s+am\s+sharing|i'm\s+sharing|i\s+will\s+share|i'll\s+share|let\s+me\s+share|sharing\s+my\s+screen|can\s+you\s+see\s+my\s+screen|do\s+you\s+see\s+my\s+screen|able\s+to\s+see\s+my\s+screen)\b/i;
@@ -599,6 +600,11 @@ export async function processLiveTranscriptChunk(
     lowerText.includes("here's the verified position on") ||
     lowerText.includes("status and basis from the verified record") ||
     lowerText.includes("sent an approval alert to deepak to share") ||
+    lowerText.includes("sought approval from deepak for sharing the screen") ||
+    lowerText.includes("sought approval for sharing the screen") ||
+    lowerText.includes("already sought approval from deepak") ||
+    lowerText.includes("do not have approval to share the screen") ||
+    lowerText.includes("have no approval to share") ||
     lowerText.includes("unable to authorize screen sharing") ||
     lowerText.includes("wasn't able to reach deepak within 3 minutes") ||
     lowerText.includes("stopping screen sharing now") ||
@@ -724,34 +730,50 @@ export async function processLiveTranscriptChunk(
       hasGroundedMatch = true;
       confidence = 0.99;
     } else if (isScreenShareRequest) {
-      const curState = meeting?.screenShareState;
-      const notExpired =
-        curState?.status === "pending_approval" &&
-        curState.expiresAt &&
-        Date.now() < new Date(curState.expiresAt).getTime();
+      const botAttending = isMeetingAttendedByBot(meeting?.botStatus);
+      const screenShareOptionActive = Boolean(
+        botAttending && policy.enableScreenShareApproval && meeting?.screenShareConfig?.enabled,
+      );
 
-      if (curState?.status === "active_sharing") {
-        proposedReply = `"${curState.targetLabel || "The approved window"}" is already being shared on screen.`;
-      } else if (notExpired) {
-        proposedReply = `I have already sent the screen-sharing approval alert to Deepak for "${curState?.targetLabel || "the pre-selected window"}" and am waiting up to 3 minutes for his authorization.`;
+      if (!botAttending || !screenShareOptionActive) {
+        proposedReply = "I apologize, I do not have approval to share the screen in this meeting.";
       } else {
-        const reqOut = await initiateScreenShareApprovalRequest({
-          workspaceId,
-          liveMeetingId,
-          requestedBy: speakerName || "Meeting Participant",
-          requestText: cleanText,
-        });
-        if (!reqOut.created) {
+        const curState = meeting?.screenShareState;
+        const notExpired =
+          curState?.status === "pending_approval" &&
+          curState.expiresAt &&
+          Date.now() < new Date(curState.expiresAt).getTime();
+
+        if (curState?.status === "active_sharing") {
+          proposedReply = `"${curState.targetLabel || "The approved window"}" is already being shared on screen.`;
+        } else if (notExpired) {
           proposedReply =
-            "No pre-selected file or window has been attached for screen sharing in this meeting (full desktop sharing is disabled for privacy). I have noted this request for Deepak.";
+            "I have already sought approval from Deepak for sharing the screen and will share it as soon as he authorizes the request.";
         } else {
-          proposedReply = `I have sent an approval alert to Deepak to share "${reqOut.targetLabel}" on screen. I will present that window as soon as he authorizes it (waiting up to 3 minutes).`;
-          screenShareCommand = {
-            action: "await_approval",
-            requestId: reqOut.requestId,
-            targetLabel: reqOut.targetLabel,
-            expiresAt: reqOut.expiresAt,
-          };
+          const reqOut = await initiateScreenShareApprovalRequest({
+            workspaceId,
+            liveMeetingId,
+            requestedBy: speakerName || "Meeting Participant",
+            requestText: cleanText,
+          });
+          if (!reqOut.created) {
+            proposedReply = "I apologize, I do not have approval to share the screen in this meeting.";
+          } else {
+            const hasExplicitTarget = Boolean(
+              meeting?.screenShareConfig?.displayLabel ||
+                meeting?.screenShareConfig?.filePath ||
+                meeting?.screenShareConfig?.windowTitleMatch,
+            );
+            proposedReply = hasExplicitTarget
+              ? `I have sought approval from Deepak for sharing the screen ("${reqOut.targetLabel}") and will present it as soon as he authorizes the request.`
+              : "I have sought approval from Deepak for sharing the screen and will present it as soon as he authorizes the request.";
+            screenShareCommand = {
+              action: "await_approval",
+              requestId: reqOut.requestId,
+              targetLabel: reqOut.targetLabel,
+              expiresAt: reqOut.expiresAt,
+            };
+          }
         }
       }
       hasGroundedMatch = true;

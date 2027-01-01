@@ -7,10 +7,12 @@ import { and, eq } from "drizzle-orm";
 import {
   atlasLiveMeetingsTable,
   atlasScreenShareRelaysTable,
+  atlasTwinPreferencesTable,
   db,
   type MeetingScreenShareConfig,
   type MeetingScreenShareState,
 } from "@workspace/db";
+import { normalizeMeetingPolicy } from "./meetingGuidelines.js";
 import { decryptCredential, encryptCredential } from "./authCrypto.js";
 import { sendOutlookDesktopEmail } from "./integrations/outlookDesktop.js";
 import { sendOutlookEmailViaGraph } from "./integrations/msGraph.js";
@@ -428,6 +430,10 @@ async function dispatchTwilioAlerts(params: {
   return summary;
 }
 
+export function isMeetingAttendedByBot(botStatus?: string | null): boolean {
+  return botStatus === "in_call" || botStatus === "scheduled";
+}
+
 export async function initiateScreenShareApprovalRequest(params: {
   workspaceId: string;
   liveMeetingId: string;
@@ -458,19 +464,40 @@ export async function initiateScreenShareApprovalRequest(params: {
     return { created: false, reason: "meeting_not_found" };
   }
 
+  // Screen-sharing approval is strictly allowed ONLY when the meeting is attended by the AI Bot
+  if (!isMeetingAttendedByBot(meeting.botStatus)) {
+    return { created: false, reason: "bot_not_attending" };
+  }
+
+  // Respect Global Bot Setting (enableScreenShareApproval)
+  const [prefRow] = await db
+    .select()
+    .from(atlasTwinPreferencesTable)
+    .where(eq(atlasTwinPreferencesTable.workspaceId, params.workspaceId))
+    .limit(1);
+  const policy = normalizeMeetingPolicy(prefRow?.meetingInteractionPolicy);
+  if (!policy.enableScreenShareApproval) {
+    return { created: false, reason: "disabled_in_bot_settings" };
+  }
+
+  // Respect Per-Meeting Screen-Sharing Approval Option
   const cfg = meeting.screenShareConfig;
   if (!cfg || !cfg.enabled) {
-    return { created: false, reason: "no_preselected_target" };
+    return { created: false, reason: "not_enabled_for_meeting" };
   }
 
   const targetCandidate = cfg.targetType === "file" ? cfg.filePath : cfg.windowTitleMatch;
-  if (!targetCandidate || !targetCandidate.trim() || BLOCKED_PRIVACY_TARGET_RE.test(targetCandidate)) {
-    return { created: false, reason: "no_preselected_target" };
+  if (targetCandidate && BLOCKED_PRIVACY_TARGET_RE.test(targetCandidate)) {
+    return { created: false, reason: "blocked_privacy_target" };
   }
 
   const targetLabel =
     (cfg.displayLabel && cfg.displayLabel.trim()) ||
-    (cfg.targetType === "file" ? path.basename(targetCandidate) : targetCandidate.trim());
+    (targetCandidate && targetCandidate.trim()
+      ? cfg.targetType === "file"
+        ? path.basename(targetCandidate.trim())
+        : targetCandidate.trim()
+      : "Active Safe Project Window (Outlook & Atlas Excluded)");
 
   const now = new Date();
   const expiresAt = new Date(now.getTime() + SCREEN_SHARE_APPROVAL_TIMEOUT_MS);
@@ -716,12 +743,19 @@ export async function recordScreenShareDecisionByToken(params: {
     })
     .where(eq(atlasScreenShareRelaysTable.requestId, params.requestId));
 
-  // If the meeting row lives on this same DB instance, update it immediately as well
+  // If the meeting row lives on this same DB instance, verify Bot attendance and update it immediately
   const [meeting] = await db
     .select()
     .from(atlasLiveMeetingsTable)
     .where(eq(atlasLiveMeetingsTable.id, relay.liveMeetingId))
     .limit(1);
+
+  if (meeting && params.decision === "approved" && !isMeetingAttendedByBot(meeting.botStatus)) {
+    return {
+      ok: false,
+      error: "Screen-sharing approval is only allowed when the meeting is attended by the AI Bot.",
+    };
+  }
 
   if (meeting && meeting.screenShareState?.requestId === params.requestId) {
     const updatedState: MeetingScreenShareState = {
@@ -763,6 +797,12 @@ export async function recordAuthenticatedScreenShareDecision(params: {
     .limit(1);
 
   if (!meeting) return { ok: false, error: "Meeting not found." };
+  if (params.decision === "approved" && !isMeetingAttendedByBot(meeting.botStatus)) {
+    return {
+      ok: false,
+      error: "Screen-sharing approval is only allowed when the meeting is attended by the AI Bot.",
+    };
+  }
   const cur = meeting.screenShareState;
   const nowIso = new Date().toISOString();
 

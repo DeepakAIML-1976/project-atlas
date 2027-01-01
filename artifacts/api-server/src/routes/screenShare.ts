@@ -12,6 +12,7 @@ import {
   getSafeScreenShareAlertConfig,
   hashApprovalToken,
   initiateScreenShareApprovalRequest,
+  isMeetingAttendedByBot,
   listSafeOpenWindows,
   normalizeScreenShareConfig,
   recordAuthenticatedScreenShareDecision,
@@ -59,17 +60,31 @@ router.patch("/atlas/live-meetings/:id/screen-share-config", async (req, res): P
   const { id } = req.params;
 
   try {
+    const [existing] = await db
+      .select()
+      .from(atlasLiveMeetingsTable)
+      .where(and(eq(atlasLiveMeetingsTable.id, id), eq(atlasLiveMeetingsTable.workspaceId, ctx.workspaceId)))
+      .limit(1);
+
+    if (!existing) {
+      res.status(404).json({ error: "Live meeting session not found." });
+      return;
+    }
+
     const cfg = normalizeScreenShareConfig(req.body?.screenShareConfig ?? req.body);
+    if (cfg?.enabled && !isMeetingAttendedByBot(existing.botStatus)) {
+      res.status(400).json({
+        error: "Screen-sharing approval is only allowed when the meeting is attended by the AI Bot.",
+      });
+      return;
+    }
+
     const [updated] = await db
       .update(atlasLiveMeetingsTable)
       .set({ screenShareConfig: cfg })
       .where(and(eq(atlasLiveMeetingsTable.id, id), eq(atlasLiveMeetingsTable.workspaceId, ctx.workspaceId)))
       .returning();
 
-    if (!updated) {
-      res.status(404).json({ error: "Live meeting session not found." });
-      return;
-    }
     res.json({ ok: true, screenShareConfig: updated.screenShareConfig });
   } catch (err: any) {
     res.status(400).json({ error: err?.message || "Invalid screen-share configuration." });
@@ -107,16 +122,22 @@ router.post("/atlas/screen-share/test-alert", async (req, res): Promise<void> =>
   const ctx = await workspaceContext(req, res);
   if (!ctx) return;
 
-  const [anyMeeting] = await db
+  const meetings = await db
     .select()
     .from(atlasLiveMeetingsTable)
-    .where(eq(atlasLiveMeetingsTable.workspaceId, ctx.workspaceId))
-    .limit(1);
+    .where(eq(atlasLiveMeetingsTable.workspaceId, ctx.workspaceId));
 
-  if (!anyMeeting) {
-    res.status(400).json({ error: "Create or sync at least one meeting in Live Bot first to test screen-share approval alerts." });
+  const attendedMeeting = meetings.find((m) => isMeetingAttendedByBot(m.botStatus));
+
+  if (!attendedMeeting) {
+    res.status(400).json({
+      error:
+        "Arm 'Attend with AI Bot' on at least one meeting first — screen-sharing approval is only allowed when a meeting is attended by the AI Bot.",
+    });
     return;
   }
+
+  const anyMeeting = attendedMeeting;
 
   // Temporarily ensure a safe mock share target exists if none set yet for testing the alert channel
   const restoreNull = !anyMeeting.screenShareConfig?.enabled;

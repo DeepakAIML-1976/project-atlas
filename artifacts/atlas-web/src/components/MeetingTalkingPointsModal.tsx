@@ -22,6 +22,8 @@ export interface MeetingScreenShareConfig {
 export function MeetingTalkingPointsModal({
   meetingId,
   meetingTitle,
+  botStatus,
+  globalScreenShareAllowed = true,
   initialNotes,
   initialPoints,
   initialScreenShareConfig,
@@ -29,12 +31,16 @@ export function MeetingTalkingPointsModal({
 }: {
   meetingId: string;
   meetingTitle: string;
+  botStatus?: string | null;
+  globalScreenShareAllowed?: boolean;
   initialNotes?: string | null;
   initialPoints?: MeetingTalkingPoint[] | null;
   initialScreenShareConfig?: MeetingScreenShareConfig | null;
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
+  const isBotAttending = botStatus === 'scheduled' || botStatus === 'in_call';
+  const canUseScreenShareApproval = isBotAttending && globalScreenShareAllowed !== false;
   const [notes, setNotes] = useState(initialNotes || '');
   const [points, setPoints] = useState<MeetingTalkingPoint[]>(
     Array.isArray(initialPoints) ? initialPoints : [],
@@ -42,7 +48,9 @@ export function MeetingTalkingPointsModal({
   const [newPointText, setNewPointText] = useState('');
   const [bulkMode, setBulkMode] = useState(false);
   const [bulkText, setBulkText] = useState('');
-  const [shareEnabled, setShareEnabled] = useState(Boolean(initialScreenShareConfig?.enabled));
+  const [shareEnabled, setShareEnabled] = useState(
+    Boolean(canUseScreenShareApproval && initialScreenShareConfig?.enabled),
+  );
   const [shareTargetType, setShareTargetType] = useState<'file' | 'window'>(
     initialScreenShareConfig?.targetType === 'window' ? 'window' : 'file',
   );
@@ -93,7 +101,7 @@ export function MeetingTalkingPointsModal({
           meetingScriptNotes: notes.trim() || null,
           talkingPoints: merged,
           screenShareConfig: {
-            enabled: shareEnabled,
+            enabled: Boolean(canUseScreenShareApproval && shareEnabled),
             targetType: shareTargetType,
             filePath: shareFilePath.trim() || null,
             windowTitleMatch: shareWindowMatch.trim() || null,
@@ -346,38 +354,68 @@ export function MeetingTalkingPointsModal({
           </div>
         )}
 
-        {/* Governed Pre-Selected Screen Share Target (Window or File ONLY) */}
+        {/* Governed Pre-Selected Screen Share Target (Window or File ONLY — Bot-Attended Meetings Only) */}
         <div
           style={{
-            background: '#f8fafc',
+            background: canUseScreenShareApproval ? '#f8fafc' : '#f1f5f9',
             border: '1px solid #cbd5e1',
             borderRadius: 8,
             padding: '12px 14px',
             marginBottom: 14,
+            opacity: canUseScreenShareApproval ? 1 : 0.85,
           }}
         >
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
             <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', display: 'flex', alignItems: 'center', gap: 6 }}>
               <Monitor size={15} color="#2563eb" />
-              Pre-Authorized Screen Share (Window or File Only)
+              Screen-Sharing Approval (Bot-Attended Meetings Only)
             </div>
             <span style={{ fontSize: 10.5, fontWeight: 600, color: '#166534', background: '#dcfce7', padding: '2px 8px', borderRadius: 99 }}>
               <ShieldCheck size={11} style={{ verticalAlign: 'text-bottom' }} /> Full Desktop &amp; Outlook Blocked
             </span>
           </div>
 
-          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer', marginBottom: shareEnabled ? 10 : 0 }}>
-            <input
-              type="checkbox"
-              checked={shareEnabled}
-              onChange={(e) => setShareEnabled(e.target.checked)}
-            />
-            <span>
-              Allow screen sharing of this specific file/window when a participant asks — <strong>always calls/messages me for real-time approval first (3-min window)</strong>
-            </span>
-          </label>
+          {!isBotAttending ? (
+            <div
+              style={{
+                background: '#fffbeb',
+                border: '1px solid #fde68a',
+                color: '#92400e',
+                borderRadius: 6,
+                padding: '8px 10px',
+                fontSize: 12,
+              }}
+            >
+              <strong>AI Bot Attendance Required:</strong> Screen-sharing approval is only allowed when this meeting is attended by the AI Bot. Click <strong>Attend with AI Bot (Set 2m Alarm)</strong> on this meeting first to select screen-sharing approval.
+            </div>
+          ) : globalScreenShareAllowed === false ? (
+            <div
+              style={{
+                background: '#fef2f2',
+                border: '1px solid #fecaca',
+                color: '#991b1b',
+                borderRadius: 6,
+                padding: '8px 10px',
+                fontSize: 12,
+              }}
+            >
+              <strong>Disabled in Bot Interaction Guidelines:</strong> Enable <em>Use Screen-Sharing Approval in Bot-Attended Meetings</em> inside Bot Interaction Guidelines first. While off, the Bot politely replies that it has no approval to share the screen.
+            </div>
+          ) : (
+            <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 12.5, cursor: 'pointer', marginBottom: shareEnabled ? 10 : 0 }}>
+              <input
+                type="checkbox"
+                style={{ marginTop: 3 }}
+                checked={shareEnabled}
+                onChange={(e) => setShareEnabled(e.target.checked)}
+              />
+              <span>
+                <strong>Use Screen-Sharing Approval for this meeting</strong> — when asked to share screen, the Bot calls/messages me for approval and politely replies <em>&ldquo;I have sought approval from Deepak for sharing the screen&rdquo;</em>. If deselected, the Bot politely replies <em>&ldquo;I do not have approval to share the screen&rdquo;</em>.
+              </span>
+            </label>
+          )}
 
-          {shareEnabled && (
+          {canUseScreenShareApproval && shareEnabled && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 8, borderTop: '1px solid #e2e8f0' }}>
               <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button

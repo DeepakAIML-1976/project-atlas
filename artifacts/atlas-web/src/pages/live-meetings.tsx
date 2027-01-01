@@ -3,7 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock, ClipboardList, Mail, FileText, Volume2, Monitor, Square } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
-import { BotInteractionGuidelinesPanel } from '@/components/BotInteractionGuidelinesPanel';
+import { BotInteractionGuidelinesPanel, type MeetingInteractionPolicy } from '@/components/BotInteractionGuidelinesPanel';
 import { MeetingTalkingPointsModal, type MeetingTalkingPoint, type MeetingScreenShareConfig } from '@/components/MeetingTalkingPointsModal';
 import { Link } from 'wouter';
 import { apiFetch } from '@/lib/api-fetch';
@@ -158,6 +158,7 @@ export function LiveMeetings() {
   const [preferredJoinMode, setPreferredJoinMode] = useState<'teams_web_auth' | 'teams_desktop_app'>('teams_desktop_app');
   const [preferredInteractionOverride, setPreferredInteractionOverride] = useState<'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'voice_and_chat' | 'listen_only'>('use_global');
   const [postDisclosure, setPostDisclosure] = useState(true);
+  const [useScreenShareApproval, setUseScreenShareApproval] = useState(false);
   const [clockNow, setClockNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -203,6 +204,12 @@ export function LiveMeetings() {
     },
     refetchInterval: 30000,
   });
+
+  const guidelinesPolicyQuery = useQuery<{ guidelines: MeetingInteractionPolicy }>({
+    queryKey: ['/api/atlas/meetings/guidelines'],
+    queryFn: () => apiFetch<{ guidelines: MeetingInteractionPolicy }>('/api/atlas/meetings/guidelines'),
+  });
+  const globalScreenShareAllowed = guidelinesPolicyQuery.data?.guidelines?.enableScreenShareApproval !== false;
 
   const accountsQuery = useQuery<{ accounts: LinkedAccount[] }>({
     queryKey: ['/api/atlas/integrations/accounts'],
@@ -298,12 +305,14 @@ export function LiveMeetings() {
       joinMode,
       interactionModeOverride,
       postDisclosure: disclosureFlag,
+      enableScreenShareApproval,
     }: {
       meetingId: string;
       newStatus: 'scheduled' | 'idle';
       joinMode: 'teams_web_auth' | 'teams_desktop_app';
       interactionModeOverride?: 'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'voice_and_chat' | 'listen_only';
       postDisclosure: boolean;
+      enableScreenShareApproval?: boolean;
     }) => {
       return apiFetch(`/api/atlas/live-meetings/${meetingId}/bot-assignment`, {
         method: 'PATCH',
@@ -314,12 +323,43 @@ export function LiveMeetings() {
           interactionModeOverride: interactionModeOverride || 'use_global',
           alarmLeadMinutes: 2,
           postDisclosure: disclosureFlag,
+          enableScreenShareApproval,
         }),
       });
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings', selectedMeetingId] });
+    },
+  });
+
+  const toggleMeetingScreenShareMutation = useMutation({
+    mutationFn: async ({
+      meetingId,
+      enabled,
+      existingConfig,
+    }: {
+      meetingId: string;
+      enabled: boolean;
+      existingConfig?: MeetingScreenShareConfig | null;
+    }) => {
+      return apiFetch(`/api/atlas/live-meetings/${meetingId}/screen-share-config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          screenShareConfig: {
+            enabled,
+            targetType: existingConfig?.targetType || 'file',
+            filePath: existingConfig?.filePath || null,
+            windowTitleMatch: existingConfig?.windowTitleMatch || null,
+            displayLabel: existingConfig?.displayLabel || null,
+          },
+        }),
+      });
+    },
+    onSuccess: (_data, vars) => {
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings', vars.meetingId] });
     },
   });
 
@@ -373,6 +413,7 @@ export function LiveMeetings() {
       joinMode: 'teams_web_auth' | 'teams_desktop_app';
       alarmLeadMinutes: number;
       postDisclosure: boolean;
+      enableScreenShareApproval?: boolean;
     }) => {
       return apiFetch('/api/atlas/live-meetings', {
         method: 'POST',
@@ -567,6 +608,7 @@ export function LiveMeetings() {
       joinMode: preferredJoinMode,
       alarmLeadMinutes: 2,
       postDisclosure,
+      enableScreenShareApproval: Boolean(globalScreenShareAllowed && useScreenShareApproval),
     });
   };
 
@@ -777,6 +819,31 @@ export function LiveMeetings() {
                 />
                 Post disclosure note in chat
               </label>
+
+              <label
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  fontSize: 12,
+                  color: globalScreenShareAllowed ? '#1e40af' : '#94a3b8',
+                  cursor: globalScreenShareAllowed ? 'pointer' : 'not-allowed',
+                  fontWeight: 600,
+                }}
+                title={
+                  globalScreenShareAllowed
+                    ? 'When selected, Bot-attended meetings seek your approval before sharing screen; when deselected, Bot politely replies it has no approval to share screen.'
+                    : 'Screen-sharing approval is disabled in Bot Interaction Guidelines.'
+                }
+              >
+                <input
+                  type="checkbox"
+                  disabled={!globalScreenShareAllowed}
+                  checked={Boolean(globalScreenShareAllowed && useScreenShareApproval)}
+                  onChange={(e) => setUseScreenShareApproval(e.target.checked)}
+                />
+                Use screen-sharing approval
+              </label>
             </div>
           </div>
 
@@ -960,6 +1027,9 @@ export function LiveMeetings() {
                               joinMode: preferredJoinMode,
                               interactionModeOverride: preferredInteractionOverride,
                               postDisclosure,
+                              enableScreenShareApproval: isScheduled
+                                ? false
+                                : Boolean(globalScreenShareAllowed && useScreenShareApproval),
                             });
                           }}
                         >
@@ -978,33 +1048,76 @@ export function LiveMeetings() {
                           const pts = Array.isArray(m.meetingTalkingPoints) ? m.meetingTalkingPoints : [];
                           const covered = pts.filter((p) => p.status === 'covered').length;
                           const hasScript = pts.length > 0 || Boolean(m.meetingScriptNotes);
-                          const hasShare = Boolean(m.screenShareConfig?.enabled);
+                          const isBotAttendingCard = isScheduled || isInCall;
+                          const hasShare = Boolean(isBotAttendingCard && globalScreenShareAllowed && m.screenShareConfig?.enabled);
                           return (
-                            <button
-                              type="button"
-                              className="btn btn-outline"
-                              style={{
-                                fontSize: 11,
-                                padding: '3px 8px',
-                                borderColor: hasScript || hasShare ? '#c65131' : undefined,
-                                color: hasScript || hasShare ? '#c65131' : undefined,
-                                background: hasScript || hasShare ? '#fff7ed' : undefined,
-                              }}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setScriptModalMeeting(m);
-                              }}
-                              title="Configure talking points and pre-selected screen-share file/window for this meeting"
-                            >
-                              <ClipboardList size={12} />
-                              {pts.length > 0
-                                ? `Points (${covered}/${pts.length})${hasShare ? ' • 🖥 Share' : ''}`
-                                : hasScript
-                                ? `Script Ready${hasShare ? ' • 🖥 Share' : ''}`
-                                : hasShare
-                                ? '🖥 Share Target Ready'
-                                : 'Script / Share Target'}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="btn btn-outline"
+                                style={{
+                                  fontSize: 11,
+                                  padding: '3px 8px',
+                                  borderColor: hasScript || hasShare ? '#c65131' : undefined,
+                                  color: hasScript || hasShare ? '#c65131' : undefined,
+                                  background: hasScript || hasShare ? '#fff7ed' : undefined,
+                                }}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setScriptModalMeeting(m);
+                                }}
+                                title="Configure talking points and pre-selected screen-share file/window for this meeting"
+                              >
+                                <ClipboardList size={12} />
+                                {pts.length > 0
+                                  ? `Points (${covered}/${pts.length})${hasShare ? ' • 🖥 Share' : ''}`
+                                  : hasScript
+                                  ? `Script Ready${hasShare ? ' • 🖥 Share' : ''}`
+                                  : hasShare
+                                  ? '🖥 Share Target Ready'
+                                  : 'Script / Share Target'}
+                              </button>
+
+                              {isBotAttendingCard && (
+                                <label
+                                  onClick={(e) => e.stopPropagation()}
+                                  style={{
+                                    display: 'inline-flex',
+                                    alignItems: 'center',
+                                    gap: 5,
+                                    fontSize: 11,
+                                    fontWeight: 600,
+                                    padding: '3px 8px',
+                                    borderRadius: 6,
+                                    border: `1px solid ${hasShare ? '#93c5fd' : '#cbd5e1'}`,
+                                    background: hasShare ? '#eff6ff' : '#f8fafc',
+                                    color: globalScreenShareAllowed ? (hasShare ? '#1d4ed8' : '#475569') : '#94a3b8',
+                                    cursor: globalScreenShareAllowed ? 'pointer' : 'not-allowed',
+                                  }}
+                                  title={
+                                    globalScreenShareAllowed
+                                      ? hasShare
+                                        ? 'Screen-sharing approval ACTIVE: Bot seeks your approval and replies "I have sought approval for sharing the screen."'
+                                        : 'Screen-sharing approval OFF: Bot replies "I do not have approval to share the screen."'
+                                      : 'Enable Screen-Sharing Approval in Bot Interaction Guidelines first.'
+                                  }
+                                >
+                                  <input
+                                    type="checkbox"
+                                    disabled={!globalScreenShareAllowed || toggleMeetingScreenShareMutation.isPending}
+                                    checked={hasShare}
+                                    onChange={(e) =>
+                                      toggleMeetingScreenShareMutation.mutate({
+                                        meetingId: m.id,
+                                        enabled: e.target.checked,
+                                        existingConfig: m.screenShareConfig,
+                                      })
+                                    }
+                                  />
+                                  <Monitor size={11} /> Screen-Share Approval
+                                </label>
+                              )}
+                            </>
                           );
                         })()}
                       </div>
@@ -1088,6 +1201,7 @@ export function LiveMeetings() {
                           newStatus: 'scheduled',
                           joinMode: preferredJoinMode,
                           postDisclosure,
+                          enableScreenShareApproval: Boolean(globalScreenShareAllowed && useScreenShareApproval),
                         })
                       }
                     >
@@ -1986,6 +2100,33 @@ export function LiveMeetings() {
               </label>
             </div>
 
+            <div className="field">
+              <label
+                style={{
+                  display: 'flex',
+                  alignItems: 'flex-start',
+                  gap: 8,
+                  fontSize: 13,
+                  cursor: globalScreenShareAllowed ? 'pointer' : 'not-allowed',
+                  color: globalScreenShareAllowed ? '#0f172a' : '#94a3b8',
+                }}
+              >
+                <input
+                  type="checkbox"
+                  style={{ marginTop: 3 }}
+                  disabled={!globalScreenShareAllowed}
+                  checked={Boolean(globalScreenShareAllowed && useScreenShareApproval)}
+                  onChange={(e) => setUseScreenShareApproval(e.target.checked)}
+                />
+                <span>
+                  Use screen-sharing approval for this Bot-attended meeting
+                  <span style={{ display: 'block', fontSize: 11.5, color: '#64748b', marginTop: 2 }}>
+                    If selected, the Bot seeks your approval and replies that it has sought approval for sharing the screen. If deselected, the Bot politely replies that it has no approval to share the screen.
+                  </span>
+                </span>
+              </label>
+            </div>
+
             <GoverningNote>
               Alarm fires 2 minutes before start. Joins via <strong>{botDisplayName}</strong> with microphone muted and camera off. Keep your workstation awake so the background companion can trigger the join.
             </GoverningNote>
@@ -2006,6 +2147,8 @@ export function LiveMeetings() {
         <MeetingTalkingPointsModal
           meetingId={scriptModalMeeting.id}
           meetingTitle={scriptModalMeeting.meetingTitle}
+          botStatus={scriptModalMeeting.botStatus}
+          globalScreenShareAllowed={globalScreenShareAllowed}
           initialNotes={scriptModalMeeting.meetingScriptNotes}
           initialPoints={scriptModalMeeting.meetingTalkingPoints}
           initialScreenShareConfig={scriptModalMeeting.screenShareConfig}
