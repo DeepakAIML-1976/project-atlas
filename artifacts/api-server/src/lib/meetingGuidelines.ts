@@ -94,9 +94,59 @@ const VALID_PROVIDERS = new Set<VoiceProvider>([
   "azure_neural_tts",
 ]);
 
-export function normalizeMeetingPolicy(raw: unknown): MeetingInteractionPolicy {
+export function extractFirstNameFromOwner(ownerName?: string | null, ownerEmail?: string | null): string {
+  const rawName = String(ownerName || "")
+    .replace(/'s\s+AI\s+Representative.*$/i, "")
+    .trim();
+  if (rawName && !rawName.includes("@")) {
+    const first = rawName.split(/\s+/)[0]?.trim();
+    if (first) return first.charAt(0).toUpperCase() + first.slice(1);
+  }
+  const email = String(ownerEmail || "").trim();
+  if (email.includes("@")) {
+    const local = email.split("@")[0] || "";
+    const first = local.split(/[._-]/)[0]?.trim();
+    if (first) return first.charAt(0).toUpperCase() + first.slice(1);
+  }
+  return "Deepak";
+}
+
+export function buildDefaultMeetingPolicyForUser(owner?: {
+  ownerName?: string | null;
+  ownerEmail?: string | null;
+}): MeetingInteractionPolicy {
+  const first = extractFirstNameFromOwner(owner?.ownerName, owner?.ownerEmail);
+  const fullName = String(owner?.ownerName || "")
+    .replace(/'s\s+AI\s+Representative.*$/i, "")
+    .trim();
+  const isDeepak = first.toLowerCase() === "deepak";
+
+  return {
+    ...DEFAULT_MEETING_INTERACTION_POLICY,
+    wakePhrases: isDeepak
+      ? [...DEFAULT_MEETING_INTERACTION_POLICY.wakePhrases]
+      : Array.from(
+          new Set(
+            [
+              first,
+              `Mr. ${first}`,
+              fullName && fullName.toLowerCase() !== first.toLowerCase() ? fullName : "",
+              "Piping SME",
+              `${first}'s opinion`,
+            ].filter(Boolean),
+          ),
+        ),
+    deferralMessage: `I've noted that question for ${first}'s direct confirmation right after this meeting.`,
+    customInstructions: `Be concise, engineering-first, and factual. Cite ASME B31.3 or verified 9-layer project records only when confirmed. Never commit to commercial terms, costs, or delivery dates without ${first}'s direct approval.`,
+  };
+}
+
+export function normalizeMeetingPolicy(
+  raw: unknown,
+  owner?: { ownerName?: string | null; ownerEmail?: string | null },
+): MeetingInteractionPolicy {
   const input = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
-  const def = DEFAULT_MEETING_INTERACTION_POLICY;
+  const def = owner ? buildDefaultMeetingPolicyForUser(owner) : DEFAULT_MEETING_INTERACTION_POLICY;
 
   const cleanList = (val: unknown, fallback: string[]): string[] => {
     if (Array.isArray(val)) {

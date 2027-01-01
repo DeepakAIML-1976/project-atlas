@@ -128,10 +128,87 @@ export async function processTeamsChatMessage(msg: IncomingTeamsMessage): Promis
     (workspaceOwnerEmail && senderNameLower && workspaceOwnerEmail.includes(senderNameLower.split(" ")[0]))
   );
 
-  // 1. IN-TEAMS APPROVAL COMMAND: Check if this is an approval command from the authorized owner
-  const isApprovalCommand = isFromOwner && /^\s*(?:approve|authorize|yes|proceed)\b/i.test(msg.messageText.trim());
+  // 1. IN-TEAMS APPROVAL COMMAND: Check if this is a Screen-Share or Draft approval command from the authorized owner
+  const trimmedMsg = msg.messageText.trim();
+  const isScreenShareDecisionCmd =
+    isFromOwner &&
+    /^\s*(?:approve\s+screen(?:\s*share)?|deny\s+screen(?:\s*share)?|stop\s+screen(?:\s*share)?|stop\s+sharing)\b/i.test(
+      trimmedMsg,
+    );
+
+  if (isScreenShareDecisionCmd) {
+    const { recordAuthenticatedScreenShareDecision } = await import("../screenShareService.js");
+    const liveMeetings = await db
+      .select()
+      .from(atlasLiveMeetingsTable)
+      .where(eq(atlasLiveMeetingsTable.workspaceId, workspaceId));
+    const activeSsMtg = liveMeetings.find(
+      (m) =>
+        (m.botStatus === "in_call" || m.botStatus === "scheduled") &&
+        (m.screenShareState?.status === "pending_approval" ||
+          m.screenShareState?.status === "approved" ||
+          m.screenShareState?.status === "active_sharing"),
+    );
+    if (activeSsMtg) {
+      const dec: "approved" | "denied" | "stop" = /^\s*approve/i.test(trimmedMsg)
+        ? "approved"
+        : /^\s*stop/i.test(trimmedMsg)
+          ? "stop"
+          : "denied";
+      const out = await recordAuthenticatedScreenShareDecision({
+        workspaceId,
+        liveMeetingId: activeSsMtg.id,
+        decision: dec,
+        via: "teams_chat",
+      });
+      const reply = out.ok
+        ? dec === "approved"
+          ? `✅ Screen Sharing Approved in "${activeSsMtg.meetingTitle}". Presenting window now.`
+          : dec === "stop"
+            ? `⏹ Screen Sharing Stopped in "${activeSsMtg.meetingTitle}".`
+            : `❌ Screen Sharing Declined in "${activeSsMtg.meetingTitle}".`
+        : `⚠️ ${out.error || "Unable to update screen-share state."}`;
+      return {
+        handled: true,
+        shouldReply: true,
+        replyText: reply,
+        knowledgeBaseMatched: true,
+        escalatedToInbox: false,
+      };
+    }
+  }
+
+  const isApprovalCommand = isFromOwner && /^\s*(?:approve|authorize|yes|proceed)\b/i.test(trimmedMsg);
 
   if (isApprovalCommand) {
+    // Also check if a pending screen-share approval exists when the owner simply replies "APPROVE"
+    const liveMeetings = await db
+      .select()
+      .from(atlasLiveMeetingsTable)
+      .where(eq(atlasLiveMeetingsTable.workspaceId, workspaceId));
+    const pendingSsMtg = liveMeetings.find(
+      (m) =>
+        (m.botStatus === "in_call" || m.botStatus === "scheduled") &&
+        m.screenShareState?.status === "pending_approval",
+    );
+    if (pendingSsMtg) {
+      const { recordAuthenticatedScreenShareDecision } = await import("../screenShareService.js");
+      const out = await recordAuthenticatedScreenShareDecision({
+        workspaceId,
+        liveMeetingId: pendingSsMtg.id,
+        decision: "approved",
+        via: "teams_chat",
+      });
+      if (out.ok) {
+        return {
+          handled: true,
+          shouldReply: true,
+          replyText: `✅ Screen Sharing Approved in "${pendingSsMtg.meetingTitle}". Presenting the authorized window now.`,
+          knowledgeBaseMatched: true,
+          escalatedToInbox: false,
+        };
+      }
+    }
     const idMatch = msg.messageText.match(/approve\s+([a-zA-Z0-9\-]+)/i);
     let targetDraft = null;
 

@@ -30,18 +30,18 @@ function escapeHtml(str: string): string {
     .replace(/"/g, "&quot;");
 }
 
-// GET screen-share multi-channel alert & Twilio phone-call settings
+// GET screen-share multi-channel alert & Twilio phone-call settings (isolated per workspace / user)
 router.get("/atlas/screen-share/alert-config", async (req, res): Promise<void> => {
   const ctx = await workspaceContext(req, res);
   if (!ctx) return;
-  res.json({ config: getSafeScreenShareAlertConfig() });
+  res.json({ config: getSafeScreenShareAlertConfig(ctx.workspaceId, ctx.ownerEmail) });
 });
 
-// PUT update screen-share multi-channel alert & Twilio phone-call settings
+// PUT update screen-share multi-channel alert & Twilio phone-call settings (isolated per workspace / user)
 router.put("/atlas/screen-share/alert-config", async (req, res): Promise<void> => {
   const ctx = await workspaceContext(req, res);
   if (!ctx) return;
-  const updated = saveScreenShareAlertConfig(req.body || {});
+  const updated = saveScreenShareAlertConfig(req.body || {}, ctx.workspaceId, ctx.ownerEmail);
   res.json({ ok: true, config: updated });
 });
 
@@ -159,7 +159,8 @@ router.post("/atlas/screen-share/test-alert", async (req, res): Promise<void> =>
     workspaceId: ctx.workspaceId,
     liveMeetingId: anyMeeting.id,
     requestedBy: "Test Meeting Participant",
-    requestText: "Deepak, can you share the Project 5884 drawing on screen?",
+    requestText: `${ctx.ownerName.split(" ")[0] || "Team"}, can you share the project drawing on screen?`,
+    awaitAlerts: true,
   });
 
   if (restoreNull) {
@@ -173,6 +174,7 @@ router.post("/atlas/screen-share/test-alert", async (req, res): Promise<void> =>
     ok: created.created,
     requestId: created.requestId,
     alertSummary: created.alertSummary || [],
+    channelErrors: created.channelErrors || [],
     expiresAt: created.expiresAt,
   });
 });

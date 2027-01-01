@@ -15,8 +15,10 @@ import {
 import { normalizeMeetingPolicy } from "./meetingGuidelines.js";
 import { decryptCredential, encryptCredential } from "./authCrypto.js";
 import { sendOutlookDesktopEmail } from "./integrations/outlookDesktop.js";
-import { sendOutlookEmailViaGraph } from "./integrations/msGraph.js";
+import { getDelegatedTeamsToken, getWorkspaceValidGraphToken, sendOutlookEmailViaGraph } from "./integrations/msGraph.js";
 import { logger } from "./logger.js";
+
+const PRIMARY_DEFAULT_WORKSPACE_ID = "1a39970a-abf0-48c3-8b89-08b669e80bbe";
 
 export const SCREEN_SHARE_APPROVAL_TIMEOUT_MS = 3 * 60 * 1000; // 3 minutes
 
@@ -27,6 +29,8 @@ export interface StoredScreenShareAlertConfig {
   ownerEmail: string;
   ownerPhone: string;
   enableEmailAlert: boolean;
+  enableTeamsAlert: boolean;
+  teamsWebhookUrl?: string;
   enableWorkstationChime: boolean;
   enableTwilioVoiceCall: boolean;
   enableTwilioSms: boolean;
@@ -43,6 +47,8 @@ export interface SafeScreenShareAlertConfig {
   ownerEmail: string;
   ownerPhone: string;
   enableEmailAlert: boolean;
+  enableTeamsAlert: boolean;
+  teamsWebhookUrl: string;
   enableWorkstationChime: boolean;
   enableTwilioVoiceCall: boolean;
   enableTwilioSms: boolean;
@@ -56,28 +62,71 @@ export interface SafeScreenShareAlertConfig {
   configPath: string;
 }
 
+function normalizeE164Phone(raw?: string | null): string {
+  const s = String(raw || "").trim().replace(/^whatsapp:/i, "").trim();
+  if (!s) return "";
+  const digitsAndPlus = s.replace(/[\s\-().]/g, "");
+  if (!digitsAndPlus) return "";
+  if (digitsAndPlus.startsWith("+")) return digitsAndPlus;
+  // Auto-normalize 10-digit Indian mobile numbers if entered without +91
+  if (/^[6-9]\d{9}$/.test(digitsAndPlus)) return `+91${digitsAndPlus}`;
+  if (/^91[6-9]\d{9}$/.test(digitsAndPlus)) return `+${digitsAndPlus}`;
+  return `+${digitsAndPlus}`;
+}
+
+function formatFriendlyTwilioError(channel: string, code: number | string | undefined, rawMessage: string, fromVal: string): string {
+  const numCode = Number(code);
+  if (numCode === 21212 || numCode === 21659 || numCode === 21606) {
+    return `${channel}: Twilio From number (${fromVal}) is not an active voice/SMS number on your Twilio account (Error ${numCode}). In Twilio Console → Phone Numbers → Manage → Active numbers, claim/verify an active Trial Phone Number and paste it into "Twilio Caller / SMS Number".`;
+  }
+  if (numCode === 63007) {
+    return `${channel}: WhatsApp Sender (${fromVal}) is not a valid Twilio WhatsApp channel (Error 63007). Set "Twilio WhatsApp Sender" to whatsapp:+14155238886 and send your Twilio WhatsApp Sandbox "join <code>" message to +1 415 523 8886 on WhatsApp.`;
+  }
+  if (numCode === 21215) {
+    return `${channel}: Outbound calling to this country is disabled on your Twilio account (Error 21215). Enable India (+91) in Twilio Console → Voice → Settings → Geo Permissions.`;
+  }
+  if (numCode === 21608 || numCode === 21219) {
+    return `${channel}: Trial account requires verifying recipient phone number in Twilio Console → Phone Numbers → Verified Caller IDs (Error ${numCode}).`;
+  }
+  if (numCode === 20003) {
+    return `${channel}: Twilio authentication failed (Error 20003). Check your Twilio Account SID and re-save your current Auth Token from Twilio Console.`;
+  }
+  return `${channel}: Twilio error${numCode ? ` ${numCode}` : ""} — ${rawMessage || "Request rejected by Twilio"}`;
+}
+
 // Ephemeral in-memory map of requestId -> rawToken on the originating workstation so it can poll the Cloud Relay
 const localActiveRequestTokens = new Map<string, string>();
 
-export function getScreenShareAlertConfigPath(): string {
+export function getScreenShareAlertConfigPath(workspaceId?: string): string {
+  const suffix =
+    workspaceId && workspaceId !== PRIMARY_DEFAULT_WORKSPACE_ID && workspaceId !== "default"
+      ? `.${workspaceId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`
+      : "";
+  const fileName = `screen-share-alerts${suffix}.json`;
+
   if (process.env.ATLAS_SCREEN_SHARE_CONFIG_PATH) {
-    return process.env.ATLAS_SCREEN_SHARE_CONFIG_PATH;
+    if (!suffix) return process.env.ATLAS_SCREEN_SHARE_CONFIG_PATH;
+    const customDir = path.dirname(process.env.ATLAS_SCREEN_SHARE_CONFIG_PATH);
+    return path.join(customDir, fileName);
   }
   if (process.env.ATLAS_LOCAL_DB_DIR && process.env.ATLAS_LOCAL_DB_DIR !== "memory://") {
-    return path.join(path.dirname(process.env.ATLAS_LOCAL_DB_DIR), "screen-share-alerts.json");
+    return path.join(path.dirname(process.env.ATLAS_LOCAL_DB_DIR), fileName);
   }
   const baseDir =
     process.env.APPDATA ||
     process.env.LOCALAPPDATA ||
     path.join(os.homedir(), ".project-atlas");
-  return path.join(baseDir, "@workspace", "atlas-desktop", "screen-share-alerts.json");
+  return path.join(baseDir, "@workspace", "atlas-desktop", fileName);
 }
 
-function readStoredAlertConfig(): StoredScreenShareAlertConfig {
+function readStoredAlertConfig(workspaceId?: string, defaultOwnerEmail?: string): StoredScreenShareAlertConfig {
+  const fallbackEmail = (defaultOwnerEmail || "deepak.paranjape@kentplc.com").trim();
   const defaults: StoredScreenShareAlertConfig = {
-    ownerEmail: "deepak.paranjape@kentplc.com",
+    ownerEmail: fallbackEmail,
     ownerPhone: process.env.TWILIO_OWNER_PHONE || "",
     enableEmailAlert: true,
+    enableTeamsAlert: true,
+    teamsWebhookUrl: process.env.TEAMS_WEBHOOK_URL || "",
     enableWorkstationChime: true,
     enableTwilioVoiceCall: Boolean(process.env.TWILIO_ACCOUNT_SID),
     enableTwilioSms: Boolean(process.env.TWILIO_ACCOUNT_SID),
@@ -91,12 +140,13 @@ function readStoredAlertConfig(): StoredScreenShareAlertConfig {
   };
 
   try {
-    const p = getScreenShareAlertConfigPath();
+    const p = getScreenShareAlertConfigPath(workspaceId);
     if (!fs.existsSync(p)) return defaults;
     const parsed = JSON.parse(fs.readFileSync(p, "utf8")) as Partial<StoredScreenShareAlertConfig>;
     return {
       ...defaults,
       ...parsed,
+      enableTeamsAlert: parsed.enableTeamsAlert !== undefined ? Boolean(parsed.enableTeamsAlert) : true,
       cloudRelayBaseUrl: (parsed.cloudRelayBaseUrl || defaults.cloudRelayBaseUrl).replace(/\/$/, ""),
     };
   } catch {
@@ -123,13 +173,15 @@ function maskToken(val: string | null): string | null {
   return `${val.slice(0, 4)}••••${val.slice(-4)}`;
 }
 
-export function getSafeScreenShareAlertConfig(): SafeScreenShareAlertConfig {
-  const cfg = readStoredAlertConfig();
+export function getSafeScreenShareAlertConfig(workspaceId?: string, defaultOwnerEmail?: string): SafeScreenShareAlertConfig {
+  const cfg = readStoredAlertConfig(workspaceId, defaultOwnerEmail);
   const tok = resolveTwilioAuthToken(cfg);
   return {
-    ownerEmail: cfg.ownerEmail || "deepak.paranjape@kentplc.com",
+    ownerEmail: cfg.ownerEmail || defaultOwnerEmail || "deepak.paranjape@kentplc.com",
     ownerPhone: cfg.ownerPhone || "",
     enableEmailAlert: cfg.enableEmailAlert !== false,
+    enableTeamsAlert: cfg.enableTeamsAlert !== false,
+    teamsWebhookUrl: cfg.teamsWebhookUrl || "",
     enableWorkstationChime: cfg.enableWorkstationChime !== false,
     enableTwilioVoiceCall: Boolean(cfg.enableTwilioVoiceCall),
     enableTwilioSms: Boolean(cfg.enableTwilioSms),
@@ -140,21 +192,40 @@ export function getSafeScreenShareAlertConfig(): SafeScreenShareAlertConfig {
     twilioFromPhone: cfg.twilioFromPhone || "",
     twilioWhatsappFrom: cfg.twilioWhatsappFrom || "whatsapp:+14155238886",
     cloudRelayBaseUrl: cfg.cloudRelayBaseUrl || "https://digital-twin-suite.onrender.com",
-    configPath: getScreenShareAlertConfigPath(),
+    configPath: getScreenShareAlertConfigPath(workspaceId),
   };
 }
 
-export function saveScreenShareAlertConfig(patch: Record<string, any>): SafeScreenShareAlertConfig {
-  const existing = readStoredAlertConfig();
+export function saveScreenShareAlertConfig(
+  patch: Record<string, any>,
+  workspaceId?: string,
+  defaultOwnerEmail?: string,
+): SafeScreenShareAlertConfig {
+  const existing = readStoredAlertConfig(workspaceId, defaultOwnerEmail);
+  const rawWaFrom =
+    typeof patch.twilioWhatsappFrom === "string" && patch.twilioWhatsappFrom.trim()
+      ? patch.twilioWhatsappFrom.trim()
+      : existing.twilioWhatsappFrom || "whatsapp:+14155238886";
+  const normalizedWaFrom = rawWaFrom.toLowerCase().startsWith("whatsapp:")
+    ? `whatsapp:${normalizeE164Phone(rawWaFrom)}`
+    : `whatsapp:${normalizeE164Phone(rawWaFrom)}`;
+
   const next: StoredScreenShareAlertConfig = {
     ...existing,
     ownerEmail:
       typeof patch.ownerEmail === "string" && patch.ownerEmail.trim()
         ? patch.ownerEmail.trim()
         : existing.ownerEmail,
-    ownerPhone: typeof patch.ownerPhone === "string" ? patch.ownerPhone.trim() : existing.ownerPhone,
+    ownerPhone:
+      typeof patch.ownerPhone === "string"
+        ? normalizeE164Phone(patch.ownerPhone)
+        : normalizeE164Phone(existing.ownerPhone),
     enableEmailAlert:
       patch.enableEmailAlert !== undefined ? Boolean(patch.enableEmailAlert) : existing.enableEmailAlert,
+    enableTeamsAlert:
+      patch.enableTeamsAlert !== undefined ? Boolean(patch.enableTeamsAlert) : existing.enableTeamsAlert !== false,
+    teamsWebhookUrl:
+      typeof patch.teamsWebhookUrl === "string" ? patch.teamsWebhookUrl.trim() : existing.teamsWebhookUrl || "",
     enableWorkstationChime:
       patch.enableWorkstationChime !== undefined
         ? Boolean(patch.enableWorkstationChime)
@@ -172,11 +243,10 @@ export function saveScreenShareAlertConfig(patch: Record<string, any>): SafeScre
     twilioAccountSid:
       typeof patch.twilioAccountSid === "string" ? patch.twilioAccountSid.trim() : existing.twilioAccountSid,
     twilioFromPhone:
-      typeof patch.twilioFromPhone === "string" ? patch.twilioFromPhone.trim() : existing.twilioFromPhone,
-    twilioWhatsappFrom:
-      typeof patch.twilioWhatsappFrom === "string" && patch.twilioWhatsappFrom.trim()
-        ? patch.twilioWhatsappFrom.trim()
-        : existing.twilioWhatsappFrom,
+      typeof patch.twilioFromPhone === "string"
+        ? normalizeE164Phone(patch.twilioFromPhone)
+        : normalizeE164Phone(existing.twilioFromPhone),
+    twilioWhatsappFrom: normalizedWaFrom || "whatsapp:+14155238886",
     cloudRelayBaseUrl:
       typeof patch.cloudRelayBaseUrl === "string" && patch.cloudRelayBaseUrl.trim()
         ? patch.cloudRelayBaseUrl.trim().replace(/\/$/, "")
@@ -191,10 +261,10 @@ export function saveScreenShareAlertConfig(patch: Record<string, any>): SafeScre
     }
   }
 
-  const filePath = getScreenShareAlertConfigPath();
+  const filePath = getScreenShareAlertConfigPath(workspaceId);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(next, null, 2), "utf8");
-  return getSafeScreenShareAlertConfig();
+  return getSafeScreenShareAlertConfig(workspaceId, defaultOwnerEmail);
 }
 
 export function normalizeScreenShareConfig(raw: unknown): MeetingScreenShareConfig | null {
@@ -315,8 +385,327 @@ $ErrorActionPreference = "SilentlyContinue"
   }
 }
 
+/**
+ * Sends an immediate Microsoft Teams approval message to the Bot User (ownerEmail) via:
+ * 1) Teams Incoming Webhook / Power Automate Workflow URL (if configured),
+ * 2) Microsoft Graph 1:1 self-chat API (if OAuth/Graph token is connected), or
+ * 3) Native Windows Desktop ms-teams.exe private Self-Chat ("<Owner> (You)") deep-link UIA automation
+ *    (strictly targeting the Main Teams Hub Window and NEVER the active Meeting Call Window).
+ */
+async function dispatchTeamsScreenShareAlert(params: {
+  workspaceId: string;
+  ownerEmail: string;
+  ownerFirstName: string;
+  webhookUrl?: string;
+  meetingTitle: string;
+  requestedBy: string;
+  requestText: string;
+  targetLabel: string;
+  approveUrl: string;
+  denyUrl: string;
+  stopUrl: string;
+}): Promise<{ delivered: boolean; channelTag?: string; error?: string }> {
+  const {
+    workspaceId,
+    ownerEmail,
+    ownerFirstName,
+    webhookUrl,
+    meetingTitle,
+    requestedBy,
+    requestText,
+    targetLabel,
+    approveUrl,
+    denyUrl,
+    stopUrl,
+  } = params;
+
+  const plainMessage = [
+    `🔔 [Project Atlas Screen-Share Approval — ${meetingTitle}]`,
+    `${requestedBy} asked: "${requestText}"`,
+    `Window/File to share (Full Desktop & Outlook blocked): ${targetLabel}`,
+    `✅ APPROVE (3-min window): ${approveUrl}`,
+    `❌ DENY: ${denyUrl}`,
+    `⏹ STOP SHARING: ${stopUrl}`,
+    `(You can also reply "APPROVE SCREEN" or "DENY SCREEN" in Teams.)`,
+  ].join("  |  ");
+
+  // 1. Teams Webhook / Power Automate Workflow URL
+  const cleanWebhook = (webhookUrl || process.env.TEAMS_WEBHOOK_URL || "").trim();
+  if (cleanWebhook) {
+    try {
+      const cardPayload = {
+        type: "message",
+        text: plainMessage,
+        attachments: [
+          {
+            contentType: "application/vnd.microsoft.card.adaptive",
+            content: {
+              $schema: "http://adaptivecards.io/schemas/adaptive-card.json",
+              type: "AdaptiveCard",
+              version: "1.4",
+              body: [
+                {
+                  type: "TextBlock",
+                  text: `🖥 Screen-Share Approval Requested — ${meetingTitle}`,
+                  weight: "Bolder",
+                  size: "Medium",
+                },
+                {
+                  type: "TextBlock",
+                  text: `**${requestedBy}** asked: *"${requestText}"*`,
+                  wrap: true,
+                },
+                {
+                  type: "TextBlock",
+                  text: `**Target Window/File:** ${targetLabel} (Expires in 3 mins)`,
+                  wrap: true,
+                },
+              ],
+              actions: [
+                { type: "Action.OpenUrl", title: "✅ APPROVE & SHARE", url: approveUrl },
+                { type: "Action.OpenUrl", title: "❌ DENY", url: denyUrl },
+                { type: "Action.OpenUrl", title: "⏹ STOP SHARING", url: stopUrl },
+              ],
+            },
+          },
+        ],
+      };
+      const whRes = await fetch(cleanWebhook, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(cardPayload),
+        signal: AbortSignal.timeout(6000),
+      });
+      if (whRes.ok) {
+        return { delivered: true, channelTag: `teams_webhook:${ownerEmail}` };
+      }
+    } catch (err: any) {
+      logger.warn({ err: err?.message }, "Teams webhook screen-share alert warning");
+    }
+  }
+
+  // 2. Microsoft Graph API Direct 1:1 Self-Chat
+  try {
+    const wsGraph = await getWorkspaceValidGraphToken(workspaceId);
+    const graphToken = wsGraph.accessToken || (await getDelegatedTeamsToken());
+    if (graphToken) {
+      const meRes = await fetch("https://graph.microsoft.com/v1.0/me", {
+        headers: { Authorization: `Bearer ${graphToken}` },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (meRes.ok) {
+        const me = (await meRes.json()) as { id?: string };
+        if (me?.id) {
+          // Find or send to user's self/1:1 chat in Teams
+          const chatsRes = await fetch("https://graph.microsoft.com/v1.0/me/chats?$top=15", {
+            headers: { Authorization: `Bearer ${graphToken}` },
+            signal: AbortSignal.timeout(5000),
+          });
+          if (chatsRes.ok) {
+            const chatsData = (await chatsRes.json()) as { value?: Array<{ id: string; chatType?: string }> };
+            const selfOrFirst =
+              (chatsData.value || []).find((c) => c.chatType === "oneOnOne") || (chatsData.value || [])[0];
+            if (selfOrFirst?.id) {
+              const htmlMsg = `<div><b>🖥 Project Atlas Screen-Share Approval (${escapeHtml(meetingTitle)})</b><br/><b>${escapeHtml(requestedBy)}</b> asked: <i>"${escapeHtml(requestText)}"</i><br/>Target Window/File: <b>${escapeHtml(targetLabel)}</b><br/><a href="${escapeHtml(approveUrl)}">✅ APPROVE &amp; SHARE WINDOW</a> &nbsp;|&nbsp; <a href="${escapeHtml(denyUrl)}">❌ DENY</a> &nbsp;|&nbsp; <a href="${escapeHtml(stopUrl)}">⏹ STOP SHARING</a></div>`;
+              const postRes = await fetch(
+                `https://graph.microsoft.com/v1.0/chats/${encodeURIComponent(selfOrFirst.id)}/messages`,
+                {
+                  method: "POST",
+                  headers: {
+                    Authorization: `Bearer ${graphToken}`,
+                    "Content-Type": "application/json",
+                  },
+                  body: JSON.stringify({ body: { contentType: "html", content: htmlMsg } }),
+                  signal: AbortSignal.timeout(5000),
+                },
+              );
+              if (postRes.ok) {
+                return { delivered: true, channelTag: `teams_graph_dm:${ownerEmail}` };
+              }
+            }
+          }
+        }
+      }
+    }
+  } catch (err: any) {
+    logger.debug({ err: err?.message }, "Teams Graph DM fallback to native desktop");
+  }
+
+  // 3. Native Windows Workstation ms-teams.exe Private Self-Chat ("<Owner> (You)") via msteams: deep-link + UIA
+  if (process.platform === "win32" && process.env.NODE_ENV !== "test" && process.env.ATLAS_SKIP_CHIME !== "1") {
+    const ps = String.raw`
+$ErrorActionPreference = "SilentlyContinue"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$ownerEmail = $env:ATLAS_TEAMS_OWNER_EMAIL
+$ownerFirst = $env:ATLAS_TEAMS_OWNER_FIRST
+$msgText    = $env:ATLAS_TEAMS_ALERT_MSG
+
+$teamsProcs = Get-Process -Name "ms-teams","Teams" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
+if (-not $teamsProcs) {
+  Write-Output '{"sent":false,"reason":"Microsoft Teams desktop app is not running on this workstation."}'
+  exit 0
+}
+
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public class AtlasTeamsSelfDmWin32 {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+}
+"@
+
+$prevHwnd = [AtlasTeamsSelfDmWin32]::GetForegroundWindow()
+
+# Trigger Microsoft Teams official self-chat deep-link (opens "<Owner> (You)" in the Main Teams Hub Window, NOT the Meeting Call Window!)
+Start-Process "msteams:/l/chat/0/0?users=$([uri]::EscapeDataString($ownerEmail))" | Out-Null
+Start-Sleep -Milliseconds 1800
+
+$root = [System.Windows.Automation.AutomationElement]::RootElement
+$winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)
+$btnCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Button)
+$editCond = New-Object System.Windows.Automation.OrCondition(
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Edit)),
+  (New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Document))
+)
+
+$hubWin = $null
+$allWins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+foreach ($w in $allWins) {
+  $wn = ""; $wpid = 0
+  try { $wn = [string]$w.Current.Name; $wpid = [int]$w.Current.ProcessId } catch { continue }
+  $p = Get-Process -Id $wpid -ErrorAction SilentlyContinue
+  if (-not $p -or $p.ProcessName -notmatch "^(ms-teams|Teams)$") { continue }
+
+  # Strictly skip any active Meeting Call Window (which has a Leave / Hang up toolbar button) unless title explicitly says Chat | Microsoft Teams
+  $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+  $hasLeaveCallBtn = $false
+  foreach ($b in $btns) {
+    $bn = ""; $ba = ""
+    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+    if ($ba -match "hangup|leave" -or $bn -match "^(Leave|Hang up)(\s|$|\()") {
+      $hasLeaveCallBtn = $true
+      break
+    }
+  }
+  if (-not $hasLeaveCallBtn -or $wn -match "^Chat\s*\|") {
+    $hubWin = $w
+    if ($wn -match "^Chat\s*\|" -or $wn -match "\(You\)") { break }
+  }
+}
+
+if (-not $hubWin) {
+  Write-Output '{"sent":false,"reason":"Main Teams Chat Hub window not found (call window safely skipped)."}'
+  exit 0
+}
+
+$hwnd = [IntPtr]$hubWin.Current.NativeWindowHandle
+[AtlasTeamsSelfDmWin32]::ShowWindow($hwnd, 9) | Out-Null
+[AtlasTeamsSelfDmWin32]::SetForegroundWindow($hwnd) | Out-Null
+Start-Sleep -Milliseconds 500
+
+# Safety guard: ensure this window does not have "Meeting chat" side-pane targeted
+$composeBox = $null
+$edits = $hubWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+foreach ($ed in $edits) {
+  $en = ""; $ea = ""
+  try { $en = [string]$ed.Current.Name; $ea = [string]$ed.Current.AutomationId } catch { continue }
+  if ($en -match "(?i)(Type a message|Type a new message|new-messages|ckeditor)" -or $ea -match "(?i)(new-message|ckeditor|compose)") {
+    $composeBox = $ed
+    break
+  }
+}
+
+if (-not $composeBox) {
+  if ($prevHwnd -ne [IntPtr]::Zero) { [AtlasTeamsSelfDmWin32]::SetForegroundWindow($prevHwnd) | Out-Null }
+  Write-Output '{"sent":false,"reason":"Teams self-chat compose box not ready yet."}'
+  exit 0
+}
+
+$savedClip = $null
+try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $savedClip = [System.Windows.Forms.Clipboard]::GetText() } } catch { }
+
+try { $composeBox.SetFocus() } catch { }
+Start-Sleep -Milliseconds 200
+[System.Windows.Forms.Clipboard]::SetText($msgText)
+[System.Windows.Forms.SendKeys]::SendWait("^v")
+Start-Sleep -Milliseconds 250
+[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+Start-Sleep -Milliseconds 350
+
+try {
+  if ($null -ne $savedClip) { [System.Windows.Forms.Clipboard]::SetText($savedClip) }
+} catch { }
+
+if ($prevHwnd -ne [IntPtr]::Zero -and $prevHwnd -ne $hwnd) {
+  [AtlasTeamsSelfDmWin32]::SetForegroundWindow($prevHwnd) | Out-Null
+}
+
+Write-Output '{"sent":true,"channel":"teams_desktop_self_chat"}'
+`;
+    const desktopRes = await new Promise<{ sent: boolean; reason?: string }>((resolve) => {
+      const encoded = Buffer.from(ps, "utf16le").toString("base64");
+      const child = spawn(
+        "powershell.exe",
+        ["-NoProfile", "-STA", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", encoded],
+        {
+          windowsHide: true,
+          env: {
+            ...process.env,
+            ATLAS_TEAMS_OWNER_EMAIL: ownerEmail,
+            ATLAS_TEAMS_OWNER_FIRST: ownerFirstName,
+            ATLAS_TEAMS_ALERT_MSG: plainMessage,
+          },
+        },
+      );
+      let out = "";
+      const timer = setTimeout(() => {
+        try { child.kill(); } catch {}
+        resolve({ sent: false, reason: "Teams desktop self-chat timed out" });
+      }, 12000);
+      child.stdout.on("data", (d) => (out += d.toString("utf8")));
+      child.on("close", () => {
+        clearTimeout(timer);
+        try {
+          const lastJsonLine = out
+            .trim()
+            .split(/\r?\n/)
+            .reverse()
+            .find((l) => l.trim().startsWith("{"));
+          const parsed = lastJsonLine ? JSON.parse(lastJsonLine) : { sent: false };
+          resolve({ sent: Boolean(parsed.sent), reason: parsed.reason });
+        } catch {
+          resolve({ sent: false, reason: "Could not parse Teams desktop response" });
+        }
+      });
+      child.on("error", (e) => {
+        clearTimeout(timer);
+        resolve({ sent: false, reason: e?.message });
+      });
+    });
+
+    if (desktopRes.sent) {
+      return { delivered: true, channelTag: `teams_desktop_dm:${ownerEmail}` };
+    }
+    return {
+      delivered: false,
+      error: `Microsoft Teams Message: ${desktopRes.reason || "Ensure Microsoft Teams is open (or paste a Teams Webhook URL)."}`,
+    };
+  }
+
+  return {
+    delivered: false,
+    error: "Microsoft Teams Message: Connect MS Graph OAuth, open Teams Desktop on workstation, or paste a Teams Incoming Webhook URL.",
+  };
+}
+
 async function dispatchTwilioAlerts(params: {
   cfg: StoredScreenShareAlertConfig;
+  ownerFirstName: string;
   requestId: string;
   rawToken: string;
   meetingTitle: string;
@@ -324,48 +713,67 @@ async function dispatchTwilioAlerts(params: {
   targetLabel: string;
   approveUrl: string;
   denyUrl: string;
-}): Promise<string[]> {
-  const { cfg, requestId, rawToken, meetingTitle, requestedBy, targetLabel, approveUrl, denyUrl } = params;
-  const summary: string[] = [];
+}): Promise<{ delivered: string[]; errors: string[] }> {
+  const { cfg, ownerFirstName, requestId, rawToken, meetingTitle, requestedBy, targetLabel, approveUrl, denyUrl } = params;
+  const delivered: string[] = [];
+  const errors: string[] = [];
   const sid = (cfg.twilioAccountSid || "").trim();
   const authToken = resolveTwilioAuthToken(cfg);
-  const toPhone = (cfg.ownerPhone || "").trim();
+  const toPhone = normalizeE164Phone(cfg.ownerPhone);
+  const fromPhone = normalizeE164Phone(cfg.twilioFromPhone);
+
+  const anyTwilioEnabled = Boolean(cfg.enableTwilioVoiceCall || cfg.enableTwilioSms || cfg.enableTwilioWhatsapp);
+  if (!anyTwilioEnabled) {
+    return { delivered, errors };
+  }
 
   if (!sid || !authToken || !toPhone) {
-    return summary;
+    const missing = [
+      !sid ? "Twilio Account SID" : null,
+      !authToken ? "Twilio Auth Token" : null,
+      !toPhone ? "Your Mobile Number (+E.164)" : null,
+    ].filter(Boolean);
+    errors.push(`Twilio: Missing ${missing.join(", ")}.`);
+    return { delivered, errors };
   }
 
   const authHeader = "Basic " + Buffer.from(`${sid}:${authToken}`).toString("base64");
   const relayBase = (cfg.cloudRelayBaseUrl || "https://digital-twin-suite.onrender.com").replace(/\/$/, "");
 
   // 1. Outbound Automated Voice Call (Press 1 to Approve, Press 2 to Deny)
-  if (cfg.enableTwilioVoiceCall && cfg.twilioFromPhone) {
-    try {
-      const gatherUrl = `${relayBase}/api/atlas/screen-share/twilio-gather?requestId=${encodeURIComponent(requestId)}&token=${encodeURIComponent(rawToken)}`;
-      const twiml = `<Response><Gather numDigits="1" timeout="18" action="${escapeXml(gatherUrl)}" method="POST"><Say voice="Polly.Matthew">Project Atlas urgent meeting alert for Deepak. ${escapeXml(requestedBy)} in the meeting ${escapeXml(meetingTitle)} has requested screen sharing of ${escapeXml(targetLabel)}. Press 1 to approve sharing this window now, or press 2 to deny.</Say></Gather><Say voice="Polly.Matthew">No keypad selection received. You may still approve within 3 minutes from your Outlook, WhatsApp, or SMS link.</Say></Response>`;
+  if (cfg.enableTwilioVoiceCall) {
+    if (!fromPhone) {
+      errors.push("Twilio Voice Call: Missing Twilio Caller / SMS Number.");
+    } else {
+      try {
+        const gatherUrl = `${relayBase}/api/atlas/screen-share/twilio-gather?requestId=${encodeURIComponent(requestId)}&token=${encodeURIComponent(rawToken)}`;
+        const twiml = `<Response><Gather numDigits="1" timeout="18" action="${escapeXml(gatherUrl)}" method="POST"><Say voice="Polly.Matthew">Project Atlas urgent meeting alert for ${escapeXml(ownerFirstName)}. ${escapeXml(requestedBy)} in the meeting ${escapeXml(meetingTitle)} has requested screen sharing of ${escapeXml(targetLabel)}. Press 1 to approve sharing this window now, or press 2 to deny.</Say></Gather><Say voice="Polly.Matthew">No keypad selection received. You may still approve within 3 minutes from your Teams, Outlook, WhatsApp, or SMS link.</Say></Response>`;
 
-      const body = new URLSearchParams({
-        To: toPhone,
-        From: cfg.twilioFromPhone.trim(),
-        Twiml: twiml,
-      });
+        const body = new URLSearchParams({
+          To: toPhone,
+          From: fromPhone,
+          Twiml: twiml,
+        });
 
-      const callRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`, {
-        method: "POST",
-        headers: {
-          Authorization: authHeader,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: body.toString(),
-      });
-      if (callRes.ok) {
-        summary.push(`twilio_call:${toPhone}`);
-      } else {
-        const errTxt = await callRes.text().catch(() => "");
-        logger.warn({ status: callRes.status, errTxt: errTxt.slice(0, 180) }, "Twilio voice call warning");
+        const callRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Calls.json`, {
+          method: "POST",
+          headers: {
+            Authorization: authHeader,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: body.toString(),
+        });
+        const callJson = (await callRes.json().catch(() => ({}))) as { code?: number; message?: string };
+        if (callRes.ok) {
+          delivered.push(`twilio_call:${toPhone}`);
+        } else {
+          const friendly = formatFriendlyTwilioError("Twilio Phone Call", callJson.code, callJson.message || `HTTP ${callRes.status}`, fromPhone);
+          errors.push(friendly);
+          logger.warn({ status: callRes.status, code: callJson.code, msg: callJson.message }, "Twilio voice call warning");
+        }
+      } catch (err: any) {
+        errors.push(`Twilio Phone Call: ${err?.message || "Network error contacting Twilio"}`);
       }
-    } catch (err: any) {
-      logger.warn({ err: err?.message }, "Twilio voice call error");
     }
   }
 
@@ -380,34 +788,43 @@ async function dispatchTwilioAlerts(params: {
   ].join("\n");
 
   // 2. Outbound SMS
-  if (cfg.enableTwilioSms && cfg.twilioFromPhone) {
-    try {
-      const smsParams = new URLSearchParams({
-        To: toPhone,
-        From: cfg.twilioFromPhone.trim(),
-        Body: msgBody,
-      });
-      const smsRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
-        method: "POST",
-        headers: {
-          Authorization: authHeader,
-          "Content-Type": "application/x-www-form-urlencoded",
-        },
-        body: smsParams.toString(),
-      });
-      if (smsRes.ok) summary.push(`twilio_sms:${toPhone}`);
-    } catch (err: any) {
-      logger.warn({ err: err?.message }, "Twilio SMS error");
+  if (cfg.enableTwilioSms) {
+    if (!fromPhone) {
+      errors.push("Twilio SMS: Missing Twilio Caller / SMS Number.");
+    } else {
+      try {
+        const smsParams = new URLSearchParams({
+          To: toPhone,
+          From: fromPhone,
+          Body: msgBody,
+        });
+        const smsRes = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(sid)}/Messages.json`, {
+          method: "POST",
+          headers: {
+            Authorization: authHeader,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: smsParams.toString(),
+        });
+        const smsJson = (await smsRes.json().catch(() => ({}))) as { code?: number; message?: string };
+        if (smsRes.ok) {
+          delivered.push(`twilio_sms:${toPhone}`);
+        } else {
+          errors.push(formatFriendlyTwilioError("Twilio SMS", smsJson.code, smsJson.message || `HTTP ${smsRes.status}`, fromPhone));
+        }
+      } catch (err: any) {
+        errors.push(`Twilio SMS: ${err?.message || "Network error"}`);
+      }
     }
   }
 
   // 3. Outbound WhatsApp Message
-  if (cfg.enableTwilioWhatsapp && cfg.twilioWhatsappFrom) {
+  if (cfg.enableTwilioWhatsapp) {
+    const rawWaSender = (cfg.twilioWhatsappFrom || "whatsapp:+14155238886").trim();
+    const waFromNum = normalizeE164Phone(rawWaSender);
+    const waFrom = waFromNum ? `whatsapp:${waFromNum}` : "whatsapp:+14155238886";
+    const waTo = `whatsapp:${toPhone}`;
     try {
-      const waTo = toPhone.startsWith("whatsapp:") ? toPhone : `whatsapp:${toPhone}`;
-      const waFrom = cfg.twilioWhatsappFrom.startsWith("whatsapp:")
-        ? cfg.twilioWhatsappFrom.trim()
-        : `whatsapp:${cfg.twilioWhatsappFrom.trim()}`;
       const waParams = new URLSearchParams({
         To: waTo,
         From: waFrom,
@@ -421,13 +838,18 @@ async function dispatchTwilioAlerts(params: {
         },
         body: waParams.toString(),
       });
-      if (waRes.ok) summary.push(`twilio_whatsapp:${waTo}`);
+      const waJson = (await waRes.json().catch(() => ({}))) as { code?: number; message?: string };
+      if (waRes.ok) {
+        delivered.push(`twilio_whatsapp:${waTo}`);
+      } else {
+        errors.push(formatFriendlyTwilioError("Twilio WhatsApp", waJson.code, waJson.message || `HTTP ${waRes.status}`, waFrom));
+      }
     } catch (err: any) {
-      logger.warn({ err: err?.message }, "Twilio WhatsApp error");
+      errors.push(`Twilio WhatsApp: ${err?.message || "Network error"}`);
     }
   }
 
-  return summary;
+  return { delivered, errors };
 }
 
 export function isMeetingAttendedByBot(botStatus?: string | null): boolean {
@@ -440,6 +862,7 @@ export async function initiateScreenShareApprovalRequest(params: {
   requestedBy: string;
   requestText: string;
   skipExternalAlerts?: boolean;
+  awaitAlerts?: boolean;
 }): Promise<{
   created: boolean;
   reason?: string;
@@ -448,6 +871,7 @@ export async function initiateScreenShareApprovalRequest(params: {
   targetLabel?: string;
   expiresAt?: string;
   alertSummary?: string[];
+  channelErrors?: string[];
 }> {
   const [meeting] = await db
     .select()
@@ -507,7 +931,15 @@ export async function initiateScreenShareApprovalRequest(params: {
 
   localActiveRequestTokens.set(requestId, rawToken);
 
-  const alertCfg = readStoredAlertConfig();
+  const wsOwnerEmail =
+    (prefRow?.ownerEmail && prefRow.ownerEmail.includes("@") ? prefRow.ownerEmail : null) ||
+    (meeting.botDisplayName && meeting.botDisplayName.includes("@") ? meeting.botDisplayName : null) ||
+    "deepak.paranjape@kentplc.com";
+  const ownerLocalPart = wsOwnerEmail.split("@")[0] || "Owner";
+  const ownerFirstRaw = ownerLocalPart.split(/[._-]/)[0] || "Owner";
+  const ownerFirstName = ownerFirstRaw.charAt(0).toUpperCase() + ownerFirstRaw.slice(1);
+
+  const alertCfg = readStoredAlertConfig(params.workspaceId, wsOwnerEmail);
   const relayBase = (alertCfg.cloudRelayBaseUrl || "https://digital-twin-suite.onrender.com").replace(/\/$/, "");
   const localPort = process.env.PORT || "48715";
   const localBase = `http://127.0.0.1:${localPort}`;
@@ -529,9 +961,10 @@ export async function initiateScreenShareApprovalRequest(params: {
     .onConflictDoNothing();
 
   const alertSummary: string[] = [];
+  const channelErrors: string[] = [];
 
   if (!params.skipExternalAlerts) {
-    // 1. Register pending approval token on Cloud Relay so Deepak can tap Approve on his phone over 4G/5G!
+    // 1. Register pending approval token on Cloud Relay so the owner can tap Approve on their phone over 4G/5G!
     let cloudRegistered = false;
     try {
       const regRes = await fetch(`${relayBase}/api/atlas/screen-share/relay/register`, {
@@ -568,9 +1001,11 @@ export async function initiateScreenShareApprovalRequest(params: {
       alertSummary.push("workstation_chime");
     }
 
+    const toEmail = (alertCfg.ownerEmail || wsOwnerEmail).trim();
+
     // 2. High-Importance Outlook Mobile Email (1-Click Approve / Deny / Stop Buttons)
-    if (alertCfg.enableEmailAlert !== false) {
-      const toEmail = (alertCfg.ownerEmail || "deepak.paranjape@kentplc.com").trim();
+    const runEmailAlert = async () => {
+      if (alertCfg.enableEmailAlert === false) return;
       const subject = `[URGENT APPROVAL] Screen-Share Request in "${meeting.meetingTitle}" (${targetLabel})`;
       const bodyText = [
         `Participant "${params.requestedBy}" requested screen sharing in "${meeting.meetingTitle}":`,
@@ -606,38 +1041,70 @@ export async function initiateScreenShareApprovalRequest(params: {
   </p>
 </div>`;
 
-      // Fire asynchronously so the live meeting voice/chat acknowledgement doesn't wait 5s on Outlook COM!
-      void (async () => {
-        try {
-          let sent = false;
-          if (process.platform === "win32") {
-            const olRes = await sendOutlookDesktopEmail({
-              toEmail,
-              subject,
-              bodyText,
-              bodyHtml,
-              accountEmail: toEmail,
-              highImportance: true,
-            });
-            sent = olRes.success;
-          }
-          if (!sent) {
-            await sendOutlookEmailViaGraph(params.workspaceId, {
-              toEmail,
-              subject,
-              bodyHtml,
-              bodyText,
-            }).catch(() => {});
-          }
-        } catch (e: any) {
-          logger.warn({ err: e?.message }, "Screen-share email alert dispatch warning");
+      try {
+        let sent = false;
+        let lastErr = "";
+        if (process.platform === "win32") {
+          const olRes = await sendOutlookDesktopEmail({
+            toEmail,
+            subject,
+            bodyText,
+            bodyHtml,
+            accountEmail: toEmail,
+            highImportance: true,
+          });
+          sent = olRes.success;
+          if (!sent && olRes.error) lastErr = olRes.error;
         }
-      })();
-      alertSummary.push(`outlook_email:${toEmail}`);
+        if (!sent) {
+          const gRes = await sendOutlookEmailViaGraph({
+            workspaceId: params.workspaceId,
+            toEmail,
+            subject,
+            bodyHtml,
+            bodyText,
+          });
+          sent = gRes.success;
+          if (!sent && gRes.error) lastErr = gRes.error;
+        }
+        if (sent) {
+          alertSummary.push(`outlook_email:${toEmail}`);
+        } else if (lastErr) {
+          channelErrors.push(`Outlook Email: ${lastErr}`);
+        }
+      } catch (e: any) {
+        channelErrors.push(`Outlook Email: ${e?.message || "Failed"}`);
+      }
+    };
 
-      // 3. Fire Twilio Voice Call + SMS + WhatsApp in parallel background
-      void dispatchTwilioAlerts({
+    // 3. Immediate Microsoft Teams Direct Approval Message to the Bot User (NEW!)
+    const runTeamsAlert = async () => {
+      if (alertCfg.enableTeamsAlert === false) return;
+      const tRes = await dispatchTeamsScreenShareAlert({
+        workspaceId: params.workspaceId,
+        ownerEmail: toEmail,
+        ownerFirstName,
+        webhookUrl: alertCfg.teamsWebhookUrl,
+        meetingTitle: meeting.meetingTitle,
+        requestedBy: params.requestedBy,
+        requestText: params.requestText,
+        targetLabel,
+        approveUrl,
+        denyUrl,
+        stopUrl,
+      });
+      if (tRes.delivered && tRes.channelTag) {
+        alertSummary.push(tRes.channelTag);
+      } else if (tRes.error) {
+        channelErrors.push(tRes.error);
+      }
+    };
+
+    // 4. Outbound Twilio Voice Call + SMS + WhatsApp (runs independently whether Email is on or off!)
+    const runTwilioAlert = async () => {
+      const twRes = await dispatchTwilioAlerts({
         cfg: alertCfg,
+        ownerFirstName,
         requestId,
         rawToken,
         meetingTitle: meeting.meetingTitle,
@@ -645,16 +1112,20 @@ export async function initiateScreenShareApprovalRequest(params: {
         targetLabel,
         approveUrl,
         denyUrl,
-      }).catch(() => {});
-      if (alertCfg.enableTwilioVoiceCall && alertCfg.twilioAccountSid && alertCfg.ownerPhone) {
-        alertSummary.push(`twilio_voice_call:${alertCfg.ownerPhone}`);
-      }
-      if (alertCfg.enableTwilioSms && alertCfg.twilioAccountSid && alertCfg.ownerPhone) {
-        alertSummary.push(`twilio_sms:${alertCfg.ownerPhone}`);
-      }
-      if (alertCfg.enableTwilioWhatsapp && alertCfg.twilioAccountSid && alertCfg.ownerPhone) {
-        alertSummary.push(`twilio_whatsapp:${alertCfg.ownerPhone}`);
-      }
+      });
+      alertSummary.push(...twRes.delivered);
+      channelErrors.push(...twRes.errors);
+    };
+
+    if (params.awaitAlerts) {
+      await Promise.all([runEmailAlert(), runTeamsAlert(), runTwilioAlert()]);
+    } else {
+      // During live meeting voice/chat triggers, dispatch all channels in parallel background so bot replies in <200ms!
+      if (alertCfg.enableEmailAlert !== false) alertSummary.push(`outlook_email:${toEmail}`);
+      if (alertCfg.enableTeamsAlert !== false) alertSummary.push(`teams_dm:${toEmail}`);
+      void Promise.all([runEmailAlert(), runTeamsAlert(), runTwilioAlert()]).catch((err) => {
+        logger.warn({ err: err?.message }, "Background multi-channel screen-share alert warning");
+      });
     }
   }
 
@@ -686,6 +1157,7 @@ export async function initiateScreenShareApprovalRequest(params: {
     targetLabel,
     expiresAt: expiresAt.toISOString(),
     alertSummary,
+    channelErrors,
   };
 }
 
@@ -877,7 +1349,7 @@ export async function getCompanionScreenSharePollState(workspaceId: string, live
   ) {
     const rawToken = localActiveRequestTokens.get(state.requestId);
     if (rawToken) {
-      const alertCfg = readStoredAlertConfig();
+      const alertCfg = readStoredAlertConfig(workspaceId);
       const relayBase = (alertCfg.cloudRelayBaseUrl || "https://digital-twin-suite.onrender.com").replace(/\/$/, "");
       try {
         const pollRes = await fetch(

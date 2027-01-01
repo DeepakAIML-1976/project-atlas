@@ -3,7 +3,8 @@ import { and, eq } from "drizzle-orm";
 import { db, atlasTwinPreferencesTable, atlasTwinsTable, atlasTwinFieldsTable } from "@workspace/db";
 import { workspaceContext, getTwinDisplayName } from "../lib/atlas";
 import {
-  DEFAULT_MEETING_INTERACTION_POLICY,
+  buildDefaultMeetingPolicyForUser,
+  extractFirstNameFromOwner,
   normalizeMeetingPolicy,
   type VoiceProvider,
 } from "../lib/meetingGuidelines.js";
@@ -33,13 +34,20 @@ router.get("/atlas/preferences/rules", async (req, res): Promise<void> => {
     if (existing.length > 0) {
       res.json({
         ...existing[0],
-        meetingInteractionPolicy: normalizeMeetingPolicy(existing[0].meetingInteractionPolicy),
+        meetingInteractionPolicy: normalizeMeetingPolicy(existing[0].meetingInteractionPolicy, {
+          ownerName: context.ownerName,
+          ownerEmail: context.ownerEmail,
+        }),
       });
       return;
     }
 
     // Default initialization if none exists yet
     const twinName = getTwinDisplayName(context.ownerName);
+    const defaultUserPolicy = buildDefaultMeetingPolicyForUser({
+      ownerName: context.ownerName,
+      ownerEmail: context.ownerEmail,
+    });
     const [newPref] = await db
       .insert(atlasTwinPreferencesTable)
       .values({
@@ -51,13 +59,16 @@ router.get("/atlas/preferences/rules", async (req, res): Promise<void> => {
         offlineCourtesyMessage: `I am ${twinName}, my twin is currently offline, I will make sure your message is replied once he is online.`,
         offlineCourtesyMode: "dms_and_mentions",
         signature: twinName,
-        meetingInteractionPolicy: DEFAULT_MEETING_INTERACTION_POLICY as unknown as Record<string, unknown>,
+        meetingInteractionPolicy: defaultUserPolicy as unknown as Record<string, unknown>,
       })
       .returning();
 
     res.json({
       ...newPref,
-      meetingInteractionPolicy: normalizeMeetingPolicy(newPref.meetingInteractionPolicy),
+      meetingInteractionPolicy: normalizeMeetingPolicy(newPref.meetingInteractionPolicy, {
+        ownerName: context.ownerName,
+        ownerEmail: context.ownerEmail,
+      }),
     });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || "Failed to fetch preferences" });
@@ -88,11 +99,12 @@ router.put("/atlas/preferences/rules", async (req, res): Promise<void> => {
       .limit(1);
 
     const twinName = getTwinDisplayName(context.ownerName);
+    const ownerRef = { ownerName: context.ownerName, ownerEmail: context.ownerEmail };
     const nextPolicy = meetingInteractionPolicy
-      ? normalizeMeetingPolicy(meetingInteractionPolicy)
+      ? normalizeMeetingPolicy(meetingInteractionPolicy, ownerRef)
       : existing.length > 0
-        ? normalizeMeetingPolicy(existing[0].meetingInteractionPolicy)
-        : DEFAULT_MEETING_INTERACTION_POLICY;
+        ? normalizeMeetingPolicy(existing[0].meetingInteractionPolicy, ownerRef)
+        : buildDefaultMeetingPolicyForUser(ownerRef);
 
     if (existing.length > 0) {
       const [updated] = await db
@@ -148,7 +160,10 @@ router.get("/atlas/meetings/guidelines", async (req, res): Promise<void> => {
       .where(eq(atlasTwinPreferencesTable.workspaceId, context.workspaceId))
       .limit(1);
 
-    const policy = normalizeMeetingPolicy(pref?.meetingInteractionPolicy);
+    const policy = normalizeMeetingPolicy(pref?.meetingInteractionPolicy, {
+      ownerName: context.ownerName,
+      ownerEmail: context.ownerEmail,
+    });
     res.json({ guidelines: policy });
   } catch (err: any) {
     res.status(500).json({ error: err?.message || "Failed to load meeting guidelines" });
@@ -161,7 +176,10 @@ router.put("/atlas/meetings/guidelines", async (req, res): Promise<void> => {
   if (!context) return;
 
   try {
-    const policy = normalizeMeetingPolicy(req.body?.guidelines ?? req.body);
+    const policy = normalizeMeetingPolicy(req.body?.guidelines ?? req.body, {
+      ownerName: context.ownerName,
+      ownerEmail: context.ownerEmail,
+    });
 
     const [existing] = await db
       .select()
@@ -231,7 +249,7 @@ router.get("/atlas/voice/config", async (req, res): Promise<void> => {
 
   try {
     const [config, devices] = await Promise.all([
-      Promise.resolve(getVoiceConfigStatus()),
+      Promise.resolve(getVoiceConfigStatus(context.workspaceId)),
       listWindowsAudioOutputDevices(),
     ]);
     const vbCableDetected = devices.some((d) => /cable\s*input|vb-audio/i.test(d.name));
@@ -248,15 +266,18 @@ router.put("/atlas/voice/config", async (req, res): Promise<void> => {
 
   try {
     const body = req.body || {};
-    const config = saveVoiceConfig({
-      elevenlabsApiKey: typeof body.elevenlabsApiKey === "string" ? body.elevenlabsApiKey : undefined,
-      elevenlabsVoiceId: typeof body.elevenlabsVoiceId === "string" ? body.elevenlabsVoiceId : undefined,
-      elevenlabsVoiceLabel: typeof body.elevenlabsVoiceLabel === "string" ? body.elevenlabsVoiceLabel : undefined,
-      azureSpeechKey: typeof body.azureSpeechKey === "string" ? body.azureSpeechKey : undefined,
-      azureSpeechRegion: typeof body.azureSpeechRegion === "string" ? body.azureSpeechRegion : undefined,
-      azureVoiceName: typeof body.azureVoiceName === "string" ? body.azureVoiceName : undefined,
-      openaiApiKey: typeof body.openaiApiKey === "string" ? body.openaiApiKey : undefined,
-    });
+    const config = saveVoiceConfig(
+      {
+        elevenlabsApiKey: typeof body.elevenlabsApiKey === "string" ? body.elevenlabsApiKey : undefined,
+        elevenlabsVoiceId: typeof body.elevenlabsVoiceId === "string" ? body.elevenlabsVoiceId : undefined,
+        elevenlabsVoiceLabel: typeof body.elevenlabsVoiceLabel === "string" ? body.elevenlabsVoiceLabel : undefined,
+        azureSpeechKey: typeof body.azureSpeechKey === "string" ? body.azureSpeechKey : undefined,
+        azureSpeechRegion: typeof body.azureSpeechRegion === "string" ? body.azureSpeechRegion : undefined,
+        azureVoiceName: typeof body.azureVoiceName === "string" ? body.azureVoiceName : undefined,
+        openaiApiKey: typeof body.openaiApiKey === "string" ? body.openaiApiKey : undefined,
+      },
+      context.workspaceId,
+    );
 
     // If user selected/saved an ElevenLabs cloned Voice ID or Azure Speech voice, activate it in guidelines immediately
     let updatedPolicy = null;
@@ -302,7 +323,7 @@ router.get("/atlas/voice/elevenlabs-voices", async (req, res): Promise<void> => 
   const context = await workspaceContext(req, res);
   if (!context) return;
 
-  const result = await listElevenLabsVoices();
+  const result = await listElevenLabsVoices(undefined, context.workspaceId);
   if (!result.success) {
     res.status(400).json(result);
     return;
@@ -318,10 +339,11 @@ router.post("/atlas/voice/clone", async (req, res): Promise<void> => {
   try {
     const { audioBase64, mimeType, filename, voiceName, description, apiKey } = req.body || {};
     const cloned = await cloneVoiceWithElevenLabs({
+      workspaceId: context.workspaceId,
       audioBase64: String(audioBase64 || ""),
       mimeType: typeof mimeType === "string" ? mimeType : undefined,
       filename: typeof filename === "string" ? filename : undefined,
-      voiceName: typeof voiceName === "string" ? voiceName : `${context.ownerName || "Deepak"} (Atlas Twin)`,
+      voiceName: typeof voiceName === "string" ? voiceName : `${context.ownerName || "Engineer"} (Atlas Twin)`,
       description: typeof description === "string" ? description : undefined,
       apiKeyOverride: typeof apiKey === "string" ? apiKey : undefined,
     });
@@ -359,7 +381,7 @@ router.post("/atlas/voice/clone", async (req, res): Promise<void> => {
       success: true,
       voiceId: cloned.voiceId,
       voiceLabel: cloned.voiceLabel,
-      config: getVoiceConfigStatus(),
+      config: getVoiceConfigStatus(context.workspaceId),
       guidelines: updatedPolicy,
     });
   } catch (err: any) {
@@ -380,15 +402,17 @@ router.post("/atlas/voice/test", async (req, res): Promise<void> => {
       .limit(1);
     const policy = normalizeMeetingPolicy(pref?.meetingInteractionPolicy);
 
+    const ownerFirst = extractFirstNameFromOwner(context.ownerName, context.ownerEmail);
     const text =
       typeof req.body?.text === "string" && req.body.text.trim()
         ? req.body.text.trim()
-        : "Hi everyone, this is Deepak's AI representative. For the wet sour gas line on Project 5884, we require ASTM A105N carbon steel flanges compliant with NACE MR0175.";
+        : `Hi everyone, this is ${ownerFirst}'s AI representative. For the wet sour gas line, we require ASTM A105N carbon steel flanges compliant with NACE MR0175.`;
     const voiceProvider = (req.body?.voiceProvider || policy.voiceProvider) as VoiceProvider;
     const voiceName = typeof req.body?.voiceName === "string" ? req.body.voiceName : policy.voiceName;
     const speechRate = Number(req.body?.speechRate || policy.speechRate || 1.0);
 
     const synth = await synthesizeVoiceWavBuffer({
+      workspaceId: context.workspaceId,
       text,
       voiceProvider,
       voiceName,

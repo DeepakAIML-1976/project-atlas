@@ -19,6 +19,8 @@ import {
   PhoneCall,
   Monitor,
 } from 'lucide-react';
+import { getActiveOwnerEmail } from '@workspace/api-client-react';
+import { getProfileForEmail } from '@/components/profile-switcher';
 import { apiFetch } from '@/lib/api-fetch';
 
 export interface MeetingInteractionPolicy {
@@ -115,6 +117,9 @@ const CALIBRATION_SCRIPT =
 
 export function BotInteractionGuidelinesPanel() {
   const queryClient = useQueryClient();
+  const activeOwnerEmail = getActiveOwnerEmail();
+  const activeProfile = getProfileForEmail(activeOwnerEmail);
+  const activeFirstName = activeProfile.name.split(' ')[0] || 'Deepak';
   const [isOpen, setIsOpen] = useState(false);
   const [draft, setDraft] = useState<MeetingInteractionPolicy>(DEFAULT_POLICY);
   const [wakeText, setWakeText] = useState(DEFAULT_POLICY.wakePhrases.join(', '));
@@ -137,7 +142,7 @@ export function BotInteractionGuidelinesPanel() {
   const [azKeyInput, setAzKeyInput] = useState('');
   const [azRegionInput, setAzRegionInput] = useState('centralindia');
   const [azVoiceInput, setAzVoiceInput] = useState('en-IN-PrabhatNeural');
-  const [cloneVoiceLabel, setCloneVoiceLabel] = useState('Deepak Paranjape (Atlas Twin)');
+  const [cloneVoiceLabel, setCloneVoiceLabel] = useState(`${activeProfile.name} (Atlas Twin)`);
   const [elVoices, setElVoices] = useState<Array<{ voiceId: string; name: string; category: string }>>([]);
   const [voiceFeedback, setVoiceFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
 
@@ -146,7 +151,7 @@ export function BotInteractionGuidelinesPanel() {
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [sampleAudioBase64, setSampleAudioBase64] = useState<string | null>(null);
   const [sampleMimeType, setSampleMimeType] = useState<string>('audio/webm');
-  const [sampleFileName, setSampleFileName] = useState<string>('deepak_voice_sample.webm');
+  const [sampleFileName, setSampleFileName] = useState<string>(`${activeFirstName.toLowerCase()}_voice_sample.webm`);
   const [samplePreviewUrl, setSamplePreviewUrl] = useState<string | null>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
@@ -154,7 +159,7 @@ export function BotInteractionGuidelinesPanel() {
 
   // Live "Test My Voice" preview state
   const [testPhrase, setTestPhrase] = useState(
-    "Hi everyone, this is Deepak's AI representative. For the wet sour gas line on Project 5884, we require ASTM A105N carbon steel flanges compliant with NACE MR0175.",
+    `Hi everyone, this is ${activeFirstName}'s AI representative. For the wet sour gas line on Project 5884, we require ASTM A105N carbon steel flanges compliant with NACE MR0175.`,
   );
   const [testAudioUrl, setTestAudioUrl] = useState<string | null>(null);
 
@@ -165,9 +170,11 @@ export function BotInteractionGuidelinesPanel() {
   });
 
   // Screen-share approval alert & Twilio phone-call config state
-  const [ssOwnerEmail, setSsOwnerEmail] = useState('deepak.paranjape@kentplc.com');
+  const [ssOwnerEmail, setSsOwnerEmail] = useState(activeProfile.email || 'deepak.paranjape@kentplc.com');
   const [ssOwnerPhone, setSsOwnerPhone] = useState('');
   const [ssEmailAlert, setSsEmailAlert] = useState(true);
+  const [ssTeamsAlert, setSsTeamsAlert] = useState(true);
+  const [ssTeamsWebhookUrl, setSsTeamsWebhookUrl] = useState('');
   const [ssTwilioCall, setSsTwilioCall] = useState(false);
   const [ssTwilioSms, setSsTwilioSms] = useState(false);
   const [ssTwilioWa, setSsTwilioWa] = useState(false);
@@ -175,13 +182,15 @@ export function BotInteractionGuidelinesPanel() {
   const [ssTwilioToken, setSsTwilioToken] = useState('');
   const [ssTwilioFrom, setSsTwilioFrom] = useState('');
   const [ssTwilioWaFrom, setSsTwilioWaFrom] = useState('whatsapp:+14155238886');
-  const [ssAlertFeedback, setSsAlertFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [ssAlertFeedback, setSsAlertFeedback] = useState<{ type: 'success' | 'error'; message: string; warnings?: string[] } | null>(null);
 
   const ssAlertConfigQuery = useQuery<{
     config: {
       ownerEmail: string;
       ownerPhone: string;
       enableEmailAlert: boolean;
+      enableTeamsAlert?: boolean;
+      teamsWebhookUrl?: string;
       enableTwilioVoiceCall: boolean;
       enableTwilioSms: boolean;
       enableTwilioWhatsapp: boolean;
@@ -201,9 +210,11 @@ export function BotInteractionGuidelinesPanel() {
     const c = ssAlertConfigQuery.data?.config;
     if (c && !ssHydratedRef.current) {
       ssHydratedRef.current = true;
-      setSsOwnerEmail(c.ownerEmail || 'deepak.paranjape@kentplc.com');
+      setSsOwnerEmail(c.ownerEmail || activeProfile.email || 'deepak.paranjape@kentplc.com');
       setSsOwnerPhone(c.ownerPhone || '');
       setSsEmailAlert(c.enableEmailAlert !== false);
+      setSsTeamsAlert(c.enableTeamsAlert !== false);
+      setSsTeamsWebhookUrl(c.teamsWebhookUrl || '');
       setSsTwilioCall(Boolean(c.enableTwilioVoiceCall));
       setSsTwilioSms(Boolean(c.enableTwilioSms));
       setSsTwilioWa(Boolean(c.enableTwilioWhatsapp));
@@ -222,6 +233,8 @@ export function BotInteractionGuidelinesPanel() {
           ownerEmail: ssOwnerEmail.trim(),
           ownerPhone: ssOwnerPhone.trim(),
           enableEmailAlert: ssEmailAlert,
+          enableTeamsAlert: ssTeamsAlert,
+          teamsWebhookUrl: ssTeamsWebhookUrl.trim(),
           enableTwilioVoiceCall: ssTwilioCall,
           enableTwilioSms: ssTwilioSms,
           enableTwilioWhatsapp: ssTwilioWa,
@@ -236,7 +249,7 @@ export function BotInteractionGuidelinesPanel() {
       ssAlertConfigQuery.refetch();
       setSsAlertFeedback({
         type: 'success',
-        message: 'Screen-share approval call & messaging channels saved securely on this workstation.',
+        message: 'Screen-share approval channels (Teams DM, Outlook, Phone Call, SMS & WhatsApp) saved securely for this profile.',
       });
     },
     onError: (err: any) => {
@@ -246,13 +259,19 @@ export function BotInteractionGuidelinesPanel() {
 
   const testSsAlertMutation = useMutation({
     mutationFn: async () =>
-      apiFetch<{ ok: boolean; alertSummary?: string[]; error?: string }>('/api/atlas/screen-share/test-alert', {
+      apiFetch<{ ok: boolean; alertSummary?: string[]; channelErrors?: string[]; error?: string }>('/api/atlas/screen-share/test-alert', {
         method: 'POST',
       }),
     onSuccess: (res) => {
+      const errs = Array.isArray(res.channelErrors) ? res.channelErrors : [];
+      const delivered = (res.alertSummary || []).join(', ') || 'local UI';
       setSsAlertFeedback({
-        type: 'success',
-        message: `Test approval alert dispatched (${(res.alertSummary || []).join(', ') || 'local UI'}). Check your Outlook Mobile / Phone!`,
+        type: errs.length > 0 ? 'error' : 'success',
+        message:
+          errs.length > 0
+            ? `Delivered via: ${delivered}. Action needed on ${errs.length} channel(s):`
+            : `Test approval alert delivered (${delivered}). Check your Microsoft Teams, Outlook Mobile, or Phone!`,
+        warnings: errs,
       });
     },
     onError: (err: any) => {
@@ -1272,7 +1291,7 @@ export function BotInteractionGuidelinesPanel() {
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <PhoneCall size={16} color="#2563eb" />
                 <strong style={{ fontSize: 13.5, color: '#0f172a' }}>
-                  Screen-Share Remote Approval Channels (Phone Call, WhatsApp, SMS &amp; Outlook Mobile)
+                  Screen-Share Remote Approval Channels (Microsoft Teams DM, Phone Call, WhatsApp, SMS &amp; Outlook Mobile)
                 </strong>
               </div>
               <label
@@ -1311,7 +1330,7 @@ export function BotInteractionGuidelinesPanel() {
               <div
                 style={{
                   marginBottom: 10,
-                  padding: '7px 10px',
+                  padding: '8px 11px',
                   borderRadius: 6,
                   fontSize: 12,
                   background: ssAlertFeedback.type === 'success' ? '#f0fdf4' : '#fef2f2',
@@ -1319,19 +1338,26 @@ export function BotInteractionGuidelinesPanel() {
                   color: ssAlertFeedback.type === 'success' ? '#166534' : '#991b1b',
                 }}
               >
-                {ssAlertFeedback.message}
+                <div><strong>{ssAlertFeedback.message}</strong></div>
+                {ssAlertFeedback.warnings && ssAlertFeedback.warnings.length > 0 && (
+                  <ul style={{ margin: '6px 0 0 18px', padding: 0, lineHeight: 1.45 }}>
+                    {ssAlertFeedback.warnings.map((w, idx) => (
+                      <li key={idx}>{w}</li>
+                    ))}
+                  </ul>
+                )}
               </div>
             )}
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10, marginBottom: 10 }}>
               <div>
-                <label className="label" style={{ fontSize: 11.5 }}>Your Approval Email (Outlook Mobile Push)</label>
+                <label className="label" style={{ fontSize: 11.5 }}>Your Corporate Email (Microsoft Teams Self-Chat &amp; Outlook Mobile)</label>
                 <input
                   className="input"
                   style={{ fontSize: 12 }}
                   value={ssOwnerEmail}
                   onChange={(e) => setSsOwnerEmail(e.target.value)}
-                  placeholder="deepak.paranjape@kentplc.com"
+                  placeholder={activeProfile.email || 'engineer@kentplc.com'}
                 />
               </div>
               <div>
@@ -1341,12 +1367,16 @@ export function BotInteractionGuidelinesPanel() {
                   style={{ fontSize: 12 }}
                   value={ssOwnerPhone}
                   onChange={(e) => setSsOwnerPhone(e.target.value)}
-                  placeholder="e.g. +919820000000"
+                  placeholder="e.g. +919969826052"
                 />
               </div>
             </div>
 
             <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 10, fontSize: 12 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer', fontWeight: 600, color: '#1e40af' }}>
+                <input type="checkbox" checked={ssTeamsAlert} onChange={(e) => setSsTeamsAlert(e.target.checked)} />
+                Microsoft Teams Message to Me (Instant Self-Chat + 1-Click Approve / Reply &ldquo;APPROVE SCREEN&rdquo;)
+              </label>
               <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
                 <input type="checkbox" checked={ssEmailAlert} onChange={(e) => setSsEmailAlert(e.target.checked)} />
                 High-Priority Outlook Email (1-Click Approve/Deny/Stop)
@@ -1364,6 +1394,21 @@ export function BotInteractionGuidelinesPanel() {
                 SMS Alert
               </label>
             </div>
+
+            {ssTeamsAlert && (
+              <div style={{ background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 8, padding: '8px 10px', marginBottom: 10 }}>
+                <label className="label" style={{ fontSize: 11, color: '#1e3a8a', marginBottom: 3 }}>
+                  Optional: Microsoft Teams Incoming Webhook / Power Automate Workflow URL (Leave blank to send directly via your signed-in Teams Desktop / MS Graph Self-Chat)
+                </label>
+                <input
+                  className="input"
+                  style={{ fontSize: 11.5 }}
+                  value={ssTeamsWebhookUrl}
+                  onChange={(e) => setSsTeamsWebhookUrl(e.target.value)}
+                  placeholder="Optional https://...webhook.office.com/... or Power Automate Teams URL"
+                />
+              </div>
+            )}
 
             {(ssTwilioCall || ssTwilioSms || ssTwilioWa) && (
               <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 8, background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, padding: 10, marginBottom: 10 }}>

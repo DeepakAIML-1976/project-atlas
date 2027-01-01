@@ -379,6 +379,7 @@ async function synthesizeViaLocalCompanionApi(text, wavPath, { voiceProvider, vo
       voiceProvider,
       voiceName: voiceName || "",
       speechRate: Number(speechRate || 1.0),
+      workspaceId: process.env.WORKSPACE_ID || "",
     }),
   });
   if (!res.ok) {

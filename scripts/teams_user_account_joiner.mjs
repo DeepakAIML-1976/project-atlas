@@ -39,15 +39,22 @@ const PROFILE_DIR = path.join(
   "TeamsAuthProfile",
 );
 
-const DISCLOSURE_MESSAGE =
-  "Hello everyone — Deepak's AI Representative is attending on Deepak's behalf to capture meeting notes, action items, and assist with any questions directed to Deepak.";
+const RESOLVED_OWNER_EMAIL = (process.env.OWNER_EMAIL || "deepak.paranjape@kentplc.com").trim();
+const RESOLVED_OWNER_FIRST = (() => {
+  const local = RESOLVED_OWNER_EMAIL.split("@")[0] || "deepak";
+  const first = local.split(/[._-]/)[0] || "deepak";
+  return first.charAt(0).toUpperCase() + first.slice(1);
+})();
+const RESOLVED_OWNER_FIRST_LOWER = RESOLVED_OWNER_FIRST.toLowerCase();
 
-const SPOKEN_INTRO_MESSAGE =
-  "Hello everyone. This is Deepak's AI Representative attending on Deepak's behalf to capture meeting notes and assist with any questions directed to Deepak.";
+const DISCLOSURE_MESSAGE = `Hello everyone — ${RESOLVED_OWNER_FIRST}'s AI Representative is attending on ${RESOLVED_OWNER_FIRST}'s behalf to capture meeting notes, action items, and assist with any questions directed to ${RESOLVED_OWNER_FIRST}.`;
+
+const SPOKEN_INTRO_MESSAGE = `Hello everyone. This is ${RESOLVED_OWNER_FIRST}'s AI Representative attending on ${RESOLVED_OWNER_FIRST}'s behalf to capture meeting notes and assist with any questions directed to ${RESOLVED_OWNER_FIRST}.`;
 
 const QUESTION_FILLER_WORDS = new Set([
   "deepak",
   "paranjape",
+  RESOLVED_OWNER_FIRST_LOWER,
   "mr",
   "sir",
   "ji",
@@ -3059,7 +3066,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
 
     if (st.status === "approved") {
       lastRoomActivityMs = Date.now();
-      console.log(`[TeamsJoiner] Screen-share APPROVED by Deepak (via ${st.respondedVia || "remote"}) -> sharing ONLY window "${label}"...`);
+      console.log(`[TeamsJoiner] Screen-share APPROVED by ${RESOLVED_OWNER_FIRST} (via ${st.respondedVia || "remote"}) -> sharing ONLY window "${label}"...`);
       const shareRes = await runNativeTeamsAction("start_window_share", JSON.stringify(cfg || {}));
       console.log(`[TeamsJoiner] start_window_share result: ${JSON.stringify(shareRes)}`);
       if (shareRes?.shared) {
@@ -3069,7 +3076,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
           announcedDecision: true,
           lastError: null,
         });
-        await announceScreenShareNotice(`Deepak has approved screen sharing — presenting "${label}" on screen now.`);
+        await announceScreenShareNotice(`${RESOLVED_OWNER_FIRST} has approved screen sharing — presenting "${label}" on screen now.`);
       } else {
         await ackScreenShareStateWithAtlas(workspaceId, meetingId, {
           status: "failed",
@@ -3077,18 +3084,18 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
           lastError: shareRes?.reason || "Window share failed",
         });
         await announceScreenShareNotice(
-          `Deepak approved screen sharing, however the pre-selected window ("${label}") could not be found on the workstation.`,
+          `${RESOLVED_OWNER_FIRST} approved screen sharing, however the pre-selected window ("${label}") could not be found on the workstation.`,
         );
       }
     } else if (st.status === "denied" && !st.announcedDecision) {
       await ackScreenShareStateWithAtlas(workspaceId, meetingId, { announcedDecision: true });
       await announceScreenShareNotice(
-        "Deepak is unable to authorize screen sharing at the moment and will follow up directly after the meeting.",
+        `${RESOLVED_OWNER_FIRST} is unable to authorize screen sharing at the moment and will follow up directly after the meeting.`,
       );
     } else if (st.status === "expired" && !st.announcedDecision) {
       await ackScreenShareStateWithAtlas(workspaceId, meetingId, { announcedDecision: true });
       await announceScreenShareNotice(
-        "I wasn't able to reach Deepak within 3 minutes to authorize screen sharing — I have logged this request in the meeting notes.",
+        `I wasn't able to reach ${RESOLVED_OWNER_FIRST} within 3 minutes to authorize screen sharing — I have logged this request in the meeting notes.`,
       );
     } else if (st.status === "stop_requested") {
       console.log(`[TeamsJoiner] Stopping screen share (requested via ${st.respondedVia || "remote"})...`);
@@ -3100,7 +3107,7 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
         announcedDecision: true,
       });
       if (st.respondedVia !== "participant_stop") {
-        await announceScreenShareNotice("Deepak has stopped screen sharing.");
+        await announceScreenShareNotice(`${RESOLVED_OWNER_FIRST} has stopped screen sharing.`);
       }
     }
   };

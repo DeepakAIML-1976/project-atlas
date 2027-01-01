@@ -4,6 +4,8 @@ import {
   atlasLinkedAccountsTable,
   atlasTwinPreferencesTable,
   atlasChatDraftsTable,
+  atlasUsersTable,
+  atlasTwinsTable,
 } from "@workspace/db";
 import { eq, and, desc, inArray } from "drizzle-orm";
 import { processTeamsChatMessage, IncomingTeamsMessage } from "./teamsChatBot.js";
@@ -66,8 +68,26 @@ export async function runTeamsSyncCycle(): Promise<SyncStatusResult> {
       const { syncFromDesktopTeamsApp, checkSystemTasksAsync } = await import("./desktopTeamsParser.js");
       const tasks = await checkSystemTasksAsync();
       if (tasks.teams) {
-        let targetWorkspace = allWorkspaces.find((w) => w.name.toLowerCase().includes("deepak")) || allWorkspaces[0];
-        const targetWorkspaceId = targetWorkspace?.id || "1a39970a-abf0-48c3-8b89-08b669e80bbe";
+        let targetWorkspaceId = "";
+        try {
+          const [latestUser] = await db
+            .select()
+            .from(atlasUsersTable)
+            .orderBy(desc(atlasUsersTable.lastLoginAt))
+            .limit(1);
+          if (latestUser?.email) {
+            const [twin] = await db
+              .select()
+              .from(atlasTwinsTable)
+              .where(eq(atlasTwinsTable.ownerEmail, latestUser.email))
+              .limit(1);
+            if (twin?.workspaceId) targetWorkspaceId = twin.workspaceId;
+          }
+        } catch {}
+        if (!targetWorkspaceId) {
+          const targetWorkspace = allWorkspaces.find((w) => w.name.toLowerCase().includes("deepak")) || allWorkspaces[0];
+          targetWorkspaceId = targetWorkspace?.id || "1a39970a-abf0-48c3-8b89-08b669e80bbe";
+        }
         const newCount = await syncFromDesktopTeamsApp(targetWorkspaceId);
         totalProcessedMessages += newCount;
       }

@@ -12,6 +12,7 @@ import {
   type MeetingQuestionRecord,
 } from "@workspace/db";
 import {
+  extractFirstNameFromOwner,
   normalizeMeetingPolicy,
   type MeetingInteractionMode,
   type MeetingInteractionPolicy,
@@ -534,8 +535,17 @@ export async function processLiveTranscriptChunk(
       .where(eq(atlasMeetingTriggersTable.liveMeetingId, liveMeetingId)),
   ]);
 
-  const policy = normalizeMeetingPolicy(prefRows[0]?.meetingInteractionPolicy);
   const meeting = meetingRows[0];
+  const ownerEmailResolved =
+    prefRows[0]?.ownerEmail ||
+    (meeting?.botDisplayName && meeting.botDisplayName.includes("@") ? meeting.botDisplayName : null) ||
+    "deepak.paranjape@kentplc.com";
+  const ownerFirstName = extractFirstNameFromOwner(prefRows[0]?.signature, ownerEmailResolved);
+  const ownerFirstLower = ownerFirstName.toLowerCase();
+  const policy = normalizeMeetingPolicy(prefRows[0]?.meetingInteractionPolicy, {
+    ownerName: prefRows[0]?.signature,
+    ownerEmail: ownerEmailResolved,
+  });
   const override = meeting?.interactionModeOverride;
   const effectiveMode: MeetingInteractionMode =
     override === "listen_only" ||
@@ -561,10 +571,15 @@ export async function processLiveTranscriptChunk(
       .toLowerCase()
       .replace(/[^a-z0-9\s]/g, " ")
       .split(/\s+/)
-      .filter((w) => w.length >= 4 && !["that", "this", "with", "from", "have", "will", "your", "what", "about", "deepak"].includes(w));
+      .filter(
+        (w) =>
+          w.length >= 4 &&
+          !["that", "this", "with", "from", "have", "will", "your", "what", "about", "deepak", ownerFirstLower].includes(w),
+      );
 
   const incomingWords = extractSigWords(cleanText);
-  const startsWithDirectDeepakAddress = /^\s*(hi\s+|hello\s+|hey\s+|dear\s+)?(mr\.?\s+)?deepak\b/i.test(cleanText);
+  const directAddrRe = new RegExp(`^\\s*(hi\\s+|hello\\s+|hey\\s+|dear\\s+)?(mr\\.?\\s+)?(${ownerFirstLower}|deepak)\\b`, "i");
+  const startsWithDirectDeepakAddress = directAddrRe.test(cleanText);
   const echoThreshold = cleanText.includes("?") ? 0.72 : 0.55;
   const minEchoWords = cleanText.includes("?") ? 6 : 4;
   const isOwnSpokenReplyEcho =
@@ -594,12 +609,16 @@ export async function processLiveTranscriptChunk(
     isTeamsUiStatusArtifact ||
     isOwnSpokenReplyEcho ||
     lowerText.includes("atlas ai assistant is active") ||
+    lowerText.includes(`${ownerFirstLower}'s ai representative`) ||
+    lowerText.includes(`attending on ${ownerFirstLower}'s behalf`) ||
     lowerText.includes("deepak's ai representative") ||
     lowerText.includes("attending on deepak's behalf") ||
     lowerText.includes("here's the verified status on") ||
     lowerText.includes("here's the verified position on") ||
     lowerText.includes("status and basis from the verified record") ||
     lowerText.includes("sent an approval alert to deepak to share") ||
+    lowerText.includes(`sought approval from ${ownerFirstLower}`) ||
+    lowerText.includes(`already sought approval from ${ownerFirstLower}`) ||
     lowerText.includes("sought approval from deepak for sharing the screen") ||
     lowerText.includes("sought approval for sharing the screen") ||
     lowerText.includes("already sought approval from deepak") ||
@@ -633,7 +652,8 @@ export async function processLiveTranscriptChunk(
     if (!kw) return false;
     const kwLower = kw.toLowerCase().trim();
     if (!lowerText.includes(kwLower)) return false;
-    const isPersonOrRoleWake = kwLower.includes("deepak") || kwLower.includes("sme");
+    const isPersonOrRoleWake =
+      kwLower.includes(ownerFirstLower) || kwLower.includes("deepak") || kwLower.includes("sme");
     return isPersonOrRoleWake || isQuestionOrPrompt;
   });
   const isDirectChatTrigger =
@@ -747,8 +767,7 @@ export async function processLiveTranscriptChunk(
         if (curState?.status === "active_sharing") {
           proposedReply = `"${curState.targetLabel || "The approved window"}" is already being shared on screen.`;
         } else if (notExpired) {
-          proposedReply =
-            "I have already sought approval from Deepak for sharing the screen and will share it as soon as he authorizes the request.";
+          proposedReply = `I have already sought approval from ${ownerFirstName} for sharing the screen and will share it as soon as ${ownerFirstName} authorizes the request.`;
         } else {
           const reqOut = await initiateScreenShareApprovalRequest({
             workspaceId,
@@ -765,8 +784,8 @@ export async function processLiveTranscriptChunk(
                 meeting?.screenShareConfig?.windowTitleMatch,
             );
             proposedReply = hasExplicitTarget
-              ? `I have sought approval from Deepak for sharing the screen ("${reqOut.targetLabel}") and will present it as soon as he authorizes the request.`
-              : "I have sought approval from Deepak for sharing the screen and will present it as soon as he authorizes the request.";
+              ? `I have sought approval from ${ownerFirstName} for sharing the screen ("${reqOut.targetLabel}") and will present it as soon as ${ownerFirstName} authorizes the request.`
+              : `I have sought approval from ${ownerFirstName} for sharing the screen and will present it as soon as ${ownerFirstName} authorizes the request.`;
             screenShareCommand = {
               action: "await_approval",
               requestId: reqOut.requestId,
@@ -1231,12 +1250,21 @@ export async function markMeetingBotIntroduced(
     return { ok: true, botIntroducedAt: meeting.botIntroducedAt.toISOString() };
   }
 
+  const [prefRow] = await db
+    .select({ signature: atlasTwinPreferencesTable.signature, ownerEmail: atlasTwinPreferencesTable.ownerEmail })
+    .from(atlasTwinPreferencesTable)
+    .where(eq(atlasTwinPreferencesTable.workspaceId, workspaceId))
+    .limit(1);
+  const introFirst = extractFirstNameFromOwner(
+    prefRow?.signature,
+    prefRow?.ownerEmail || meeting.botDisplayName,
+  );
   const existingLog: TranscriptLogEntry[] = Array.isArray(meeting.transcriptLog)
     ? (meeting.transcriptLog as TranscriptLogEntry[])
     : [];
   const introEntry: TranscriptLogEntry = {
     timestamp: nowIso,
-    speaker: "Deepak's AI Representative",
+    speaker: `${introFirst}'s AI Representative`,
     text: params.introText,
     channel: params.deliveryChannel === "chat" ? "chat" : "voice",
     noteTag: null,
@@ -1280,21 +1308,30 @@ export async function getMeetingCompanionSessionState(workspaceId: string, liveM
       : policy.defaultMode;
 
   const answeredQuestions = normalizeQuestionLedger(meeting?.answeredQuestions);
-  const introSpokenText =
-    "Hello everyone. This is Deepak's AI Representative attending on Deepak's behalf to capture meeting notes and assist with any questions directed to Deepak.";
-  const introChatText =
-    "Hello everyone — Deepak's AI Representative is attending on Deepak's behalf to capture meeting notes, action items, and assist with any questions directed to Deepak.";
+  const sessOwnerEmail =
+    prefRows[0]?.ownerEmail ||
+    (meeting?.botDisplayName && meeting.botDisplayName.includes("@") ? meeting.botDisplayName : null) ||
+    "deepak.paranjape@kentplc.com";
+  const sessFirst = extractFirstNameFromOwner(prefRows[0]?.signature, sessOwnerEmail);
+  const userPolicy = normalizeMeetingPolicy(prefRows[0]?.meetingInteractionPolicy, {
+    ownerName: prefRows[0]?.signature,
+    ownerEmail: sessOwnerEmail,
+  });
+  const introSpokenText = `Hello everyone. This is ${sessFirst}'s AI Representative attending on ${sessFirst}'s behalf to capture meeting notes and assist with any questions directed to ${sessFirst}.`;
+  const introChatText = `Hello everyone — ${sessFirst}'s AI Representative is attending on ${sessFirst}'s behalf to capture meeting notes, action items, and assist with any questions directed to ${sessFirst}.`;
 
   return {
     found: Boolean(meeting),
     meetingTitle: meeting?.meetingTitle || "Live Meeting",
+    ownerFirstName: sessFirst,
+    ownerEmail: sessOwnerEmail,
     effectiveMode,
     postDisclosure: meeting ? meeting.postDisclosure !== false : true,
     botIntroducedAt: meeting?.botIntroducedAt ? meeting.botIntroducedAt.toISOString() : null,
     introSpokenText,
     introChatText,
     answeredQuestions,
-    policy,
+    policy: userPolicy,
   };
 }
 

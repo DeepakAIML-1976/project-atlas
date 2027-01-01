@@ -5,6 +5,8 @@ import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } f
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
 import { BotInteractionGuidelinesPanel, type MeetingInteractionPolicy } from '@/components/BotInteractionGuidelinesPanel';
 import { MeetingTalkingPointsModal, type MeetingTalkingPoint, type MeetingScreenShareConfig } from '@/components/MeetingTalkingPointsModal';
+import { getActiveOwnerEmail } from '@workspace/api-client-react';
+import { getProfileForEmail } from '@/components/profile-switcher';
 import { Link } from 'wouter';
 import { apiFetch } from '@/lib/api-fetch';
 
@@ -145,6 +147,9 @@ interface LinkedAccount {
 
 export function LiveMeetings() {
   const queryClient = useQueryClient();
+  const activeOwnerEmail = getActiveOwnerEmail() || 'deepak.paranjape@kentplc.com';
+  const activeOwnerProfile = getProfileForEmail(activeOwnerEmail);
+  const activeOwnerFirst = activeOwnerProfile.name.split(' ')[0] || 'Deepak';
   const [selectedMeetingId, setSelectedMeetingId] = useState<string | null>(null);
   const [isDeploying, setIsDeploying] = useState(false);
   const [isLinkingAccount, setIsLinkingAccount] = useState(false);
@@ -154,7 +159,7 @@ export function LiveMeetings() {
   const [platform, setPlatform] = useState('teams');
   const [meetingUrl, setMeetingUrl] = useState('');
   const [manualScheduledAt, setManualScheduledAt] = useState('');
-  const [botDisplayName] = useState('deepak.paranjape@kentplc.com');
+  const [botDisplayName] = useState(activeOwnerProfile.email);
   const [preferredJoinMode, setPreferredJoinMode] = useState<'teams_web_auth' | 'teams_desktop_app'>('teams_desktop_app');
   const [preferredInteractionOverride, setPreferredInteractionOverride] = useState<'use_global' | 'smart_auto' | 'chat_only' | 'voice_only' | 'voice_and_chat' | 'listen_only'>('use_global');
   const [postDisclosure, setPostDisclosure] = useState(true);
@@ -168,8 +173,8 @@ export function LiveMeetings() {
 
   // Account Linking Form state
   const [accountType, setAccountType] = useState<'teams_personal' | 'teams_company'>('teams_company');
-  const [accountEmail, setAccountEmail] = useState('Deepak.Paranjape@kentplc.com');
-  const [accountDisplayName, setAccountDisplayName] = useState('Deepak Paranjape (Kent PLC / Kentech Group DMCC)');
+  const [accountEmail, setAccountEmail] = useState(activeOwnerProfile.email);
+  const [accountDisplayName, setAccountDisplayName] = useState(`${activeOwnerProfile.name} (Kent PLC / Kentech Group DMCC)`);
   const [accessToken, setAccessToken] = useState('');
   const [tenantId, setTenantId] = useState('');
   const [clientId, setClientId] = useState('');
@@ -179,8 +184,10 @@ export function LiveMeetings() {
   // Live simulator transcript state
   const [speakerName, setSpeakerName] = useState('VP Projects');
   const [transcriptChannel, setTranscriptChannel] = useState<'voice' | 'chat'>('voice');
-  const [transcriptText, setTranscriptText] = useState('Deepak, what flange rating and material specification do you recommend for the wet sour gas line?');
-  const [momRecipientEmail, setMomRecipientEmail] = useState('deepak.paranjape@kentplc.com');
+  const [transcriptText, setTranscriptText] = useState(
+    `${activeOwnerFirst}, what flange rating and material specification do you recommend for the wet sour gas line?`,
+  );
+  const [momRecipientEmail, setMomRecipientEmail] = useState(activeOwnerProfile.email);
   const [momFeedback, setMomFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
   const [simVoiceAudioUrl, setSimVoiceAudioUrl] = useState<string | null>(null);
   const [simVoiceStatus, setSimVoiceStatus] = useState<string | null>(null);

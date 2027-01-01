@@ -2,8 +2,14 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { and, eq, sql } from "drizzle-orm";
-import { atlasLiveMeetingsTable, checkpointLocalDatabase, db } from "@workspace/db";
+import { and, desc, eq, sql } from "drizzle-orm";
+import {
+  atlasLiveMeetingsTable,
+  atlasTwinsTable,
+  atlasUsersTable,
+  checkpointLocalDatabase,
+  db,
+} from "@workspace/db";
 import { logger } from "./logger.js";
 import { getClientAppHealth } from "./integrations/appHealthService.js";
 import { syncOutlookCalendar } from "./integrations/outlookCalendar.js";
@@ -36,16 +42,51 @@ function resolveJoinerScriptPath(): string | null {
   return candidates.find((p) => p && fs.existsSync(p)) || null;
 }
 
+async function resolveActiveWorkstationUser(): Promise<{
+  workspaceId: string;
+  userId: string;
+  ownerEmail: string;
+}> {
+  try {
+    const [latestUser] = await db
+      .select()
+      .from(atlasUsersTable)
+      .orderBy(desc(atlasUsersTable.lastLoginAt))
+      .limit(1);
+
+    if (latestUser?.email) {
+      const [twin] = await db
+        .select()
+        .from(atlasTwinsTable)
+        .where(eq(atlasTwinsTable.ownerEmail, latestUser.email))
+        .limit(1);
+      if (twin?.workspaceId) {
+        return {
+          workspaceId: twin.workspaceId,
+          userId: latestUser.id,
+          ownerEmail: latestUser.email,
+        };
+      }
+    }
+  } catch {
+    // Fallback before first login
+  }
+  return {
+    workspaceId: DEFAULT_WORKSPACE_ID,
+    userId: "user_deepak_sme",
+    ownerEmail: DEFAULT_OWNER_EMAIL,
+  };
+}
+
 async function localAlarmMonitorCycle(port: number) {
   if (alarmCheckBusy || process.platform !== "win32") return;
   alarmCheckBusy = true;
   try {
-    // Auto-delete past meetings on local workstation DB continuously
+    // Auto-delete past meetings across all workspaces on local workstation DB continuously
     // Never delete meetings currently armed, triggered, joining, joined, or recently failed (<45m grace window)
     await db.execute(sql`
       DELETE FROM "atlas_live_meetings"
-      WHERE "workspace_id" = ${DEFAULT_WORKSPACE_ID}
-        AND (
+      WHERE (
           ("bot_status" <> 'in_call' AND COALESCE("alarm_status", 'none') NOT IN ('armed', 'triggered', 'joining', 'joined', 'failed') AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now() - interval '30 minutes')
           OR ("bot_status" <> 'in_call' AND COALESCE("alarm_status", 'none') IN ('armed', 'triggered', 'joining', 'joined', 'failed') AND "scheduled_at" IS NOT NULL AND "scheduled_at" < now() - interval '45 minutes')
           OR ("bot_status" = 'in_call' AND COALESCE("joined_at", "scheduled_at") < now() - interval '3 hours')
@@ -57,7 +98,6 @@ async function localAlarmMonitorCycle(port: number) {
       .from(atlasLiveMeetingsTable)
       .where(
         and(
-          eq(atlasLiveMeetingsTable.workspaceId, DEFAULT_WORKSPACE_ID),
           eq(atlasLiveMeetingsTable.botStatus, "scheduled"),
           eq(atlasLiveMeetingsTable.alarmStatus, "armed"),
         ),
@@ -120,7 +160,7 @@ async function localAlarmMonitorCycle(port: number) {
           OWNER_EMAIL: m.botDisplayName && m.botDisplayName.includes("@") ? m.botDisplayName : DEFAULT_OWNER_EMAIL,
           JOIN_MODE: m.joinMode === "teams_web_auth" ? "teams_web_auth" : "teams_desktop_app",
           POST_DISCLOSURE: String(m.postDisclosure !== false),
-          WORKSPACE_ID: DEFAULT_WORKSPACE_ID,
+          WORKSPACE_ID: m.workspaceId || DEFAULT_WORKSPACE_ID,
           LIVE_MEETING_ID: m.id,
         },
       });
@@ -137,12 +177,7 @@ async function localAlarmMonitorCycle(port: number) {
       const inCallMeetings = await db
         .select()
         .from(atlasLiveMeetingsTable)
-        .where(
-          and(
-            eq(atlasLiveMeetingsTable.workspaceId, DEFAULT_WORKSPACE_ID),
-            eq(atlasLiveMeetingsTable.botStatus, "in_call"),
-          ),
-        );
+        .where(eq(atlasLiveMeetingsTable.botStatus, "in_call"));
 
       for (const activeMtg of inCallMeetings) {
         const trackedPid = activeJoinerPids.get(activeMtg.id);
@@ -170,7 +205,7 @@ async function localAlarmMonitorCycle(port: number) {
                 ? activeMtg.botDisplayName
                 : DEFAULT_OWNER_EMAIL,
             POST_DISCLOSURE: String(activeMtg.postDisclosure !== false),
-            WORKSPACE_ID: DEFAULT_WORKSPACE_ID,
+            WORKSPACE_ID: activeMtg.workspaceId || DEFAULT_WORKSPACE_ID,
             LIVE_MEETING_ID: activeMtg.id,
           },
         });
@@ -195,14 +230,15 @@ async function localOutlookSyncCycle() {
   if (outlookSyncBusy || process.platform !== "win32") return;
   outlookSyncBusy = true;
   try {
-    const health = await getClientAppHealth(DEFAULT_WORKSPACE_ID);
-    await syncOutlookCalendar(DEFAULT_WORKSPACE_ID, 7, DEFAULT_OWNER_EMAIL);
+    const active = await resolveActiveWorkstationUser();
+    const health = await getClientAppHealth(active.workspaceId);
+    await syncOutlookCalendar(active.workspaceId, 7, active.ownerEmail);
     if (health.apps.outlook.running) {
-      await syncOutlookDesktop(DEFAULT_WORKSPACE_ID, "user_deepak_sme", {
+      await syncOutlookDesktop(active.workspaceId, active.userId, {
         count: 500,
         sinceHours: 0,
         sinceDate: "",
-        targetEmail: DEFAULT_OWNER_EMAIL,
+        targetEmail: active.ownerEmail,
         generateDraft: false,
       });
       await checkpointLocalDatabase();

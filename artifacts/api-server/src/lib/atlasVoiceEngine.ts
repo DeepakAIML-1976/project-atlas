@@ -32,23 +32,32 @@ export interface SafeVoiceConfigStatus {
   configPath: string;
 }
 
-export function getVoiceConfigFilePath(): string {
+const PRIMARY_DEFAULT_WORKSPACE_ID = "1a39970a-abf0-48c3-8b89-08b669e80bbe";
+
+export function getVoiceConfigFilePath(workspaceId?: string): string {
+  const suffix =
+    workspaceId && workspaceId !== PRIMARY_DEFAULT_WORKSPACE_ID && workspaceId !== "default"
+      ? `.${workspaceId.replace(/[^a-zA-Z0-9_-]/g, "_").slice(0, 48)}`
+      : "";
+  const fileName = `voice-config${suffix}.json`;
+
   if (process.env.ATLAS_VOICE_CONFIG_PATH) {
-    return process.env.ATLAS_VOICE_CONFIG_PATH;
+    if (!suffix) return process.env.ATLAS_VOICE_CONFIG_PATH;
+    return path.join(path.dirname(process.env.ATLAS_VOICE_CONFIG_PATH), fileName);
   }
   if (process.env.ATLAS_LOCAL_DB_DIR && process.env.ATLAS_LOCAL_DB_DIR !== "memory://") {
-    return path.join(path.dirname(process.env.ATLAS_LOCAL_DB_DIR), "voice-config.json");
+    return path.join(path.dirname(process.env.ATLAS_LOCAL_DB_DIR), fileName);
   }
   const baseDir =
     process.env.APPDATA ||
     process.env.LOCALAPPDATA ||
     path.join(os.homedir(), ".project-atlas");
-  return path.join(baseDir, "@workspace", "atlas-desktop", "voice-config.json");
+  return path.join(baseDir, "@workspace", "atlas-desktop", fileName);
 }
 
-function readStoredVoiceConfig(): StoredVoiceConfig | null {
+function readStoredVoiceConfig(workspaceId?: string): StoredVoiceConfig | null {
   try {
-    const filePath = getVoiceConfigFilePath();
+    const filePath = getVoiceConfigFilePath(workspaceId);
     if (!fs.existsSync(filePath)) return null;
     const raw = fs.readFileSync(filePath, "utf8");
     const parsed = JSON.parse(raw) as StoredVoiceConfig;
@@ -58,8 +67,8 @@ function readStoredVoiceConfig(): StoredVoiceConfig | null {
   }
 }
 
-function writeStoredVoiceConfig(cfg: StoredVoiceConfig): void {
-  const filePath = getVoiceConfigFilePath();
+function writeStoredVoiceConfig(cfg: StoredVoiceConfig, workspaceId?: string): void {
+  const filePath = getVoiceConfigFilePath(workspaceId);
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(cfg, null, 2), "utf8");
 }
@@ -84,16 +93,25 @@ function resolveKey(encrypted?: string, envName?: string): string | null {
   return null;
 }
 
-export function getVoiceConfigStatus(): SafeVoiceConfigStatus {
-  const stored = readStoredVoiceConfig();
-  const elKey = resolveKey(stored?.elevenlabsEncryptedKey, "ELEVENLABS_API_KEY");
-  const azKey = resolveKey(stored?.azureSpeechEncryptedKey, "AZURE_SPEECH_KEY");
-  const oaiKey = resolveKey(stored?.openaiEncryptedKey, "OPENAI_API_KEY");
+export function getVoiceConfigStatus(workspaceId?: string): SafeVoiceConfigStatus {
+  const stored = readStoredVoiceConfig(workspaceId);
+  const sharedPrimary =
+    workspaceId && workspaceId !== PRIMARY_DEFAULT_WORKSPACE_ID ? readStoredVoiceConfig() : null;
+  const elKey =
+    resolveKey(stored?.elevenlabsEncryptedKey, "ELEVENLABS_API_KEY") ||
+    resolveKey(sharedPrimary?.elevenlabsEncryptedKey);
+  const azKey =
+    resolveKey(stored?.azureSpeechEncryptedKey, "AZURE_SPEECH_KEY") ||
+    resolveKey(sharedPrimary?.azureSpeechEncryptedKey);
+  const oaiKey =
+    resolveKey(stored?.openaiEncryptedKey, "OPENAI_API_KEY") ||
+    resolveKey(sharedPrimary?.openaiEncryptedKey);
+  const isPrimaryWs = !workspaceId || workspaceId === PRIMARY_DEFAULT_WORKSPACE_ID || workspaceId === "default";
 
   return {
     elevenlabsConfigured: Boolean(elKey),
     elevenlabsKeyMasked: maskSecret(elKey),
-    elevenlabsVoiceId: stored?.elevenlabsVoiceId || process.env.ELEVENLABS_VOICE_ID || null,
+    elevenlabsVoiceId: stored?.elevenlabsVoiceId || (isPrimaryWs ? process.env.ELEVENLABS_VOICE_ID || null : null),
     elevenlabsVoiceLabel: stored?.elevenlabsVoiceLabel || null,
     azureConfigured: Boolean(azKey),
     azureKeyMasked: maskSecret(azKey),
@@ -101,21 +119,24 @@ export function getVoiceConfigStatus(): SafeVoiceConfigStatus {
     azureVoiceName: stored?.azureVoiceName || process.env.AZURE_SPEECH_VOICE || "en-IN-PrabhatNeural",
     openaiConfigured: Boolean(oaiKey),
     clonedAt: stored?.clonedAt || null,
-    configPath: getVoiceConfigFilePath(),
+    configPath: getVoiceConfigFilePath(workspaceId),
   };
 }
 
-export function saveVoiceConfig(input: {
-  elevenlabsApiKey?: string;
-  elevenlabsVoiceId?: string;
-  elevenlabsVoiceLabel?: string;
-  azureSpeechKey?: string;
-  azureSpeechRegion?: string;
-  azureVoiceName?: string;
-  openaiApiKey?: string;
-  clonedAt?: string;
-}): SafeVoiceConfigStatus {
-  const prev = readStoredVoiceConfig() || { updatedAt: new Date().toISOString() };
+export function saveVoiceConfig(
+  input: {
+    elevenlabsApiKey?: string;
+    elevenlabsVoiceId?: string;
+    elevenlabsVoiceLabel?: string;
+    azureSpeechKey?: string;
+    azureSpeechRegion?: string;
+    azureVoiceName?: string;
+    openaiApiKey?: string;
+    clonedAt?: string;
+  },
+  workspaceId?: string,
+): SafeVoiceConfigStatus {
+  const prev = readStoredVoiceConfig(workspaceId) || { updatedAt: new Date().toISOString() };
   const next: StoredVoiceConfig = {
     ...prev,
     updatedAt: new Date().toISOString(),
@@ -146,17 +167,25 @@ export function saveVoiceConfig(input: {
     next.clonedAt = input.clonedAt;
   }
 
-  writeStoredVoiceConfig(next);
-  return getVoiceConfigStatus();
+  writeStoredVoiceConfig(next, workspaceId);
+  return getVoiceConfigStatus(workspaceId);
 }
 
-export async function listElevenLabsVoices(apiKeyOverride?: string): Promise<{
+export async function listElevenLabsVoices(
+  apiKeyOverride?: string,
+  workspaceId?: string,
+): Promise<{
   success: boolean;
   voices: Array<{ voiceId: string; name: string; category: string }>;
   error?: string;
 }> {
-  const stored = readStoredVoiceConfig();
-  const apiKey = apiKeyOverride?.trim() || resolveKey(stored?.elevenlabsEncryptedKey, "ELEVENLABS_API_KEY");
+  const stored = readStoredVoiceConfig(workspaceId);
+  const sharedPrimary =
+    workspaceId && workspaceId !== PRIMARY_DEFAULT_WORKSPACE_ID ? readStoredVoiceConfig() : null;
+  const apiKey =
+    apiKeyOverride?.trim() ||
+    resolveKey(stored?.elevenlabsEncryptedKey, "ELEVENLABS_API_KEY") ||
+    resolveKey(sharedPrimary?.elevenlabsEncryptedKey);
   if (!apiKey) {
     return { success: false, voices: [], error: "ElevenLabs API key is not configured yet." };
   }
@@ -187,6 +216,7 @@ export async function listElevenLabsVoices(apiKeyOverride?: string): Promise<{
 }
 
 export async function cloneVoiceWithElevenLabs(params: {
+  workspaceId?: string;
   audioBase64: string;
   mimeType?: string;
   filename?: string;
@@ -194,8 +224,13 @@ export async function cloneVoiceWithElevenLabs(params: {
   description?: string;
   apiKeyOverride?: string;
 }): Promise<{ success: boolean; voiceId?: string; voiceLabel?: string; error?: string }> {
-  const stored = readStoredVoiceConfig();
-  const apiKey = params.apiKeyOverride?.trim() || resolveKey(stored?.elevenlabsEncryptedKey, "ELEVENLABS_API_KEY");
+  const stored = readStoredVoiceConfig(params.workspaceId);
+  const sharedPrimary =
+    params.workspaceId && params.workspaceId !== PRIMARY_DEFAULT_WORKSPACE_ID ? readStoredVoiceConfig() : null;
+  const apiKey =
+    params.apiKeyOverride?.trim() ||
+    resolveKey(stored?.elevenlabsEncryptedKey, "ELEVENLABS_API_KEY") ||
+    resolveKey(sharedPrimary?.elevenlabsEncryptedKey);
   if (!apiKey) {
     return {
       success: false,
@@ -249,12 +284,15 @@ export async function cloneVoiceWithElevenLabs(params: {
       return { success: false, error: "ElevenLabs did not return a voice_id." };
     }
 
-    saveVoiceConfig({
-      ...(params.apiKeyOverride?.trim() ? { elevenlabsApiKey: params.apiKeyOverride.trim() } : {}),
-      elevenlabsVoiceId: parsed.voice_id,
-      elevenlabsVoiceLabel: voiceLabel,
-      clonedAt: new Date().toISOString(),
-    });
+    saveVoiceConfig(
+      {
+        ...(params.apiKeyOverride?.trim() ? { elevenlabsApiKey: params.apiKeyOverride.trim() } : {}),
+        elevenlabsVoiceId: parsed.voice_id,
+        elevenlabsVoiceLabel: voiceLabel,
+        clonedAt: new Date().toISOString(),
+      },
+      params.workspaceId,
+    );
 
     return {
       success: true,
@@ -352,6 +390,7 @@ $synth.Dispose()
 }
 
 export async function synthesizeVoiceWavBuffer(params: {
+  workspaceId?: string;
   text: string;
   voiceProvider: VoiceProvider;
   voiceName?: string;
@@ -366,12 +405,16 @@ export async function synthesizeVoiceWavBuffer(params: {
     throw new Error("Text to synthesize cannot be empty.");
   }
 
-  const stored = readStoredVoiceConfig();
+  const stored = readStoredVoiceConfig(params.workspaceId);
+  const sharedPrimary =
+    params.workspaceId && params.workspaceId !== PRIMARY_DEFAULT_WORKSPACE_ID ? readStoredVoiceConfig() : null;
   const provider = params.voiceProvider || "windows_neural_tts";
   const speechRate = Number(params.speechRate || 1.0);
 
   if (provider === "elevenlabs_tts") {
-    const apiKey = resolveKey(stored?.elevenlabsEncryptedKey, "ELEVENLABS_API_KEY");
+    const apiKey =
+      resolveKey(stored?.elevenlabsEncryptedKey, "ELEVENLABS_API_KEY") ||
+      resolveKey(sharedPrimary?.elevenlabsEncryptedKey);
     const voiceId =
       (params.voiceName && !params.voiceName.toLowerCase().includes("microsoft") ? params.voiceName.trim() : "") ||
       stored?.elevenlabsVoiceId ||
