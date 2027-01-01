@@ -411,6 +411,7 @@ export async function sendOutlookDesktopEmail(params: {
   bodyText: string;
   bodyHtml?: string;
   accountEmail?: string;
+  highImportance?: boolean;
 }): Promise<{ success: boolean; error?: string }> {
   if (process.platform !== "win32") {
     return { success: false, error: "Local Outlook desktop email sending is only available on Windows." };
@@ -431,6 +432,7 @@ export async function sendOutlookDesktopEmail(params: {
         textBody: params.bodyText || "",
         htmlBody: params.bodyHtml || "",
         accountEmail: params.accountEmail || toEmail,
+        highImportance: Boolean(params.highImportance),
       }),
       "utf8",
     );
@@ -445,6 +447,9 @@ $ol = New-Object -ComObject Outlook.Application
 $mail = $ol.CreateItem(0)
 $mail.To = [string]$p.to
 $mail.Subject = [string]$p.subject
+if ($p.highImportance) {
+  $mail.Importance = 2
+}
 if ($p.htmlBody -and $p.htmlBody.Length -gt 0) {
   $mail.HTMLBody = [string]$p.htmlBody
 } else {
@@ -467,6 +472,7 @@ try {
 } catch { }
 
 $mail.Send()
+try { $ol.GetNamespace("MAPI").SendAndReceive($false) } catch { }
 Write-Output "OUTLOOK_SENT_OK"
 `;
 

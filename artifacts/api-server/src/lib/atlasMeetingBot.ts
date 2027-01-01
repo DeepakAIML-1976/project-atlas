@@ -20,6 +20,10 @@ import { getLLMConfig } from "./atlasLLM.js";
 import { tokenizeEngineeringText } from "./knowledgeHubEngine.js";
 import { sendOutlookDesktopEmail } from "./integrations/outlookDesktop.js";
 import { sendOutlookEmailViaGraph } from "./integrations/msGraph.js";
+import {
+  initiateScreenShareApprovalRequest,
+  recordAuthenticatedScreenShareDecision,
+} from "./screenShareService.js";
 
 export interface TranscriptLogEntry {
   timestamp: string;
@@ -426,7 +430,22 @@ export interface ProcessTranscriptResult {
   };
   triggeredAlert?: typeof atlasMeetingTriggersTable.$inferSelect;
   extractedNote?: string;
+  screenShareCommand?: {
+    action: "await_approval" | "stop_share";
+    requestId?: string;
+    targetLabel?: string;
+    expiresAt?: string;
+  };
 }
+
+const SCREEN_SHARE_REQUEST_RE =
+  /\b(share\s+(?:your\s+|the\s+|deepak'?s\s+)?screen|screen\s*shar(?:e|ing)|present\s+(?:your\s+|the\s+)?(?:screen|window|drawing|document|file|slides|ppt|presentation|model|pdf|sheet|isometric)|project\s+(?:the\s+|your\s+)?(?:screen|drawing|document|file|slides|model|pdf|isometric)|put\s+(?:it|that|the\s+\w+)\s+on\s+(?:the\s+)?screen|show\s+(?:us\s+|it\s+)?on\s+(?:the\s+)?screen|can\s+we\s+see\s+(?:your\s+|the\s+)?(?:screen|drawing|presentation|slides|model))\b/i;
+
+const SELF_SCREEN_SHARE_STATEMENT_RE =
+  /\b(i\s+am\s+sharing|i'm\s+sharing|i\s+will\s+share|i'll\s+share|let\s+me\s+share|sharing\s+my\s+screen|can\s+you\s+see\s+my\s+screen|do\s+you\s+see\s+my\s+screen|able\s+to\s+see\s+my\s+screen)\b/i;
+
+const STOP_SCREEN_SHARE_RE =
+  /\b(stop\s+(?:screen\s*)?shar(?:e|ing)|stop\s+presenting|close\s+(?:the\s+)?screen\s*share|end\s+screen\s*share|unshare\s+(?:your\s+)?screen|you\s+can\s+stop\s+sharing|turn\s+off\s+screen\s*share)\b/i;
 
 const DOMAIN_FALLBACK_KEYWORDS = [
   "piping",
@@ -579,6 +598,10 @@ export async function processLiveTranscriptChunk(
     lowerText.includes("here's the verified status on") ||
     lowerText.includes("here's the verified position on") ||
     lowerText.includes("status and basis from the verified record") ||
+    lowerText.includes("sent an approval alert to deepak to share") ||
+    lowerText.includes("unable to authorize screen sharing") ||
+    lowerText.includes("wasn't able to reach deepak within 3 minutes") ||
+    lowerText.includes("stopping screen sharing now") ||
     lowerText === policy.deferralMessage.toLowerCase()
   ) {
     return {
@@ -616,10 +639,23 @@ export async function processLiveTranscriptChunk(
     cleanText.includes("?") &&
     DOMAIN_FALLBACK_KEYWORDS.some((kw) => lowerText.includes(kw));
 
-  const triggerDetected = Boolean(matchedWakePhrase || isDirectChatTrigger || isDomainTrigger);
+  const isStopScreenShareRequest = STOP_SCREEN_SHARE_RE.test(cleanText);
+  const isScreenShareRequest =
+    !isStopScreenShareRequest &&
+    SCREEN_SHARE_REQUEST_RE.test(cleanText) &&
+    !SELF_SCREEN_SHARE_STATEMENT_RE.test(cleanText);
+
+  const triggerDetected = Boolean(
+    isStopScreenShareRequest ||
+      isScreenShareRequest ||
+      matchedWakePhrase ||
+      isDirectChatTrigger ||
+      isDomainTrigger,
+  );
 
   let triggeredAlert: typeof atlasMeetingTriggersTable.$inferSelect | undefined;
   let extractedNote: string | undefined;
+  let screenShareCommand: ProcessTranscriptResult["screenShareCommand"];
   let actionDecision: BotActionDecision = "silent";
   let replyText: string | null = null;
   let spokenText: string | null = null;
@@ -643,7 +679,10 @@ export async function processLiveTranscriptChunk(
   if (triggerDetected) {
     const qSig = buildQuestionSignature(cleanText);
     questionKey = qSig.key;
-    const alreadyHandled = findMatchingQuestionInLedger(qSig, questionLedger, ["answered", "deferred"]);
+    const isScreenControlIntent = isScreenShareRequest || isStopScreenShareRequest;
+    const alreadyHandled = isScreenControlIntent
+      ? undefined
+      : findMatchingQuestionInLedger(qSig, questionLedger, ["answered", "deferred"]);
     if (alreadyHandled) {
       return {
         processed: false,
@@ -659,14 +698,65 @@ export async function processLiveTranscriptChunk(
     }
 
     // Check if Deepak prepared meeting talking points relevant to this prompt (strictly prompted/addressed only!)
-    const { matchedPoints, isGeneralUpdate } = selectRelevantTalkingPoints(cleanText, pendingTalkingPoints);
+    const { matchedPoints, isGeneralUpdate } = isScreenControlIntent
+      ? { matchedPoints: [], isGeneralUpdate: false }
+      : selectRelevantTalkingPoints(cleanText, pendingTalkingPoints);
     const hasScriptMatch = matchedPoints.length > 0;
 
     let proposedReply = "";
     let needsClarification = false;
     let hasGroundedMatch = false;
 
-    if (hasScriptMatch) {
+    if (isStopScreenShareRequest) {
+      const curStatus = meeting?.screenShareState?.status;
+      if (curStatus === "active_sharing" || curStatus === "approved" || curStatus === "pending_approval") {
+        await recordAuthenticatedScreenShareDecision({
+          workspaceId,
+          liveMeetingId,
+          decision: "stop",
+          via: "participant_stop",
+        });
+        proposedReply = "Understood — stopping screen sharing now.";
+        screenShareCommand = { action: "stop_share" };
+      } else {
+        proposedReply = "Screen sharing is already off.";
+      }
+      hasGroundedMatch = true;
+      confidence = 0.99;
+    } else if (isScreenShareRequest) {
+      const curState = meeting?.screenShareState;
+      const notExpired =
+        curState?.status === "pending_approval" &&
+        curState.expiresAt &&
+        Date.now() < new Date(curState.expiresAt).getTime();
+
+      if (curState?.status === "active_sharing") {
+        proposedReply = `"${curState.targetLabel || "The approved window"}" is already being shared on screen.`;
+      } else if (notExpired) {
+        proposedReply = `I have already sent the screen-sharing approval alert to Deepak for "${curState?.targetLabel || "the pre-selected window"}" and am waiting up to 3 minutes for his authorization.`;
+      } else {
+        const reqOut = await initiateScreenShareApprovalRequest({
+          workspaceId,
+          liveMeetingId,
+          requestedBy: speakerName || "Meeting Participant",
+          requestText: cleanText,
+        });
+        if (!reqOut.created) {
+          proposedReply =
+            "No pre-selected file or window has been attached for screen sharing in this meeting (full desktop sharing is disabled for privacy). I have noted this request for Deepak.";
+        } else {
+          proposedReply = `I have sent an approval alert to Deepak to share "${reqOut.targetLabel}" on screen. I will present that window as soon as he authorizes it (waiting up to 3 minutes).`;
+          screenShareCommand = {
+            action: "await_approval",
+            requestId: reqOut.requestId,
+            targetLabel: reqOut.targetLabel,
+            expiresAt: reqOut.expiresAt,
+          };
+        }
+      }
+      hasGroundedMatch = true;
+      confidence = 0.99;
+    } else if (hasScriptMatch) {
       const remainingAfterCount = Math.max(0, pendingTalkingPoints.length - matchedPoints.length);
       proposedReply = await generateScriptedTalkingPointsReply({
         meetingTitle: meeting?.meetingTitle || "Live Meeting",
@@ -718,13 +808,14 @@ export async function processLiveTranscriptChunk(
 
     // Assess risk against configured restricted topics + Delegation Rules
     // (Check the incoming question for restricted topics so an AI reply mentioning "no variation order needed" doesn't self-block!)
-    const matchedRestricted = hasScriptMatch
+    const isScreenControlAction = isScreenShareRequest || isStopScreenShareRequest;
+    const matchedRestricted = hasScriptMatch || isScreenControlAction
       ? undefined
       : policy.restrictedTopics.find(
           (topic) => topic && lowerText.includes(topic.toLowerCase()),
         );
 
-    const blockingRule = hasScriptMatch
+    const blockingRule = hasScriptMatch || isScreenControlAction
       ? undefined
       : delegationRules.find((r) => {
           const cat = (r.category || "").toLowerCase();
@@ -1012,6 +1103,7 @@ export async function processLiveTranscriptChunk(
     voiceConfig,
     triggeredAlert,
     extractedNote,
+    screenShareCommand,
   };
 }
 

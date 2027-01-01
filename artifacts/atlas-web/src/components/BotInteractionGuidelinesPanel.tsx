@@ -16,6 +16,8 @@ import {
   KeyRound,
   RefreshCw,
   Play,
+  PhoneCall,
+  Monitor,
 } from 'lucide-react';
 import { apiFetch } from '@/lib/api-fetch';
 
@@ -147,6 +149,101 @@ export function BotInteractionGuidelinesPanel() {
     queryKey: ['/api/atlas/voice/config'],
     queryFn: () => apiFetch<VoiceConfigResponse>('/api/atlas/voice/config'),
     enabled: isOpen,
+  });
+
+  // Screen-share approval alert & Twilio phone-call config state
+  const [ssOwnerEmail, setSsOwnerEmail] = useState('deepak.paranjape@kentplc.com');
+  const [ssOwnerPhone, setSsOwnerPhone] = useState('');
+  const [ssEmailAlert, setSsEmailAlert] = useState(true);
+  const [ssTwilioCall, setSsTwilioCall] = useState(false);
+  const [ssTwilioSms, setSsTwilioSms] = useState(false);
+  const [ssTwilioWa, setSsTwilioWa] = useState(false);
+  const [ssTwilioSid, setSsTwilioSid] = useState('');
+  const [ssTwilioToken, setSsTwilioToken] = useState('');
+  const [ssTwilioFrom, setSsTwilioFrom] = useState('');
+  const [ssTwilioWaFrom, setSsTwilioWaFrom] = useState('whatsapp:+14155238886');
+  const [ssAlertFeedback, setSsAlertFeedback] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+
+  const ssAlertConfigQuery = useQuery<{
+    config: {
+      ownerEmail: string;
+      ownerPhone: string;
+      enableEmailAlert: boolean;
+      enableTwilioVoiceCall: boolean;
+      enableTwilioSms: boolean;
+      enableTwilioWhatsapp: boolean;
+      twilioAccountSid: string;
+      twilioAuthTokenConfigured: boolean;
+      twilioAuthTokenMasked: string | null;
+      twilioFromPhone: string;
+      twilioWhatsappFrom: string;
+    };
+  }>({
+    queryKey: ['/api/atlas/screen-share/alert-config'],
+    queryFn: () => apiFetch('/api/atlas/screen-share/alert-config'),
+    enabled: isOpen,
+  });
+
+  useEffect(() => {
+    const c = ssAlertConfigQuery.data?.config;
+    if (c) {
+      setSsOwnerEmail(c.ownerEmail || 'deepak.paranjape@kentplc.com');
+      setSsOwnerPhone(c.ownerPhone || '');
+      setSsEmailAlert(c.enableEmailAlert !== false);
+      setSsTwilioCall(Boolean(c.enableTwilioVoiceCall));
+      setSsTwilioSms(Boolean(c.enableTwilioSms));
+      setSsTwilioWa(Boolean(c.enableTwilioWhatsapp));
+      setSsTwilioSid(c.twilioAccountSid || '');
+      setSsTwilioFrom(c.twilioFromPhone || '');
+      setSsTwilioWaFrom(c.twilioWhatsappFrom || 'whatsapp:+14155238886');
+    }
+  }, [ssAlertConfigQuery.data]);
+
+  const saveSsAlertMutation = useMutation({
+    mutationFn: async () =>
+      apiFetch('/api/atlas/screen-share/alert-config', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ownerEmail: ssOwnerEmail.trim(),
+          ownerPhone: ssOwnerPhone.trim(),
+          enableEmailAlert: ssEmailAlert,
+          enableTwilioVoiceCall: ssTwilioCall,
+          enableTwilioSms: ssTwilioSms,
+          enableTwilioWhatsapp: ssTwilioWa,
+          twilioAccountSid: ssTwilioSid.trim(),
+          twilioAuthToken: ssTwilioToken.trim() || undefined,
+          twilioFromPhone: ssTwilioFrom.trim(),
+          twilioWhatsappFrom: ssTwilioWaFrom.trim(),
+        }),
+      }),
+    onSuccess: () => {
+      setSsTwilioToken('');
+      ssAlertConfigQuery.refetch();
+      setSsAlertFeedback({
+        type: 'success',
+        message: 'Screen-share approval call & messaging channels saved securely on this workstation.',
+      });
+    },
+    onError: (err: any) => {
+      setSsAlertFeedback({ type: 'error', message: err?.message || 'Failed to save alert settings.' });
+    },
+  });
+
+  const testSsAlertMutation = useMutation({
+    mutationFn: async () =>
+      apiFetch<{ ok: boolean; alertSummary?: string[]; error?: string }>('/api/atlas/screen-share/test-alert', {
+        method: 'POST',
+      }),
+    onSuccess: (res) => {
+      setSsAlertFeedback({
+        type: 'success',
+        message: `Test approval alert dispatched (${(res.alertSummary || []).join(', ') || 'local UI'}). Check your Outlook Mobile / Phone!`,
+      });
+    },
+    onError: (err: any) => {
+      setSsAlertFeedback({ type: 'error', message: err?.message || 'Test alert failed.' });
+    },
   });
 
   useEffect(() => {
@@ -1062,6 +1159,162 @@ export function BotInteractionGuidelinesPanel() {
                   <audio key={testAudioUrl} controls autoPlay src={testAudioUrl} style={{ width: '100%', height: 34 }} />
                 )}
               </div>
+            </div>
+          </div>
+
+          {/* Screen-Share Remote Approval Call & Multi-Channel Messaging Setup */}
+          <div
+            style={{
+              marginTop: 14,
+              background: '#f8fafc',
+              border: '1px solid #cbd5e1',
+              borderRadius: 10,
+              padding: '14px 16px',
+            }}
+          >
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <PhoneCall size={16} color="#2563eb" />
+                <strong style={{ fontSize: 13.5, color: '#0f172a' }}>
+                  Screen-Share Remote Approval Channels (Phone Call, WhatsApp, SMS &amp; Outlook Mobile)
+                </strong>
+              </div>
+              <span style={{ fontSize: 11, background: '#dbeafe', color: '#1e40af', padding: '2px 8px', borderRadius: 99, fontWeight: 600 }}>
+                <Monitor size={11} style={{ verticalAlign: 'text-bottom' }} /> 3-Min Approval Gate • Window/File Only
+              </span>
+            </div>
+
+            <div className="muted tiny" style={{ marginBottom: 10 }}>
+              Whenever any participant asks to share the screen, the bot alerts/calls you immediately and waits up to 3 minutes for your approval before sharing the meeting’s pre-selected file or window.
+            </div>
+
+            {ssAlertFeedback && (
+              <div
+                style={{
+                  marginBottom: 10,
+                  padding: '7px 10px',
+                  borderRadius: 6,
+                  fontSize: 12,
+                  background: ssAlertFeedback.type === 'success' ? '#f0fdf4' : '#fef2f2',
+                  border: `1px solid ${ssAlertFeedback.type === 'success' ? '#bbf7d0' : '#fecaca'}`,
+                  color: ssAlertFeedback.type === 'success' ? '#166534' : '#991b1b',
+                }}
+              >
+                {ssAlertFeedback.message}
+              </div>
+            )}
+
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10, marginBottom: 10 }}>
+              <div>
+                <label className="label" style={{ fontSize: 11.5 }}>Your Approval Email (Outlook Mobile Push)</label>
+                <input
+                  className="input"
+                  style={{ fontSize: 12 }}
+                  value={ssOwnerEmail}
+                  onChange={(e) => setSsOwnerEmail(e.target.value)}
+                  placeholder="deepak.paranjape@kentplc.com"
+                />
+              </div>
+              <div>
+                <label className="label" style={{ fontSize: 11.5 }}>Your Mobile Number (E.164 for Voice Call / SMS / WhatsApp)</label>
+                <input
+                  className="input"
+                  style={{ fontSize: 12 }}
+                  value={ssOwnerPhone}
+                  onChange={(e) => setSsOwnerPhone(e.target.value)}
+                  placeholder="e.g. +919820000000"
+                />
+              </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 10, fontSize: 12 }}>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input type="checkbox" checked={ssEmailAlert} onChange={(e) => setSsEmailAlert(e.target.checked)} />
+                High-Priority Outlook Email (1-Click Approve/Deny/Stop)
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input type="checkbox" checked={ssTwilioCall} onChange={(e) => setSsTwilioCall(e.target.checked)} />
+                Automated Phone Call (Press 1 = Approve, 2 = Deny)
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input type="checkbox" checked={ssTwilioWa} onChange={(e) => setSsTwilioWa(e.target.checked)} />
+                WhatsApp Alert
+              </label>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <input type="checkbox" checked={ssTwilioSms} onChange={(e) => setSsTwilioSms(e.target.checked)} />
+                SMS Alert
+              </label>
+            </div>
+
+            {(ssTwilioCall || ssTwilioSms || ssTwilioWa) && (
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: 8, background: '#fff', border: '1px solid #e2e8f0', borderRadius: 8, padding: 10, marginBottom: 10 }}>
+                <div>
+                  <label className="label" style={{ fontSize: 11 }}>Twilio Account SID</label>
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5 }}
+                    value={ssTwilioSid}
+                    onChange={(e) => setSsTwilioSid(e.target.value)}
+                    placeholder="ACxxxxxxxxxxxxxxxx"
+                  />
+                </div>
+                <div>
+                  <label className="label" style={{ fontSize: 11 }}>
+                    Twilio Auth Token {ssAlertConfigQuery.data?.config?.twilioAuthTokenConfigured ? `(Saved: ${ssAlertConfigQuery.data.config.twilioAuthTokenMasked})` : ''}
+                  </label>
+                  <input
+                    type="password"
+                    className="input"
+                    style={{ fontSize: 11.5 }}
+                    value={ssTwilioToken}
+                    onChange={(e) => setSsTwilioToken(e.target.value)}
+                    placeholder={ssAlertConfigQuery.data?.config?.twilioAuthTokenConfigured ? 'Leave blank to keep saved token' : 'Enter Twilio Auth Token'}
+                  />
+                </div>
+                <div>
+                  <label className="label" style={{ fontSize: 11 }}>Twilio Caller / SMS Number</label>
+                  <input
+                    className="input"
+                    style={{ fontSize: 11.5 }}
+                    value={ssTwilioFrom}
+                    onChange={(e) => setSsTwilioFrom(e.target.value)}
+                    placeholder="+1xxxxxxxxxx"
+                  />
+                </div>
+                {ssTwilioWa && (
+                  <div>
+                    <label className="label" style={{ fontSize: 11 }}>Twilio WhatsApp Sender</label>
+                    <input
+                      className="input"
+                      style={{ fontSize: 11.5 }}
+                      value={ssTwilioWaFrom}
+                      onChange={(e) => setSsTwilioWaFrom(e.target.value)}
+                      placeholder="whatsapp:+14155238886"
+                    />
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className="btn btn-outline"
+                style={{ fontSize: 12, padding: '5px 12px' }}
+                disabled={saveSsAlertMutation.isPending}
+                onClick={() => saveSsAlertMutation.mutate()}
+              >
+                <Save size={13} /> {saveSsAlertMutation.isPending ? 'Saving…' : 'Save Approval Channels'}
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline"
+                style={{ fontSize: 12, padding: '5px 12px', borderColor: '#2563eb', color: '#2563eb' }}
+                disabled={testSsAlertMutation.isPending}
+                onClick={() => testSsAlertMutation.mutate()}
+              >
+                <PhoneCall size={13} /> {testSsAlertMutation.isPending ? 'Sending Test Alert…' : 'Test Approval Alert / Call'}
+              </button>
             </div>
           </div>
         </form>

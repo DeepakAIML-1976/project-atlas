@@ -314,6 +314,39 @@ export interface MeetingQuestionRecord {
   triggerId?: string | null;
 }
 
+export interface MeetingScreenShareConfig {
+  enabled: boolean;
+  targetType: "file" | "window";
+  filePath?: string | null;
+  windowTitleMatch?: string | null;
+  displayLabel?: string | null;
+}
+
+export interface MeetingScreenShareState {
+  requestId: string | null;
+  status:
+    | "idle"
+    | "pending_approval"
+    | "approved"
+    | "active_sharing"
+    | "denied"
+    | "expired"
+    | "stop_requested"
+    | "stopped"
+    | "failed";
+  requestedBy?: string | null;
+  requestText?: string | null;
+  requestedAt?: string | null;
+  expiresAt?: string | null;
+  respondedAt?: string | null;
+  respondedVia?: string | null;
+  announcedDecision?: boolean;
+  targetLabel?: string | null;
+  approvalTokenHash?: string | null;
+  alertDeliverySummary?: string[];
+  lastError?: string | null;
+}
+
 export const atlasLiveMeetingsTable = pgTable(
   "atlas_live_meetings",
   {
@@ -345,6 +378,8 @@ export const atlasLiveMeetingsTable = pgTable(
       .notNull()
       .default([]),
     botIntroducedAt: timestamp("bot_introduced_at", { withTimezone: true }),
+    screenShareConfig: jsonb("screen_share_config").$type<MeetingScreenShareConfig | null>(),
+    screenShareState: jsonb("screen_share_state").$type<MeetingScreenShareState | null>(),
     transcriptLog: jsonb("transcript_log")
       .$type<
         Array<{
@@ -380,6 +415,21 @@ export const atlasLiveMeetingsTable = pgTable(
   },
   (table) => [index("atlas_live_meetings_workspace_idx").on(table.workspaceId)],
 );
+
+export const atlasScreenShareRelaysTable = pgTable("atlas_screen_share_relays", {
+  requestId: text("request_id").primaryKey(),
+  workspaceId: text("workspace_id").notNull(),
+  liveMeetingId: text("live_meeting_id").notNull(),
+  meetingTitle: text("meeting_title").notNull(),
+  requestedBy: text("requested_by").notNull(),
+  targetLabel: text("target_label").notNull(),
+  tokenHash: text("token_hash").notNull(),
+  status: text("status").notNull().default("pending_approval"),
+  respondedVia: text("responded_via"),
+  expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  respondedAt: timestamp("responded_at", { withTimezone: true }),
+  createdAt: createdAt(),
+});
 
 export const atlasMeetingTriggersTable = pgTable(
   "atlas_meeting_triggers",

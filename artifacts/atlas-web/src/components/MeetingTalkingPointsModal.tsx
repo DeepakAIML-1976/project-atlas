@@ -1,6 +1,6 @@
 import { useState } from 'react';
-import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, Circle, ClipboardList, Plus, RotateCcw, Save, Trash2 } from 'lucide-react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { CheckCircle2, Circle, ClipboardList, Monitor, Plus, RefreshCw, RotateCcw, Save, ShieldCheck, Trash2 } from 'lucide-react';
 import { Modal } from '@/components/atlas-ui';
 import { apiFetch } from '@/lib/api-fetch';
 
@@ -11,17 +11,27 @@ export interface MeetingTalkingPoint {
   coveredAt?: string | null;
 }
 
+export interface MeetingScreenShareConfig {
+  enabled: boolean;
+  targetType: 'file' | 'window';
+  filePath?: string | null;
+  windowTitleMatch?: string | null;
+  displayLabel?: string | null;
+}
+
 export function MeetingTalkingPointsModal({
   meetingId,
   meetingTitle,
   initialNotes,
   initialPoints,
+  initialScreenShareConfig,
   onClose,
 }: {
   meetingId: string;
   meetingTitle: string;
   initialNotes?: string | null;
   initialPoints?: MeetingTalkingPoint[] | null;
+  initialScreenShareConfig?: MeetingScreenShareConfig | null;
   onClose: () => void;
 }) {
   const queryClient = useQueryClient();
@@ -32,9 +42,24 @@ export function MeetingTalkingPointsModal({
   const [newPointText, setNewPointText] = useState('');
   const [bulkMode, setBulkMode] = useState(false);
   const [bulkText, setBulkText] = useState('');
+  const [shareEnabled, setShareEnabled] = useState(Boolean(initialScreenShareConfig?.enabled));
+  const [shareTargetType, setShareTargetType] = useState<'file' | 'window'>(
+    initialScreenShareConfig?.targetType === 'window' ? 'window' : 'file',
+  );
+  const [shareFilePath, setShareFilePath] = useState(initialScreenShareConfig?.filePath || '');
+  const [shareWindowMatch, setShareWindowMatch] = useState(initialScreenShareConfig?.windowTitleMatch || '');
+  const [shareDisplayLabel, setShareDisplayLabel] = useState(initialScreenShareConfig?.displayLabel || '');
+  const [saveError, setSaveError] = useState<string | null>(null);
+
+  const openWindowsQuery = useQuery<{ windows: Array<{ processName: string; windowTitle: string }> }>({
+    queryKey: ['/api/atlas/screen-share/open-windows'],
+    queryFn: () => apiFetch<{ windows: Array<{ processName: string; windowTitle: string }> }>('/api/atlas/screen-share/open-windows'),
+    enabled: shareEnabled && shareTargetType === 'window',
+  });
 
   const saveMutation = useMutation({
     mutationFn: async () => {
+      setSaveError(null);
       // Auto-include any un-added single input or bulk paste lines when clicking Save so points are never lost!
       const merged = [...points];
       const now = Date.now();
@@ -67,8 +92,18 @@ export function MeetingTalkingPointsModal({
         body: JSON.stringify({
           meetingScriptNotes: notes.trim() || null,
           talkingPoints: merged,
+          screenShareConfig: {
+            enabled: shareEnabled,
+            targetType: shareTargetType,
+            filePath: shareFilePath.trim() || null,
+            windowTitleMatch: shareWindowMatch.trim() || null,
+            displayLabel: shareDisplayLabel.trim() || null,
+          },
         }),
       });
+    },
+    onError: (err: any) => {
+      setSaveError(err?.message || 'Could not save meeting configuration.');
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
@@ -311,6 +346,141 @@ export function MeetingTalkingPointsModal({
           </div>
         )}
 
+        {/* Governed Pre-Selected Screen Share Target (Window or File ONLY) */}
+        <div
+          style={{
+            background: '#f8fafc',
+            border: '1px solid #cbd5e1',
+            borderRadius: 8,
+            padding: '12px 14px',
+            marginBottom: 14,
+          }}
+        >
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <Monitor size={15} color="#2563eb" />
+              Pre-Authorized Screen Share (Window or File Only)
+            </div>
+            <span style={{ fontSize: 10.5, fontWeight: 600, color: '#166534', background: '#dcfce7', padding: '2px 8px', borderRadius: 99 }}>
+              <ShieldCheck size={11} style={{ verticalAlign: 'text-bottom' }} /> Full Desktop &amp; Outlook Blocked
+            </span>
+          </div>
+
+          <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12.5, cursor: 'pointer', marginBottom: shareEnabled ? 10 : 0 }}>
+            <input
+              type="checkbox"
+              checked={shareEnabled}
+              onChange={(e) => setShareEnabled(e.target.checked)}
+            />
+            <span>
+              Allow screen sharing of this specific file/window when a participant asks — <strong>always calls/messages me for real-time approval first (3-min window)</strong>
+            </span>
+          </label>
+
+          {shareEnabled && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10, paddingTop: 8, borderTop: '1px solid #e2e8f0' }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className={`btn ${shareTargetType === 'file' ? 'btn-primary' : 'btn-outline'}`}
+                  style={{ fontSize: 11.5, padding: '4px 10px' }}
+                  onClick={() => setShareTargetType('file')}
+                >
+                  📄 Attach Specific Local File / Drawing
+                </button>
+                <button
+                  type="button"
+                  className={`btn ${shareTargetType === 'window' ? 'btn-primary' : 'btn-outline'}`}
+                  style={{ fontSize: 11.5, padding: '4px 10px' }}
+                  onClick={() => setShareTargetType('window')}
+                >
+                  🪟 Pick Specific Open App Window
+                </button>
+              </div>
+
+              {shareTargetType === 'file' ? (
+                <div>
+                  <label className="label" style={{ fontSize: 11.5 }}>
+                    Local Workstation File Path (PDF / PPTX / XLSX / DOCX / CAD Drawing)
+                  </label>
+                  <input
+                    className="input"
+                    style={{ fontSize: 12 }}
+                    placeholder="e.g. C:\Users\d_par\Documents\5884-R6-Stress-Isometric-RevE.pdf"
+                    value={shareFilePath}
+                    onChange={(e) => setShareFilePath(e.target.value)}
+                  />
+                  <div className="muted tiny" style={{ marginTop: 3 }}>
+                    Once you approve on your phone/email, the bot opens this file and shares <strong>only its window</strong> in Teams.
+                  </div>
+                </div>
+              ) : (
+                <div>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                    <label className="label" style={{ fontSize: 11.5, marginBottom: 0 }}>
+                      Select or Type Exact Application Window Title (Outlook &amp; Atlas Excluded)
+                    </label>
+                    <button
+                      type="button"
+                      className="btn btn-outline"
+                      style={{ fontSize: 10.5, padding: '2px 8px' }}
+                      onClick={() => openWindowsQuery.refetch()}
+                    >
+                      <RefreshCw size={10} /> Refresh Open Windows
+                    </button>
+                  </div>
+                  {(openWindowsQuery.data?.windows?.length ?? 0) > 0 && (
+                    <select
+                      className="input"
+                      style={{ fontSize: 12, marginBottom: 6 }}
+                      value=""
+                      onChange={(e) => {
+                        if (e.target.value) {
+                          setShareWindowMatch(e.target.value);
+                          if (!shareDisplayLabel) setShareDisplayLabel(e.target.value);
+                        }
+                      }}
+                    >
+                      <option value="">— Choose from currently open safe windows ({openWindowsQuery.data!.windows.length}) —</option>
+                      {openWindowsQuery.data!.windows.map((w, idx) => (
+                        <option key={`${w.processName}_${idx}`} value={w.windowTitle}>
+                          [{w.processName}] {w.windowTitle}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                  <input
+                    className="input"
+                    style={{ fontSize: 12 }}
+                    placeholder="Window title match, e.g. 5884-R6-Model-Review.pptx"
+                    value={shareWindowMatch}
+                    onChange={(e) => setShareWindowMatch(e.target.value)}
+                  />
+                </div>
+              )}
+
+              <div>
+                <label className="label" style={{ fontSize: 11.5 }}>
+                  Friendly Document / Window Name (Spoken in Your Approval Call &amp; Meeting)
+                </label>
+                <input
+                  className="input"
+                  style={{ fontSize: 12 }}
+                  placeholder="e.g. Project 5884 R6 60% Model Review Presentation"
+                  value={shareDisplayLabel}
+                  onChange={(e) => setShareDisplayLabel(e.target.value)}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {saveError && (
+          <div style={{ background: '#fef2f2', border: '1px solid #fecaca', color: '#991b1b', padding: '8px 10px', borderRadius: 6, fontSize: 12, marginBottom: 10 }}>
+            ⚠ {saveError}
+          </div>
+        )}
+
         <div className="dialog-actions">
           <button type="button" className="btn btn-outline" onClick={onClose}>
             Cancel
@@ -322,7 +492,7 @@ export function MeetingTalkingPointsModal({
             onClick={() => saveMutation.mutate()}
           >
             <Save size={14} />
-            {saveMutation.isPending ? 'Saving Script…' : 'Save Talking Points'}
+            {saveMutation.isPending ? 'Saving…' : 'Save Script & Screen-Share Target'}
           </button>
         </div>
       </div>

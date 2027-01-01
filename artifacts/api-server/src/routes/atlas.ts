@@ -2535,6 +2535,16 @@ router.patch("/atlas/live-meetings/:id/talking-points", async (req, res): Promis
     updateFields.meetingTalkingPoints = normalizeTalkingPoints(rawPts);
   }
 
+  if (body.screenShareConfig !== undefined) {
+    try {
+      const { normalizeScreenShareConfig } = await import("../lib/screenShareService.js");
+      updateFields.screenShareConfig = normalizeScreenShareConfig(body.screenShareConfig);
+    } catch (ssErr: any) {
+      res.status(400).json({ error: ssErr?.message || "Invalid screen-share configuration." });
+      return;
+    }
+  }
+
   const [updated] = await db
     .update(atlasLiveMeetingsTable)
     .set(updateFields)

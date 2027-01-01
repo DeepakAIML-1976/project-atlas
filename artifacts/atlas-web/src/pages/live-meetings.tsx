@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock, ClipboardList, Mail, FileText, Volume2 } from 'lucide-react';
+import { Video, Plus, AlertTriangle, Sparkles, Send, CheckCircle2, PhoneOff, ShieldCheck, MessageSquare, Bot, UserCheck, RefreshCw, Link as LinkIcon, Trash2, Calendar, CalendarClock, ExternalLink, Play, Bell, Clock, ClipboardList, Mail, FileText, Volume2, Monitor, Square } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
 import { BotInteractionGuidelinesPanel } from '@/components/BotInteractionGuidelinesPanel';
-import { MeetingTalkingPointsModal, type MeetingTalkingPoint } from '@/components/MeetingTalkingPointsModal';
+import { MeetingTalkingPointsModal, type MeetingTalkingPoint, type MeetingScreenShareConfig } from '@/components/MeetingTalkingPointsModal';
 import { Link } from 'wouter';
 import { apiFetch } from '@/lib/api-fetch';
 
@@ -47,6 +47,29 @@ interface MeetingQuestionRecord {
   triggerId?: string | null;
 }
 
+interface MeetingScreenShareState {
+  requestId: string | null;
+  status:
+    | 'idle'
+    | 'pending_approval'
+    | 'approved'
+    | 'active_sharing'
+    | 'denied'
+    | 'expired'
+    | 'stop_requested'
+    | 'stopped'
+    | 'failed';
+  requestedBy?: string | null;
+  requestText?: string | null;
+  requestedAt?: string | null;
+  expiresAt?: string | null;
+  respondedAt?: string | null;
+  respondedVia?: string | null;
+  targetLabel?: string | null;
+  alertDeliverySummary?: string[];
+  lastError?: string | null;
+}
+
 interface LiveMeeting {
   id: string;
   meetingTitle: string;
@@ -67,6 +90,8 @@ interface LiveMeeting {
   meetingTalkingPoints?: MeetingTalkingPoint[] | null;
   answeredQuestions?: MeetingQuestionRecord[] | null;
   botIntroducedAt?: string | null;
+  screenShareConfig?: MeetingScreenShareConfig | null;
+  screenShareState?: MeetingScreenShareState | null;
   transcriptLog?: TranscriptLogEntry[] | null;
   meetingMomSummary?: MeetingMomSummary | null;
   momEmailedAt?: string | null;
@@ -439,6 +464,21 @@ export function LiveMeetings() {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ botStatus }),
+      });
+    },
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings'] });
+      queryClient.invalidateQueries({ queryKey: ['/api/atlas/live-meetings', selectedMeetingId] });
+    },
+  });
+
+  const screenShareDecisionMutation = useMutation({
+    mutationFn: async (decision: 'approved' | 'denied' | 'stop') => {
+      if (!selectedMeetingId) throw new Error('No meeting selected');
+      return apiFetch(`/api/atlas/live-meetings/${selectedMeetingId}/screen-share-decision`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ decision }),
       });
     },
     onSuccess: () => {
@@ -938,6 +978,7 @@ export function LiveMeetings() {
                           const pts = Array.isArray(m.meetingTalkingPoints) ? m.meetingTalkingPoints : [];
                           const covered = pts.filter((p) => p.status === 'covered').length;
                           const hasScript = pts.length > 0 || Boolean(m.meetingScriptNotes);
+                          const hasShare = Boolean(m.screenShareConfig?.enabled);
                           return (
                             <button
                               type="button"
@@ -945,18 +986,24 @@ export function LiveMeetings() {
                               style={{
                                 fontSize: 11,
                                 padding: '3px 8px',
-                                borderColor: hasScript ? '#c65131' : undefined,
-                                color: hasScript ? '#c65131' : undefined,
-                                background: hasScript ? '#fff7ed' : undefined,
+                                borderColor: hasScript || hasShare ? '#c65131' : undefined,
+                                color: hasScript || hasShare ? '#c65131' : undefined,
+                                background: hasScript || hasShare ? '#fff7ed' : undefined,
                               }}
                               onClick={(e) => {
                                 e.stopPropagation();
                                 setScriptModalMeeting(m);
                               }}
-                              title="Add or edit talking points for the bot to deliver when prompted in this meeting"
+                              title="Configure talking points and pre-selected screen-share file/window for this meeting"
                             >
                               <ClipboardList size={12} />
-                              {pts.length > 0 ? `Points (${covered}/${pts.length})` : hasScript ? 'Script Ready' : 'Add Script / Points'}
+                              {pts.length > 0
+                                ? `Points (${covered}/${pts.length})${hasShare ? ' • 🖥 Share' : ''}`
+                                : hasScript
+                                ? `Script Ready${hasShare ? ' • 🖥 Share' : ''}`
+                                : hasShare
+                                ? '🖥 Share Target Ready'
+                                : 'Script / Share Target'}
                             </button>
                           );
                         })()}
@@ -1513,6 +1560,110 @@ export function LiveMeetings() {
                 );
               })()}
 
+              {/* Live Screen-Share Approval & Remote Stop Control Card */}
+              {(() => {
+                const ssCfg = detailQuery.data.meeting.screenShareConfig;
+                const ssState = detailQuery.data.meeting.screenShareState;
+                if (!ssCfg?.enabled && !ssState) return null;
+
+                const remSecs =
+                  ssState?.status === 'pending_approval' && ssState.expiresAt
+                    ? Math.max(0, Math.ceil((new Date(ssState.expiresAt).getTime() - clockNow) / 1000))
+                    : 0;
+
+                return (
+                  <div
+                    style={{
+                      marginBottom: 18,
+                      borderRadius: 8,
+                      padding: '12px 14px',
+                      border:
+                        ssState?.status === 'pending_approval'
+                          ? '2px solid #d97706'
+                          : ssState?.status === 'active_sharing' || ssState?.status === 'approved'
+                          ? '2px solid #16a34a'
+                          : '1px solid #cbd5e1',
+                      background:
+                        ssState?.status === 'pending_approval'
+                          ? '#fffbeb'
+                          : ssState?.status === 'active_sharing' || ssState?.status === 'approved'
+                          ? '#f0fdf4'
+                          : '#f8fafc',
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 700, fontSize: 13, color: '#0f172a' }}>
+                        <Monitor size={15} color="#2563eb" />
+                        Governed Screen-Share Control (Window / File Only)
+                      </div>
+                      <span style={{ fontSize: 11, fontWeight: 600, color: '#166534' }}>
+                        🔒 Target: {ssCfg?.displayLabel || ssCfg?.windowTitleMatch || ssCfg?.filePath || 'None configured'}
+                      </span>
+                    </div>
+
+                    {ssState?.status === 'pending_approval' && (
+                      <div>
+                        <div style={{ fontSize: 12.5, color: '#92400e', marginBottom: 8, lineHeight: 1.45 }}>
+                          🔔 <strong>{ssState.requestedBy || 'Participant'}</strong> requested screen sharing:{' '}
+                          <em>"{ssState.requestText}"</em>
+                          <br />
+                          Alert sent ({(ssState.alertDeliverySummary || []).join(', ') || 'Local UI'}) •{' '}
+                          <strong>Expires in {Math.floor(remSecs / 60)}m {remSecs % 60}s</strong>
+                        </div>
+                        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            style={{ background: '#16a34a', borderColor: '#16a34a', fontSize: 12, padding: '6px 14px' }}
+                            disabled={screenShareDecisionMutation.isPending}
+                            onClick={() => screenShareDecisionMutation.mutate('approved')}
+                          >
+                            <CheckCircle2 size={13} /> Approve &amp; Share Selected Window
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-outline"
+                            style={{ borderColor: '#dc2626', color: '#dc2626', fontSize: 12, padding: '6px 14px' }}
+                            disabled={screenShareDecisionMutation.isPending}
+                            onClick={() => screenShareDecisionMutation.mutate('denied')}
+                          >
+                            Deny Request
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {(ssState?.status === 'active_sharing' || ssState?.status === 'approved') && (
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                        <span style={{ fontSize: 12.5, color: '#166534', fontWeight: 600 }}>
+                          🟢 Currently sharing ONLY "{ssState.targetLabel || ssCfg?.displayLabel || 'Pre-Selected Window'}" in Teams
+                        </span>
+                        <button
+                          type="button"
+                          className="btn btn-outline"
+                          style={{ borderColor: '#dc2626', color: '#dc2626', background: '#fef2f2', fontSize: 12, padding: '5px 12px' }}
+                          disabled={screenShareDecisionMutation.isPending}
+                          onClick={() => screenShareDecisionMutation.mutate('stop')}
+                        >
+                          <Square size={12} /> Stop Screen Share
+                        </button>
+                      </div>
+                    )}
+
+                    {ssState &&
+                      ssState.status !== 'pending_approval' &&
+                      ssState.status !== 'active_sharing' &&
+                      ssState.status !== 'approved' &&
+                      ssState.status !== 'idle' && (
+                        <div style={{ fontSize: 12, color: '#475569' }}>
+                          Last screen-share status: <strong>{ssState.status.toUpperCase()}</strong>
+                          {ssState.lastError ? ` — ${ssState.lastError}` : ''}
+                        </div>
+                      )}
+                  </div>
+                );
+              })()}
+
               {/* Live Question Ledger: Answered vs Unanswered */}
               {(() => {
                 const ledger = Array.isArray(detailQuery.data.meeting.answeredQuestions)
@@ -1857,6 +2008,7 @@ export function LiveMeetings() {
           meetingTitle={scriptModalMeeting.meetingTitle}
           initialNotes={scriptModalMeeting.meetingScriptNotes}
           initialPoints={scriptModalMeeting.meetingTalkingPoints}
+          initialScreenShareConfig={scriptModalMeeting.screenShareConfig}
           onClose={() => setScriptModalMeeting(null)}
         />
       )}

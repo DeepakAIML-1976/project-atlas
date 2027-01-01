@@ -284,6 +284,34 @@ async function markBotIntroducedWithAtlas({ workspaceId, liveMeetingId, introTex
   }
 }
 
+async function pollScreenShareStateWithAtlas(workspaceId, liveMeetingId) {
+  if (!workspaceId || !liveMeetingId) return null;
+  try {
+    const res = await fetch(
+      `${ATLAS_API_BASE}/api/atlas/integrations/companion/screen-share-state?workspaceId=${encodeURIComponent(workspaceId)}&liveMeetingId=${encodeURIComponent(liveMeetingId)}`,
+    );
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+async function ackScreenShareStateWithAtlas(workspaceId, liveMeetingId, fields) {
+  if (!workspaceId || !liveMeetingId) return;
+  try {
+    await fetch(`${ATLAS_API_BASE}/api/atlas/integrations/companion/screen-share-ack`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        workspaceId,
+        liveMeetingId,
+        ...fields,
+      }),
+    });
+  } catch {}
+}
+
 async function loadWorkspaceMeetingPolicy(workspaceId) {
   if (LOCAL_API_ONLY || !pool) {
     try {
@@ -2423,6 +2451,150 @@ function Invoke-AtlasAction($action, $payload, $wantDebug) {
     return [pscustomobject]@{ switched = $picked; selected = $pickedName }
   }
 
+  if ($action -eq "stop_share") {
+    # Scan all Teams windows (including floating compact Presenter bar at top of screen!) ONLY for explicit "Stop sharing" / "Stop presenting" button
+    foreach ($tw in $candidateWins) {
+      Wake-Win $tw $true
+      $tBtns = $tw.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:btnCond)
+      foreach ($tb in $tBtns) {
+        $tbn = ""; $tba = ""
+        try { $tbn = [string]$tb.Current.Name; $tba = [string]$tb.Current.AutomationId } catch { }
+        if ($tbn -match "^(Stop sharing|Stop presenting)" -or $tba -match "stop-sharing|stopSharing|presenter-toolbar-stop") {
+          Click-El $tb $true | Out-Null
+          Start-Sleep -Milliseconds 400
+          return [pscustomobject]@{ stopped = $true; button = $tbn }
+        }
+      }
+    }
+    Wake-CallToolbar $callWin
+    $refBtns = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:btnCond)
+    foreach ($rb in $refBtns) {
+      $rbn = ""; $rba = ""
+      try { $rbn = [string]$rb.Current.Name; $rba = [string]$rb.Current.AutomationId } catch { }
+      if ($rbn -match "^(Stop sharing|Stop presenting)" -or $rba -match "stop-sharing|stopSharing|presenter-toolbar-stop") {
+        Click-El $rb $true | Out-Null
+        Start-Sleep -Milliseconds 400
+        return [pscustomobject]@{ stopped = $true; button = $rbn }
+      }
+    }
+    return [pscustomobject]@{ stopped = $false; reason = "not_currently_sharing" }
+  }
+
+  if ($action -eq "start_window_share" -and $payload) {
+    $cfg = $payload | ConvertFrom-Json
+    $targetType = [string]$cfg.targetType
+    $filePath = [string]$cfg.filePath
+    $winMatch = [string]$cfg.windowTitleMatch
+
+    $checkStr = "$filePath $winMatch"
+    if ($checkStr -match "(?i)(outlook|project atlas|1password|bitwarden|keepass)") {
+      return [pscustomobject]@{ shared = $false; reason = "Blocked by privacy guard (Outlook / Project Atlas cannot be shared)" }
+    }
+
+    $matchTitle = $winMatch
+    if ($targetType -eq "file" -and $filePath) {
+      if (-not (Test-Path -LiteralPath $filePath)) {
+        return [pscustomobject]@{ shared = $false; reason = "Pre-selected file not found on workstation: $filePath" }
+      }
+      $baseName = [System.IO.Path]::GetFileNameWithoutExtension($filePath)
+      $existingProc = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -and $_.MainWindowTitle -match [regex]::Escape($baseName) -and $_.ProcessName -notmatch "^(OUTLOOK|ms-teams|Project Atlas)" } | Select-Object -First 1
+      if (-not $existingProc) {
+        Start-Process -FilePath $filePath | Out-Null
+        for ($wi = 0; $wi -lt 10; $wi++) {
+          Start-Sleep -Milliseconds 450
+          $existingProc = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -and $_.MainWindowTitle -match [regex]::Escape($baseName) -and $_.ProcessName -notmatch "^(OUTLOOK|ms-teams|Project Atlas)" } | Select-Object -First 1
+          if ($existingProc) { break }
+        }
+      }
+      if ($existingProc) {
+        try { [AtlasCallWin32]::ShowWindow([IntPtr]$existingProc.MainWindowHandle, 4) | Out-Null } catch { }
+        if (-not $matchTitle) { $matchTitle = [string]$existingProc.MainWindowTitle }
+      } elseif (-not $matchTitle) {
+        $matchTitle = $baseName
+      }
+    } elseif ($matchTitle) {
+      $winProc = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 -and $_.MainWindowTitle -and $_.MainWindowTitle -match [regex]::Escape($matchTitle) -and $_.ProcessName -notmatch "^(OUTLOOK|ms-teams|Project Atlas)" } | Select-Object -First 1
+      if ($winProc) {
+        try { [AtlasCallWin32]::ShowWindow([IntPtr]$winProc.MainWindowHandle, 4) | Out-Null } catch { }
+      }
+    }
+
+    if (-not $matchTitle) {
+      return [pscustomobject]@{ shared = $false; reason = "No pre-selected window title configured" }
+    }
+
+    # Bring Teams call window forward and open the Share Tray
+    Wake-Win $callWin $true
+    Wake-CallToolbar $callWin
+    $callBtns = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $script:btnCond)
+    $shareBtn = $null
+    foreach ($b in $callBtns) {
+      $bn = ""; $ba = ""
+      try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+      if ($bn -match "^(Stop sharing|Stop presenting)") {
+        return [pscustomobject]@{ shared = $true; alreadySharing = $true; windowShared = $matchTitle }
+      }
+      if ($ba -eq "share-button" -or $bn -match "^Share(\s|$|\()") {
+        $shareBtn = $b
+        break
+      }
+    }
+    if (-not $shareBtn) {
+      return [pscustomobject]@{ shared = $false; reason = "Teams Share button not found on call toolbar" }
+    }
+
+    Click-El $shareBtn $true | Out-Null
+    Start-Sleep -Milliseconds 1400
+    Wake-Win $callWin $true
+
+    # STRICT WINDOW-ONLY SELECTION: NEVER click Screen / Entire screen / Desktop / Outlook!
+    $forbiddenShareRe = "(?i)(^Screen$|^Screen\s+\d|Entire screen|Desktop|Display\s+\d|Outlook|Project Atlas)"
+    $escapedTarget = [regex]::Escape($matchTitle)
+
+    function Find-SpecificShareWindowTile($winRoot, $pat, $forbidPat) {
+      $all = $winRoot.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      foreach ($el in $all) {
+        $en = ""; $ct = ""
+        try { $en = ([string]$el.Current.Name).Trim(); $ct = [string]$el.Current.ControlType.ProgrammaticName } catch { continue }
+        if (-not $en -or $en -match $forbidPat) { continue }
+        if ($ct -match "Button|ListItem|MenuItem|Custom|Group|RadioButton|Image" -and $en -match $pat) {
+          return $el
+        }
+      }
+      return $null
+    }
+
+    $tile = Find-SpecificShareWindowTile $callWin $escapedTarget $forbiddenShareRe
+    if (-not $tile) {
+      # Click the "Window" category card inside New Teams v2 Share Tray to expand individual open windows
+      $trayEls = $callWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, [System.Windows.Automation.Condition]::TrueCondition)
+      foreach ($te in $trayEls) {
+        $ten = ""; $tea = ""; $tct = ""
+        try { $ten = ([string]$te.Current.Name).Trim(); $tea = [string]$te.Current.AutomationId; $tct = [string]$te.Current.ControlType.ProgrammaticName } catch { continue }
+        if ($tct -match "Button|ListItem|TabItem|Group|Custom" -and ($tea -match "window" -or $ten -match "^Window(s)?(\s|$|\(|\d)")) {
+          Click-El $te $true | Out-Null
+          Start-Sleep -Milliseconds 1000
+          Wake-Win $callWin $true
+          break
+        }
+      }
+      $tile = Find-SpecificShareWindowTile $callWin $escapedTarget $forbiddenShareRe
+    }
+
+    if ($tile) {
+      $pickedLabel = ""
+      try { $pickedLabel = [string]$tile.Current.Name } catch { $pickedLabel = $matchTitle }
+      Click-El $tile $true | Out-Null
+      Start-Sleep -Milliseconds 900
+      return [pscustomobject]@{ shared = $true; windowShared = $pickedLabel }
+    }
+
+    # Close Share Tray safely without sharing anything if the pre-selected window isn't open
+    [System.Windows.Forms.SendKeys]::SendWait("{ESC}")
+    Start-Sleep -Milliseconds 200
+    return [pscustomobject]@{ shared = $false; reason = "Target window '$matchTitle' was not found in Teams Window picker" }
+  }
+
   if ($action -eq "send_chat" -and $payload) {
     Wake-Win $callWin $true
     Start-Sleep -Milliseconds 250
@@ -2744,6 +2916,12 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
     "hello everyone. this is deepak's ai representative",
     "attending on deepak's behalf",
     "i've noted that question for deepak",
+    "i have sent an approval alert to deepak to share",
+    "deepak has approved screen sharing",
+    "deepak is unable to authorize screen sharing",
+    "i wasn't able to reach deepak within 3 minutes",
+    "understood — stopping screen sharing now",
+    "deepak has stopped screen sharing",
     "atlas ai assistant is active",
     "deepak's ai representative",
   ]);
@@ -2820,8 +2998,97 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
   let hasIntroduced = Boolean(sessionState.botIntroducedAt);
   let waitingForParticipantsLogged = false;
   let livePollsAfterBaseline = 0;
+  let isCurrentlyScreenSharing = false;
   let pollCount = 0;
   const maxEndMs = Date.now() + 3 * 60 * 60 * 1000;
+
+  const announceScreenShareNotice = async (msgText) => {
+    const cleanMsg = String(msgText || "").trim();
+    if (!cleanMsg) return;
+    markSeen(cleanMsg.toLowerCase());
+    botSentPrefixes.add(cleanMsg.toLowerCase().slice(0, 48));
+    const ws = new Set(extractSigWords(cleanMsg));
+    if (ws.size >= 4) recentBotReplyWordSets.push(ws);
+
+    const doChat =
+      effectiveMode === "chat_only" ||
+      effectiveMode === "voice_and_chat" ||
+      effectiveMode === "smart_auto";
+    const doVoice =
+      effectiveMode === "voice_only" ||
+      effectiveMode === "voice_and_chat" ||
+      effectiveMode === "smart_auto";
+
+    if (doChat) {
+      await runNativeTeamsAction("send_chat", cleanMsg);
+    }
+    if (doVoice) {
+      await runNativeTeamsAction("unmute");
+      await new Promise((r) => setTimeout(r, 300));
+      try {
+        await speakText(cleanMsg, { ...policy, audioOutputDevice: resolvedAudioDevice });
+      } catch {}
+      await new Promise((r) => setTimeout(r, 250));
+      await runNativeTeamsAction("mute");
+      await drainOwnSpeechCaptions();
+      lastAutoReplyMs = Date.now();
+    }
+  };
+
+  const checkScreenShareLifecycle = async () => {
+    const ss = await pollScreenShareStateWithAtlas(workspaceId, meetingId);
+    if (!ss?.found || !ss.state) return;
+    const st = ss.state;
+    const cfg = ss.config;
+    const label = st.targetLabel || cfg?.displayLabel || cfg?.windowTitleMatch || "the approved window";
+
+    if (st.status === "approved") {
+      lastRoomActivityMs = Date.now();
+      console.log(`[TeamsJoiner] Screen-share APPROVED by Deepak (via ${st.respondedVia || "remote"}) -> sharing ONLY window "${label}"...`);
+      const shareRes = await runNativeTeamsAction("start_window_share", JSON.stringify(cfg || {}));
+      console.log(`[TeamsJoiner] start_window_share result: ${JSON.stringify(shareRes)}`);
+      if (shareRes?.shared) {
+        isCurrentlyScreenSharing = true;
+        await ackScreenShareStateWithAtlas(workspaceId, meetingId, {
+          status: "active_sharing",
+          announcedDecision: true,
+          lastError: null,
+        });
+        await announceScreenShareNotice(`Deepak has approved screen sharing — presenting "${label}" on screen now.`);
+      } else {
+        await ackScreenShareStateWithAtlas(workspaceId, meetingId, {
+          status: "failed",
+          announcedDecision: true,
+          lastError: shareRes?.reason || "Window share failed",
+        });
+        await announceScreenShareNotice(
+          `Deepak approved screen sharing, however the pre-selected window ("${label}") could not be found on the workstation.`,
+        );
+      }
+    } else if (st.status === "denied" && !st.announcedDecision) {
+      await ackScreenShareStateWithAtlas(workspaceId, meetingId, { announcedDecision: true });
+      await announceScreenShareNotice(
+        "Deepak is unable to authorize screen sharing at the moment and will follow up directly after the meeting.",
+      );
+    } else if (st.status === "expired" && !st.announcedDecision) {
+      await ackScreenShareStateWithAtlas(workspaceId, meetingId, { announcedDecision: true });
+      await announceScreenShareNotice(
+        "I wasn't able to reach Deepak within 3 minutes to authorize screen sharing — I have logged this request in the meeting notes.",
+      );
+    } else if (st.status === "stop_requested") {
+      console.log(`[TeamsJoiner] Stopping screen share (requested via ${st.respondedVia || "remote"})...`);
+      const stopRes = await runNativeTeamsAction("stop_share");
+      console.log(`[TeamsJoiner] stop_share result: ${JSON.stringify(stopRes)}`);
+      isCurrentlyScreenSharing = false;
+      await ackScreenShareStateWithAtlas(workspaceId, meetingId, {
+        status: "stopped",
+        announcedDecision: true,
+      });
+      if (st.respondedVia !== "participant_stop") {
+        await announceScreenShareNotice("Deepak has stopped screen sharing.");
+      }
+    }
+  };
 
   const drainOwnSpeechCaptions = async () => {
     botJustSpokeUntilMs = Date.now() + 14000;
@@ -3303,10 +3570,16 @@ async function monitorNativeTeamsInCall({ workspaceId, meetingId, postDisclosure
       break;
     }
 
+    // Check screen-share approval / 3-minute timeout / remote stop state on every live poll
+    await checkScreenShareLifecycle();
+
     // Check inactivity auto-leave threshold after scanning incoming utterances
     if (inactivityTimeoutMs > 0 && Date.now() - lastRoomActivityMs >= inactivityTimeoutMs) {
       const label = envOverrideSecs > 0 ? `${envOverrideSecs} second(s)` : `${inactivityMins} minute(s)`;
       console.log(`[TeamsJoiner] No meeting activity for ${label} — auto-leaving native Teams call cleanly.`);
+      if (isCurrentlyScreenSharing) {
+        await runNativeTeamsAction("stop_share");
+      }
       if (switchedTeamsMicToCable) {
         const restoreRes = await runNativeTeamsAction("select_mic", "Digital Microphone");
         console.log(`[TeamsJoiner] Restored normal Teams microphone before leaving: ${JSON.stringify(restoreRes)}`);

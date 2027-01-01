@@ -252,6 +252,8 @@ export const FULL_ATLAS_DDL_STATEMENTS: string[] = [
     "meeting_talking_points" jsonb NOT NULL DEFAULT '[]'::jsonb,
     "answered_questions" jsonb NOT NULL DEFAULT '[]'::jsonb,
     "bot_introduced_at" timestamp with time zone,
+    "screen_share_config" jsonb,
+    "screen_share_state" jsonb,
     "transcript_log" jsonb NOT NULL DEFAULT '[]'::jsonb,
     "meeting_mom_summary" jsonb,
     "mom_emailed_at" timestamp with time zone,
@@ -260,6 +262,21 @@ export const FULL_ATLAS_DDL_STATEMENTS: string[] = [
     "created_at" timestamp with time zone NOT NULL DEFAULT now()
   )`,
   `CREATE INDEX IF NOT EXISTS "atlas_live_meetings_workspace_idx" ON "atlas_live_meetings" ("workspace_id")`,
+
+  `CREATE TABLE IF NOT EXISTS "atlas_screen_share_relays" (
+    "request_id" text PRIMARY KEY,
+    "workspace_id" text NOT NULL,
+    "live_meeting_id" text NOT NULL,
+    "meeting_title" text NOT NULL,
+    "requested_by" text NOT NULL,
+    "target_label" text NOT NULL,
+    "token_hash" text NOT NULL,
+    "status" text NOT NULL DEFAULT 'pending_approval',
+    "responded_via" text,
+    "expires_at" timestamp with time zone NOT NULL,
+    "responded_at" timestamp with time zone,
+    "created_at" timestamp with time zone NOT NULL DEFAULT now()
+  )`,
 
   `CREATE TABLE IF NOT EXISTS "atlas_meeting_triggers" (
     "id" text PRIMARY KEY,
@@ -458,6 +475,8 @@ export const INCREMENTAL_COLUMN_MIGRATIONS: string[] = [
   `ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "mom_emailed_at" timestamp with time zone`,
   `ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "answered_questions" jsonb NOT NULL DEFAULT '[]'::jsonb`,
   `ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "bot_introduced_at" timestamp with time zone`,
+  `ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "screen_share_config" jsonb`,
+  `ALTER TABLE "atlas_live_meetings" ADD COLUMN IF NOT EXISTS "screen_share_state" jsonb`,
   `ALTER TABLE "atlas_twin_preferences" ADD COLUMN IF NOT EXISTS "meeting_interaction_policy" jsonb`,
   `ALTER TABLE "atlas_twin_preferences" ADD COLUMN IF NOT EXISTS "owner_is_online" boolean NOT NULL DEFAULT false`,
   `ALTER TABLE "atlas_twins" ADD COLUMN IF NOT EXISTS "owner_email" text`,
