@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { getActiveOwnerEmail } from '@workspace/api-client-react';
 import { ErrorState, Load, PageHead, formatDate } from '@/components/atlas-ui';
+import { atlasConfirm } from '@/components/AtlasDialogHost';
 import { apiFetch, getSessionToken, resolveApiUrl } from '@/lib/api-fetch';
 
 interface PlatformInfo {
@@ -437,8 +438,8 @@ export function PlatformSettings() {
             <button
               className="btn btn-primary"
               disabled={!targetDbUrl.trim() || migrateMutation.isPending}
-              onClick={() => {
-                if (window.confirm('Migrate all data from this database into the target Company PostgreSQL server? Existing rows on target are safely preserved (ON CONFLICT DO NOTHING).')) {
+              onClick={async () => {
+                if (await atlasConfirm('Migrate all data from this database into the target Company PostgreSQL server? Existing rows on target are safely preserved (ON CONFLICT DO NOTHING).', { title: 'Confirm Database Migration', confirmLabel: 'Start Migration', danger: false })) {
                   migrateMutation.mutate({ dryRun: false });
                 }
               }}

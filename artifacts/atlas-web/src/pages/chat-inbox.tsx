@@ -3,6 +3,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { MessageSquare, RefreshCw, Plus, Sparkles, CheckCircle2, Copy, Send, Trash2, Edit3, Bot, Video } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { TopBarAppHealthPill } from '@/components/ClientAppHealthBanner';
+import { atlasConfirm } from '@/components/AtlasDialogHost';
 import { apiFetch } from '@/lib/api-fetch';
 
 interface ChatDraft {
@@ -184,8 +185,8 @@ export function ChatInbox() {
             <button
               className="btn btn-outline"
               disabled={clearAllChatsMutation.isPending}
-              onClick={() => {
-                if (confirm('Are you sure you want to clear all Teams and Zoom chat data from the database?')) {
+              onClick={async () => {
+                if (await atlasConfirm('Are you sure you want to clear all Teams and Zoom chat data from the database?')) {
                   clearAllChatsMutation.mutate();
                 }
               }}

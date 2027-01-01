@@ -117,6 +117,17 @@ export function BotInteractionGuidelinesPanel() {
   const [draft, setDraft] = useState<MeetingInteractionPolicy>(DEFAULT_POLICY);
   const [wakeText, setWakeText] = useState(DEFAULT_POLICY.wakePhrases.join(', '));
   const [restrictedText, setRestrictedText] = useState(DEFAULT_POLICY.restrictedTopics.join(', '));
+  const [numInputs, setNumInputs] = useState({
+    minConfidencePct: String(Math.round(DEFAULT_POLICY.minConfidenceForAutoReply * 100)),
+    cooldownSeconds: String(DEFAULT_POLICY.cooldownSeconds),
+    inactivityTimeoutMinutes: String(DEFAULT_POLICY.inactivityTimeoutMinutes),
+    maxVoiceWords: String(DEFAULT_POLICY.maxVoiceWords),
+    silencePauseSeconds: String(DEFAULT_POLICY.silencePauseSeconds),
+    speechRate: String(DEFAULT_POLICY.speechRate),
+  });
+  const guidelinesHydratedRef = useRef(false);
+  const ssHydratedRef = useRef(false);
+  const voiceHydratedRef = useRef(false);
   const [savedBanner, setSavedBanner] = useState(false);
 
   // Voice Clone Studio state
@@ -186,7 +197,8 @@ export function BotInteractionGuidelinesPanel() {
 
   useEffect(() => {
     const c = ssAlertConfigQuery.data?.config;
-    if (c) {
+    if (c && !ssHydratedRef.current) {
+      ssHydratedRef.current = true;
       setSsOwnerEmail(c.ownerEmail || 'deepak.paranjape@kentplc.com');
       setSsOwnerPhone(c.ownerPhone || '');
       setSsEmailAlert(c.enableEmailAlert !== false);
@@ -247,7 +259,8 @@ export function BotInteractionGuidelinesPanel() {
   });
 
   useEffect(() => {
-    if (voiceConfigQuery.data?.config) {
+    if (voiceConfigQuery.data?.config && !voiceHydratedRef.current) {
+      voiceHydratedRef.current = true;
       setAzRegionInput(voiceConfigQuery.data.config.azureSpeechRegion || 'centralindia');
       setAzVoiceInput(voiceConfigQuery.data.config.azureVoiceName || 'en-IN-PrabhatNeural');
     }
@@ -438,11 +451,20 @@ export function BotInteractionGuidelinesPanel() {
   });
 
   useEffect(() => {
-    if (guidelinesQuery.data?.guidelines) {
+    if (guidelinesQuery.data?.guidelines && !guidelinesHydratedRef.current) {
+      guidelinesHydratedRef.current = true;
       const g = guidelinesQuery.data.guidelines;
       setDraft(g);
       setWakeText((g.wakePhrases || []).join(', '));
       setRestrictedText((g.restrictedTopics || []).join(', '));
+      setNumInputs({
+        minConfidencePct: String(Math.round((g.minConfidenceForAutoReply ?? 0.8) * 100)),
+        cooldownSeconds: String(g.cooldownSeconds ?? 15),
+        inactivityTimeoutMinutes: String(g.inactivityTimeoutMinutes ?? 10),
+        maxVoiceWords: String(g.maxVoiceWords ?? 45),
+        silencePauseSeconds: String(g.silencePauseSeconds ?? 2),
+        speechRate: String(g.speechRate ?? 1.0),
+      });
     }
   }, [guidelinesQuery.data]);
 
@@ -662,12 +684,17 @@ export function BotInteractionGuidelinesPanel() {
                     min={50}
                     max={100}
                     className="input"
-                    value={Math.round(draft.minConfidenceForAutoReply * 100)}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        minConfidenceForAutoReply: Math.min(1, Math.max(0.5, Number(e.target.value) / 100)),
-                      })
+                    value={numInputs.minConfidencePct}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setNumInputs((p) => ({ ...p, minConfidencePct: raw }));
+                      const n = Number(raw);
+                      if (raw !== '' && !Number.isNaN(n)) {
+                        setDraft((d) => ({ ...d, minConfidenceForAutoReply: Math.min(1, Math.max(0.5, n / 100)) }));
+                      }
+                    }}
+                    onBlur={() =>
+                      setNumInputs((p) => ({ ...p, minConfidencePct: String(Math.round(draft.minConfidenceForAutoReply * 100)) }))
                     }
                   />
                 </div>
@@ -678,8 +705,16 @@ export function BotInteractionGuidelinesPanel() {
                     min={5}
                     max={120}
                     className="input"
-                    value={draft.cooldownSeconds}
-                    onChange={(e) => setDraft({ ...draft, cooldownSeconds: Number(e.target.value) || 15 })}
+                    value={numInputs.cooldownSeconds}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setNumInputs((p) => ({ ...p, cooldownSeconds: raw }));
+                      const n = Number(raw);
+                      if (raw !== '' && !Number.isNaN(n)) {
+                        setDraft((d) => ({ ...d, cooldownSeconds: Math.max(5, Math.min(120, n)) }));
+                      }
+                    }}
+                    onBlur={() => setNumInputs((p) => ({ ...p, cooldownSeconds: String(draft.cooldownSeconds) }))}
                   />
                 </div>
                 <div className="field" style={{ marginBottom: 0 }}>
@@ -691,12 +726,17 @@ export function BotInteractionGuidelinesPanel() {
                     min={0}
                     max={120}
                     className="input"
-                    value={draft.inactivityTimeoutMinutes ?? 10}
-                    onChange={(e) =>
-                      setDraft({
-                        ...draft,
-                        inactivityTimeoutMinutes: Math.max(0, Math.min(120, Number(e.target.value) || 0)),
-                      })
+                    value={numInputs.inactivityTimeoutMinutes}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setNumInputs((p) => ({ ...p, inactivityTimeoutMinutes: raw }));
+                      const n = Number(raw);
+                      if (raw !== '' && !Number.isNaN(n)) {
+                        setDraft((d) => ({ ...d, inactivityTimeoutMinutes: Math.max(0, Math.min(120, n)) }));
+                      }
+                    }}
+                    onBlur={() =>
+                      setNumInputs((p) => ({ ...p, inactivityTimeoutMinutes: String(draft.inactivityTimeoutMinutes ?? 10) }))
                     }
                   />
                 </div>
@@ -717,8 +757,16 @@ export function BotInteractionGuidelinesPanel() {
                     min={15}
                     max={150}
                     className="input"
-                    value={draft.maxVoiceWords}
-                    onChange={(e) => setDraft({ ...draft, maxVoiceWords: Number(e.target.value) || 45 })}
+                    value={numInputs.maxVoiceWords}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setNumInputs((p) => ({ ...p, maxVoiceWords: raw }));
+                      const n = Number(raw);
+                      if (raw !== '' && !Number.isNaN(n)) {
+                        setDraft((d) => ({ ...d, maxVoiceWords: Math.max(15, Math.min(150, n)) }));
+                      }
+                    }}
+                    onBlur={() => setNumInputs((p) => ({ ...p, maxVoiceWords: String(draft.maxVoiceWords) }))}
                     title="Replies longer than this automatically switch to Meeting Chat"
                   />
                 </div>
@@ -730,10 +778,16 @@ export function BotInteractionGuidelinesPanel() {
                     min={0.5}
                     max={10}
                     className="input"
-                    value={draft.silencePauseSeconds}
-                    onChange={(e) =>
-                      setDraft({ ...draft, silencePauseSeconds: Number(e.target.value) || 2 })
-                    }
+                    value={numInputs.silencePauseSeconds}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setNumInputs((p) => ({ ...p, silencePauseSeconds: raw }));
+                      const n = Number(raw);
+                      if (raw !== '' && !Number.isNaN(n)) {
+                        setDraft((d) => ({ ...d, silencePauseSeconds: Math.max(0.5, Math.min(10, n)) }));
+                      }
+                    }}
+                    onBlur={() => setNumInputs((p) => ({ ...p, silencePauseSeconds: String(draft.silencePauseSeconds) }))}
                   />
                 </div>
               </div>
@@ -794,8 +848,16 @@ export function BotInteractionGuidelinesPanel() {
                     min={0.75}
                     max={1.4}
                     className="input"
-                    value={draft.speechRate}
-                    onChange={(e) => setDraft({ ...draft, speechRate: Number(e.target.value) || 1.0 })}
+                    value={numInputs.speechRate}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setNumInputs((p) => ({ ...p, speechRate: raw }));
+                      const n = Number(raw);
+                      if (raw !== '' && !Number.isNaN(n)) {
+                        setDraft((d) => ({ ...d, speechRate: Math.max(0.75, Math.min(1.4, n)) }));
+                      }
+                    }}
+                    onBlur={() => setNumInputs((p) => ({ ...p, speechRate: String(draft.speechRate) }))}
                   />
                 </div>
               </div>

@@ -21,6 +21,9 @@ import { PlatformSettings } from '@/pages/platform-settings';
 import { LoginPage } from '@/pages/login';
 import { getSessionToken, removeSessionToken } from '@/lib/api-fetch';
 import { SessionMonitor } from '@/components/SessionMonitor';
+import { AtlasDialogHost, installElectronSafeDialogs } from '@/components/AtlasDialogHost';
+
+installElectronSafeDialogs();
 
 const queryClient = new QueryClient({defaultOptions:{queries:{retry:1,refetchOnWindowFocus:false}}});
 const rawClerkKey = import.meta.env.VITE_CLERK_PUBLISHABLE_KEY ?? "";
@@ -147,5 +150,5 @@ function ClerkRoutes(){
     <QueryClientProvider client={queryClient}><CacheResetOnUserChange/><Routes/></QueryClientProvider>
   </ClerkProvider>;
 }
-function App(){return <WouterRouter base={basePath}><ClerkRoutes/></WouterRouter>;}
+function App(){return <WouterRouter base={basePath}><AtlasDialogHost/><ClerkRoutes/></WouterRouter>;}
 export default App;

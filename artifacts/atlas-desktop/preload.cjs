@@ -6,4 +6,5 @@ contextBridge.exposeInMainWorld("atlasDesktop", {
   getVersion: () => ipcRenderer.invoke("atlas:get-version"),
   syncCalendarNow: () => ipcRenderer.invoke("atlas:sync-calendar-now"),
   openDataFolder: () => ipcRenderer.invoke("atlas:open-data-folder"),
+  focusWindow: () => ipcRenderer.invoke("atlas:focus-window"),
 });

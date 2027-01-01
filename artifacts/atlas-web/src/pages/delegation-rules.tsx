@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Shield, Plus, Trash2, CheckCircle2, AlertOctagon, Sliders, ShieldCheck, Lock } from 'lucide-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
+import { atlasConfirm } from '@/components/AtlasDialogHost';
 import { apiFetch } from '@/lib/api-fetch';
 
 interface DelegationRule {
@@ -144,8 +145,8 @@ export function DelegationRules() {
                 <button
                   className="icon-button"
                   style={{ color: '#dc2626' }}
-                  onClick={() => {
-                    if (window.confirm('Delete this delegation rule?')) {
+                  onClick={async () => {
+                    if (await atlasConfirm('Delete this delegation rule?')) {
                       deleteMutation.mutate(rule.id);
                     }
                   }}

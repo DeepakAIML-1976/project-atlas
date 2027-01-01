@@ -139,6 +139,19 @@ async function startEmbeddedApiServer() {
   }
 }
 
+function focusMainWindow(forceWin32Reset = false) {
+  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  if (forceWin32Reset && mainWindow.isVisible()) {
+    mainWindow.blur();
+  }
+  mainWindow.show();
+  mainWindow.focus();
+  if (mainWindow.webContents && !mainWindow.webContents.isDestroyed()) {
+    mainWindow.webContents.focus();
+  }
+}
+
 function createMainWindow() {
   mainWindow = new BrowserWindow({
     width: 1360,
@@ -178,6 +191,18 @@ function createMainWindow() {
     return { action: "deny" };
   });
 
+  mainWindow.on("focus", () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.focus();
+    }
+  });
+
+  mainWindow.on("show", () => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.webContents.isDestroyed()) {
+      mainWindow.webContents.focus();
+    }
+  });
+
   // Minimize to System Tray instead of quitting so meeting alarms & Outlook sync stay alive 24/7
   mainWindow.on("close", (event) => {
     if (!isQuitting) {
@@ -194,10 +219,7 @@ function buildTrayMenu() {
     {
       label: "Open Project Atlas",
       click: () => {
-        if (mainWindow) {
-          mainWindow.show();
-          mainWindow.focus();
-        }
+        focusMainWindow();
       },
     },
     {
@@ -210,8 +232,7 @@ function buildTrayMenu() {
       click: () => {
         if (mainWindow) {
           mainWindow.loadURL(`http://127.0.0.1:${apiPort}/live-meetings`);
-          mainWindow.show();
-          mainWindow.focus();
+          focusMainWindow();
         }
       },
     },
@@ -220,8 +241,7 @@ function buildTrayMenu() {
       click: () => {
         if (mainWindow) {
           mainWindow.loadURL(`http://127.0.0.1:${apiPort}/authorization-inbox`);
-          mainWindow.show();
-          mainWindow.focus();
+          focusMainWindow();
         }
       },
     },
@@ -230,8 +250,7 @@ function buildTrayMenu() {
       click: () => {
         if (mainWindow) {
           mainWindow.loadURL(`http://127.0.0.1:${apiPort}/platform`);
-          mainWindow.show();
-          mainWindow.focus();
+          focusMainWindow();
         }
       },
     },
@@ -266,15 +285,16 @@ function createSystemTray() {
   tray.setToolTip("Project Atlas — Local Workstation (Private DB + 2-Min Meeting Alarms Active)");
   tray.setContextMenu(buildTrayMenu());
   tray.on("double-click", () => {
-    if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
+    focusMainWindow();
   });
 }
 
 ipcMain.handle("atlas:get-version", () => app.getVersion());
 ipcMain.handle("atlas:open-data-folder", () => shell.openPath(resolvePaths().localDbDir));
+ipcMain.handle("atlas:focus-window", () => {
+  focusMainWindow(true);
+  return { ok: true };
+});
 ipcMain.handle("atlas:sync-calendar-now", async () => {
   try {
     const res = await fetch(`http://127.0.0.1:${apiPort}/api/healthz`);
@@ -285,11 +305,7 @@ ipcMain.handle("atlas:sync-calendar-now", async () => {
 });
 
 app.on("second-instance", () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  }
+  focusMainWindow();
 });
 
 let shutdownInProgress = false;

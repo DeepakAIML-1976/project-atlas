@@ -27,6 +27,7 @@ import { getActiveOwnerEmail } from '@workspace/api-client-react';
 import { Empty, ErrorState, GoverningNote, Load, Modal, PageHead, formatDate } from '@/components/atlas-ui';
 import { SocraticInterviewModal } from '@/components/SocraticInterviewModal';
 import { BulkKnowledgeImportModal } from '@/components/BulkKnowledgeImportModal';
+import { atlasConfirm } from '@/components/AtlasDialogHost';
 import { apiFetch, getSessionToken } from '@/lib/api-fetch';
 
 interface KnowledgeUnit {
@@ -959,8 +960,8 @@ export function KnowledgeUnits() {
                         <button
                           className="icon-button"
                           style={{ color: '#dc2626' }}
-                          onClick={() => {
-                            if (window.confirm(`Permanently delete "${unit.topic}"?`)) {
+                          onClick={async () => {
+                            if (await atlasConfirm(`Permanently delete "${unit.topic}"?`)) {
                               deleteMutation.mutate(unit.id);
                             }
                           }}
