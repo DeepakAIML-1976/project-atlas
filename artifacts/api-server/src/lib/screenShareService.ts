@@ -531,7 +531,7 @@ async function dispatchTeamsScreenShareAlert(params: {
     logger.debug({ err: err?.message }, "Teams Graph DM fallback to native desktop");
   }
 
-  // 3. Native Windows Workstation ms-teams.exe Private Self-Chat ("<Owner> (You)") via msteams: deep-link + UIA
+  // 3. Native Windows Workstation ms-teams.exe Private Self-Chat ("<Owner> (You)") via msteams: deep-link + WebView2 UIA Wake/Click/Send
   if (process.platform === "win32" && process.env.NODE_ENV !== "test" && process.env.ATLAS_SKIP_CHIME !== "1") {
     const ps = String.raw`
 $ErrorActionPreference = "SilentlyContinue"
@@ -540,8 +540,8 @@ $ownerEmail = $env:ATLAS_TEAMS_OWNER_EMAIL
 $ownerFirst = $env:ATLAS_TEAMS_OWNER_FIRST
 $msgText    = $env:ATLAS_TEAMS_ALERT_MSG
 
-$teamsProcs = Get-Process -Name "ms-teams","Teams" -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 }
-if (-not $teamsProcs) {
+$teamsAllProcs = @(Get-Process -Name "ms-teams","Teams" -ErrorAction SilentlyContinue)
+if ($teamsAllProcs.Count -eq 0) {
   Write-Output '{"sent":false,"reason":"Microsoft Teams desktop app is not running on this workstation."}'
   exit 0
 }
@@ -553,17 +553,55 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public class AtlasTeamsSelfDmWin32 {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int X, int Y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint cButtons, uint dwExtraInfo);
+  [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, IntPtr lParam, uint flags, uint timeout, out UIntPtr result);
+  [DllImport("user32.dll")] public static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowsProc lpEnumFunc, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern IntPtr SetProcessDpiAwarenessContext(IntPtr dpiContext);
+
+  public static void WakeAllChildren(IntPtr parent) {
+    UIntPtr res;
+    SendMessageTimeout(parent, 0x003D, UIntPtr.Zero, (IntPtr)(-4), 2, 200, out res);
+    EnumChildWindows(parent, (child, lp) => {
+      UIntPtr r2;
+      SendMessageTimeout(child, 0x003D, UIntPtr.Zero, (IntPtr)(-4), 2, 120, out r2);
+      return true;
+    }, IntPtr.Zero);
+  }
 }
 "@
+try { [AtlasTeamsSelfDmWin32]::SetProcessDpiAwarenessContext([IntPtr](-4)) | Out-Null } catch { }
+
+function Click-UiaCenter($el) {
+  try {
+    $rect = $el.Current.BoundingRectangle
+    if (-not $rect.IsEmpty -and $rect.Width -gt 4 -and $rect.Height -gt 4) {
+      $cx = [int]($rect.Left + ($rect.Width / 2))
+      $cy = [int]($rect.Top + ($rect.Height / 2))
+      [AtlasTeamsSelfDmWin32]::SetCursorPos($cx, $cy) | Out-Null
+      Start-Sleep -Milliseconds 90
+      [AtlasTeamsSelfDmWin32]::mouse_event(0x0002, 0, 0, 0, 0)
+      Start-Sleep -Milliseconds 45
+      [AtlasTeamsSelfDmWin32]::mouse_event(0x0004, 0, 0, 0, 0)
+      return $true
+    }
+  } catch { }
+  try { $el.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern).Invoke(); return $true } catch { }
+  return $false
+}
 
 $prevHwnd = [AtlasTeamsSelfDmWin32]::GetForegroundWindow()
 
-# Trigger Microsoft Teams official self-chat deep-link (opens "<Owner> (You)" in the Main Teams Hub Window, NOT the Meeting Call Window!)
-Start-Process "msteams:/l/chat/0/0?users=$([uri]::EscapeDataString($ownerEmail))" | Out-Null
-Start-Sleep -Milliseconds 1800
+# Trigger Microsoft Teams official self-chat deep-link WITH &message= prefill!
+# Microsoft's deep-link router opens "<Owner> (You)" in the Main Teams Hub Window and pre-populates the CKEditor compose box automatically.
+$deepLinkUri = "msteams:/l/chat/0/0?users=$([uri]::EscapeDataString($ownerEmail))&message=$([uri]::EscapeDataString($msgText))"
+Start-Process $deepLinkUri | Out-Null
+Start-Sleep -Milliseconds 2000
 
 $root = [System.Windows.Automation.AutomationElement]::RootElement
 $winCond = New-Object System.Windows.Automation.PropertyCondition([System.Windows.Automation.AutomationElement]::ControlTypeProperty, [System.Windows.Automation.ControlType]::Window)
@@ -574,28 +612,106 @@ $editCond = New-Object System.Windows.Automation.OrCondition(
 )
 
 $hubWin = $null
-$allWins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
-foreach ($w in $allWins) {
-  $wn = ""; $wpid = 0
-  try { $wn = [string]$w.Current.Name; $wpid = [int]$w.Current.ProcessId } catch { continue }
-  $p = Get-Process -Id $wpid -ErrorAction SilentlyContinue
-  if (-not $p -or $p.ProcessName -notmatch "^(ms-teams|Teams)$") { continue }
+$hwnd = [IntPtr]::Zero
+$composeBox = $null
+$readySendBtn = $null
 
-  # Strictly skip any active Meeting Call Window (which has a Leave / Hang up toolbar button) unless title explicitly says Chat | Microsoft Teams
-  $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
-  $hasLeaveCallBtn = $false
-  foreach ($b in $btns) {
-    $bn = ""; $ba = ""
-    try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
-    if ($ba -match "hangup|leave" -or $bn -match "^(Leave|Hang up)(\s|$|\()") {
-      $hasLeaveCallBtn = $true
-      break
+# Poll up to 16 attempts (~7.5s) while waking child WebView2 HWNDs via WM_GETOBJECT (0x003D) until Send button or CKEditor compose box is ready!
+for ($attempt = 0; $attempt -lt 16; $attempt++) {
+  $teamsPids = @(Get-Process -Name "ms-teams","Teams" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
+  $allWins = $root.FindAll([System.Windows.Automation.TreeScope]::Children, $winCond)
+
+  foreach ($w in $allWins) {
+    $wn = ""; $wpid = 0; $wh = [IntPtr]::Zero
+    try {
+      $wpid = [int]$w.Current.ProcessId
+      if ($teamsPids -notcontains $wpid) { continue }
+      $wn = [string]$w.Current.Name
+      $wh = [IntPtr]$w.Current.NativeWindowHandle
+    } catch { continue }
+
+    if ($wh -eq [IntPtr]::Zero) { continue }
+    if ([AtlasTeamsSelfDmWin32]::IsIconic($wh)) {
+      [AtlasTeamsSelfDmWin32]::ShowWindow($wh, 9) | Out-Null
+    }
+    # CRITICAL FOR NEW TEAMS V2: Force child msedgewebview2 HWNDs to expose their UIA tree!
+    [AtlasTeamsSelfDmWin32]::WakeAllChildren($wh)
+
+    # Strictly skip any active Meeting Call Window (which has a Leave / Hang up toolbar button) unless title explicitly says Chat | Microsoft Teams
+    $btns = $w.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    $hasLeaveCallBtn = $false
+    foreach ($b in $btns) {
+      $bn = ""; $ba = ""
+      try { $bn = [string]$b.Current.Name; $ba = [string]$b.Current.AutomationId } catch { }
+      if ($ba -match "hangup|leave" -or $bn -match "^(Leave|Hang up)(\s|$|\()") {
+        $hasLeaveCallBtn = $true
+        break
+      }
+    }
+    if (-not $hasLeaveCallBtn -or $wn -match "^Chat\s*\|") {
+      $hubWin = $w
+      $hwnd = $wh
+      if ($wn -match "^Chat\s*\|" -or $wn -match "\(You\)") { break }
     }
   }
-  if (-not $hasLeaveCallBtn -or $wn -match "^Chat\s*\|") {
-    $hubWin = $w
-    if ($wn -match "^Chat\s*\|" -or $wn -match "\(You\)") { break }
+
+  if ($hubWin -and $hwnd -ne [IntPtr]::Zero) {
+    [AtlasTeamsSelfDmWin32]::ShowWindow($hwnd, 9) | Out-Null
+    [AtlasTeamsSelfDmWin32]::SetForegroundWindow($hwnd) | Out-Null
+    [AtlasTeamsSelfDmWin32]::WakeAllChildren($hwnd)
+    Start-Sleep -Milliseconds 300
+
+    $winRect = $hubWin.Current.BoundingRectangle
+    $minComposerY = if (-not $winRect.IsEmpty -and $winRect.Height -gt 200) { $winRect.Top + ($winRect.Height * 0.35) } else { 0 }
+
+    # Check if &message= deep-link already pre-populated CKEditor and enabled the Send button!
+    $curBtns = $hubWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    foreach ($sb in $curBtns) {
+      $sbn = ""; $sba = ""; $sbe = $false
+      try {
+        $sbn = [string]$sb.Current.Name
+        $sba = [string]$sb.Current.AutomationId
+        $sbe = [bool]$sb.Current.IsEnabled
+      } catch { continue }
+      if ($sbe -and ($sba -match "(?i)(send-message|sendMessage)" -or $sbn -match "^Send(\s|$|\()")) {
+        $sr = $sb.Current.BoundingRectangle
+        if (-not $sr.IsEmpty -and $sr.Top -ge $minComposerY) {
+          $readySendBtn = $sb
+          break
+        }
+      }
+    }
+
+    # Locate the bottom-most message compose box (strictly excluding Search, Filter, and To: recipient boxes!)
+    $bestTop = -1
+    $edits = $hubWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
+    foreach ($ed in $edits) {
+      $en = ""; $ea = ""; $ec = ""
+      try {
+        $en = [string]$ed.Current.Name
+        $ea = [string]$ed.Current.AutomationId
+        $ec = [string]$ed.Current.ClassName
+      } catch { continue }
+      if ($en -match "(?i)(^Search|Filter|^To\b|recipient|people|find)" -or $ea -match "(?i)(search|filter|people-picker|recipient)") { continue }
+      if (
+        $en -match "(?i)(Type a message|Type a new message|compose|reply)" -or
+        $ea -match "(?i)(^new-message-|new-message|ckeditor|compose)" -or
+        $ec -match "(?i)(ck-editor|ckeditor)"
+      ) {
+        $r = $ed.Current.BoundingRectangle
+        if (-not $r.IsEmpty -and $r.Width -gt 40 -and $r.Height -gt 12 -and $r.Top -ge $minComposerY) {
+          if ($r.Top -gt $bestTop) {
+            $bestTop = $r.Top
+            $composeBox = $ed
+          }
+        }
+      }
+    }
+
+    if ($readySendBtn -or ($composeBox -and $attempt -ge 2)) { break }
   }
+
+  Start-Sleep -Milliseconds 450
 }
 
 if (-not $hubWin) {
@@ -603,43 +719,69 @@ if (-not $hubWin) {
   exit 0
 }
 
-$hwnd = [IntPtr]$hubWin.Current.NativeWindowHandle
-[AtlasTeamsSelfDmWin32]::ShowWindow($hwnd, 9) | Out-Null
-[AtlasTeamsSelfDmWin32]::SetForegroundWindow($hwnd) | Out-Null
-Start-Sleep -Milliseconds 500
+if ($readySendBtn) {
+  # Stage A: &message= already pre-filled the compose box and enabled the Send button — click Send directly!
+  Click-UiaCenter $readySendBtn | Out-Null
+  Start-Sleep -Milliseconds 350
+} elseif ($composeBox) {
+  # Stage B: Fallback — click inside CKEditor compose box, check if Send became enabled, otherwise paste & send!
+  try { $composeBox.SetFocus() } catch { }
+  Click-UiaCenter $composeBox | Out-Null
+  Start-Sleep -Milliseconds 320
 
-# Safety guard: ensure this window does not have "Meeting chat" side-pane targeted
-$composeBox = $null
-$edits = $hubWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $editCond)
-foreach ($ed in $edits) {
-  $en = ""; $ea = ""
-  try { $en = [string]$ed.Current.Name; $ea = [string]$ed.Current.AutomationId } catch { continue }
-  if ($en -match "(?i)(Type a message|Type a new message|new-messages|ckeditor)" -or $ea -match "(?i)(new-message|ckeditor|compose)") {
-    $composeBox = $ed
-    break
+  [AtlasTeamsSelfDmWin32]::WakeAllChildren($hwnd)
+  $alreadyPrefilledBtn = $null
+  $chkBtns = $hubWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+  foreach ($sb in $chkBtns) {
+    $sbn = ""; $sba = ""; $sbe = $false
+    try { $sbn = [string]$sb.Current.Name; $sba = [string]$sb.Current.AutomationId; $sbe = [bool]$sb.Current.IsEnabled } catch { continue }
+    if ($sbe -and ($sba -match "(?i)(send-message|sendMessage)" -or $sbn -match "^Send(\s|$|\()")) {
+      $alreadyPrefilledBtn = $sb
+      break
+    }
   }
-}
 
-if (-not $composeBox) {
+  if ($alreadyPrefilledBtn) {
+    [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+    Start-Sleep -Milliseconds 250
+    Click-UiaCenter $alreadyPrefilledBtn | Out-Null
+  } else {
+    $savedClip = $null
+    try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $savedClip = [System.Windows.Forms.Clipboard]::GetText() } } catch { }
+    try {
+      [System.Windows.Forms.Clipboard]::SetText($msgText)
+    } catch {
+      Set-Clipboard -Value $msgText
+    }
+    Start-Sleep -Milliseconds 120
+    [System.Windows.Forms.SendKeys]::SendWait("^v")
+    Start-Sleep -Milliseconds 350
+    [System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
+    Start-Sleep -Milliseconds 280
+
+    [AtlasTeamsSelfDmWin32]::WakeAllChildren($hwnd)
+    $postBtns = $hubWin.FindAll([System.Windows.Automation.TreeScope]::Descendants, $btnCond)
+    foreach ($sb in $postBtns) {
+      $sbn = ""; $sba = ""; $sbe = $false
+      try { $sbn = [string]$sb.Current.Name; $sba = [string]$sb.Current.AutomationId; $sbe = [bool]$sb.Current.IsEnabled } catch { continue }
+      if ($sbe -and ($sba -match "(?i)(send-message|sendMessage)" -or $sbn -match "^Send(\s|$|\()")) {
+        Click-UiaCenter $sb | Out-Null
+        Start-Sleep -Milliseconds 250
+        break
+      }
+    }
+
+    try {
+      if ($null -ne $savedClip) { [System.Windows.Forms.Clipboard]::SetText($savedClip) }
+    } catch { }
+  }
+} else {
   if ($prevHwnd -ne [IntPtr]::Zero) { [AtlasTeamsSelfDmWin32]::SetForegroundWindow($prevHwnd) | Out-Null }
-  Write-Output '{"sent":false,"reason":"Teams self-chat compose box not ready yet."}'
+  Write-Output '{"sent":false,"reason":"Teams self-chat compose box did not become ready in time."}'
   exit 0
 }
 
-$savedClip = $null
-try { if ([System.Windows.Forms.Clipboard]::ContainsText()) { $savedClip = [System.Windows.Forms.Clipboard]::GetText() } } catch { }
-
-try { $composeBox.SetFocus() } catch { }
-Start-Sleep -Milliseconds 200
-[System.Windows.Forms.Clipboard]::SetText($msgText)
-[System.Windows.Forms.SendKeys]::SendWait("^v")
 Start-Sleep -Milliseconds 250
-[System.Windows.Forms.SendKeys]::SendWait("{ENTER}")
-Start-Sleep -Milliseconds 350
-
-try {
-  if ($null -ne $savedClip) { [System.Windows.Forms.Clipboard]::SetText($savedClip) }
-} catch { }
 
 if ($prevHwnd -ne [IntPtr]::Zero -and $prevHwnd -ne $hwnd) {
   [AtlasTeamsSelfDmWin32]::SetForegroundWindow($prevHwnd) | Out-Null
@@ -666,7 +808,7 @@ Write-Output '{"sent":true,"channel":"teams_desktop_self_chat"}'
       const timer = setTimeout(() => {
         try { child.kill(); } catch {}
         resolve({ sent: false, reason: "Teams desktop self-chat timed out" });
-      }, 12000);
+      }, 18000);
       child.stdout.on("data", (d) => (out += d.toString("utf8")));
       child.on("close", () => {
         clearTimeout(timer);
